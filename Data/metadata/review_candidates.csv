@@ -1,0 +1,28 @@
+canonical_id,gloss,num_frames,original_filename,review_reason
+ada_0093,ada,712,t_ada (1).mp4,very long (>300 frames) - possible runaway recording
+adik_lelaki_0111,adik_lelaki,318,recording_20_25_14.mp4,very long (>300 frames) - possible runaway recording
+anak_lelaki_0035,anak_lelaki,0,anak lelaki_01_05_01.mp4,empty/unreadable pose (failed extraction)
+awak_0018,awak,5,18.mp4,very short (<10 frames)
+bas_0016,bas,,16.mov,.mov: no 1662-d landmarks (258-d only)
+berlari_0072,berlari,0,berlari_04_05_02.mp4,empty/unreadable pose (failed extraction)
+bola_0027,bola,,27.mov,.mov: no 1662-d landmarks (258-d only)
+bola_0028,bola,,28.mov,.mov: no 1662-d landmarks (258-d only)
+esok_0021,esok,,21.mov,.mov: no 1662-d landmarks (258-d only)
+esok_0022,esok,,22.mov,.mov: no 1662-d landmarks (258-d only)
+jam_0027,jam,,27.mov,.mov: no 1662-d landmarks (258-d only)
+jam_0028,jam,,28.mov,.mov: no 1662-d landmarks (258-d only)
+kereta_0013,kereta,,13.mov,.mov: no 1662-d landmarks (258-d only)
+masa_0027,masa,,27.mov,.mov: no 1662-d landmarks (258-d only)
+nasi_lemak_0025,nasi_lemak,,25.mov,.mov: no 1662-d landmarks (258-d only)
+nasi_lemak_0026,nasi_lemak,,26.mov,.mov: no 1662-d landmarks (258-d only)
+pensil_0027,pensil,,27.mov,.mov: no 1662-d landmarks (258-d only)
+pensil_0028,pensil,,28.mov,.mov: no 1662-d landmarks (258-d only)
+pukul_0015,pukul,,15.mov,.mov: no 1662-d landmarks (258-d only)
+selamat_pagi_0073,selamat_pagi,305,g11-2-8.mp4,very long (>300 frames) - possible runaway recording
+selamat_pagi_0091,selamat_pagi,312,recording_20_14_42.mp4,very long (>300 frames) - possible runaway recording
+selamat_pagi_0098,selamat_pagi,370,recording_20_17_54.mp4,very long (>300 frames) - possible runaway recording
+selamat_pagi_0100,selamat_pagi,325,recording_20_19_21.mp4,very long (>300 frames) - possible runaway recording
+teh_tarik_0015,teh_tarik,,15.mov,.mov: no 1662-d landmarks (258-d only)
+teh_tarik_0016,teh_tarik,,16.mov,.mov: no 1662-d landmarks (258-d only)
+teksi_0017,teksi,,17.mov,.mov: no 1662-d landmarks (258-d only)
+tidur_0017,tidur,8,17.mp4,very short (<10 frames)

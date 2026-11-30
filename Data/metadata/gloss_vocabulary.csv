@@ -1,0 +1,118 @@
+gloss_id,gloss_malay,english_gloss,semantic_category,variant_note,translation_confidence
+0,abang,older brother,family,,high
+1,ada,have / there is,verb,,high
+2,adik_lelaki,younger brother,family,,high
+3,adik_perempuan,younger sister,family,,high
+4,air,water,noun,,high
+5,ambil,take,verb,,high
+6,anak,child,family,,high
+7,anak_lelaki,son,family,,high
+8,anak_perempuan,daughter,family,,high
+9,apa,what,question,,high
+10,apa_khabar,how are you,greeting,,high
+11,arah,direction,noun,,high
+12,assalamualaikum,peace be upon you (greeting),greeting,,high
+13,awak,you,pronoun,,high
+14,ayah,father,family,,high
+15,baca,read,verb,,high
+16,bagaimana,how,question,,high
+17,bahasa_isyarat,sign language,noun,,high
+18,baik,good / fine,adjective,,high
+19,baik_2,good / fine,adjective,alternate sign form of 'baik',high
+20,bapa_saudara,uncle,family,,high
+21,bas,bus,transport,,high
+22,bawa,bring / carry,verb,,high
+23,belajar,study / learn,verb,,high
+24,beli,buy,verb,,high
+25,beli_2,buy,verb,alternate sign form of 'beli',high
+26,berapa,how much / how many,question,,high
+27,berjalan,walk,verb,,high
+28,berlari,run,verb,,high
+29,bila,when,question,,high
+30,bola,ball,noun,,high
+31,boleh,can / may,verb,,high
+32,bomba,firefighter / fire brigade,occupation,,high
+33,buang,throw away / dispose,verb,,high
+34,buat,do / make,verb,,high
+35,cuaca,weather,noun,,high
+36,curi,steal,verb,,high
+37,dapat,get / obtain,verb,,high
+38,dari,from,preposition,,high
+39,datuk,grandfather,family,,high
+40,duit,money,noun,,high
+41,emak,mother,family,,high
+42,emak_saudara,aunt,family,,high
+43,esok,tomorrow,time,,high
+44,gambar,picture / photo,noun,,high
+45,hari,day,time,,high
+46,hi,hi,greeting,,high
+47,hilang_habis,lost / finished,verb,compound sign (hilang=lost + habis=finished); confirm intended meaning,medium
+48,hospital,hospital,place,,high
+49,hujan,rain,weather,,high
+50,jahat,evil / bad (person),adjective,,high
+51,jalan,road / walk,noun/verb,,high
+52,jam,clock / hour,noun,,high
+53,jangan,do not,verb,,high
+54,jumpa,meet,verb,,high
+55,kacau,disturb / bother,verb,,high
+56,kafetaria,cafeteria,place,,high
+57,kakak,older sister,family,,high
+58,kedai,shop / store,place,,high
+59,keluarga,family,family,,high
+60,kereta,car,transport,,high
+61,keretapi,train,transport,,high
+62,kesakitan,pain / suffering,noun,confirm intended sense,medium
+63,khabar_baik,good news / I am fine,greeting,,high
+64,lelaki,man / male,noun,,high
+65,lemak,fat / grease,noun,,high
+66,lupa,forget,verb,,high
+67,main,play,verb,,high
+68,makan,eat,verb,,high
+69,mana,where / which,question,,high
+70,marah,angry,adjective,,high
+71,marah_2,angry,adjective,alternate sign form of 'marah',high
+72,mari,come,verb,,high
+73,mari_2,come,verb,alternate sign form of 'mari',high
+74,masa,time,time,,high
+75,masalah,problem,noun,,high
+76,minum,drink,verb,,high
+77,mohon,request / plead / apply,verb,,high
+78,mohon_2,request / apply,verb,alternate sign form of 'mohon',high
+79,nama,name,noun,,high
+80,nasi,rice (cooked),food,,high
+81,nasi_lemak,nasi lemak (coconut rice dish),food,,high
+82,nenek,grandmother,family,,high
+83,panas,hot,adjective,,high
+84,panas_2,hot,adjective,alternate sign form of 'panas',high
+85,pandai,clever / smart,adjective,,high
+86,pandai_2,clever / smart,adjective,alternate sign form of 'pandai',high
+87,payung,umbrella,noun,,high
+88,pen,pen,noun,,high
+89,pensil,pencil,noun,,high
+90,perempuan,woman / female,noun,,high
+91,pergi,go,verb,,high
+92,pergi_2,go,verb,alternate sign form of 'pergi',high
+93,perlahan,slow,adjective,,high
+94,perlahan_2,slow,adjective,alternate sign form of 'perlahan',high
+95,pinjam,borrow / lend,verb,,high
+96,polis,police,occupation,,high
+97,pukul,hit / strike (also: o'clock),verb,,high
+98,ribut,storm,weather,,high
+99,sampai,arrive / reach,verb,,high
+100,saudara,relative / sibling,family,,high
+101,saya,I / me,pronoun,,high
+102,sejuk,cold,adjective,,high
+103,sekolah,school,place,,high
+104,selamat_pagi,good morning,greeting,,high
+105,siapa,who,question,,high
+106,sudah,already / done,adverb,,high
+107,suka,like,verb,,high
+108,tandas,toilet,place,,high
+109,tanya,ask,verb,,high
+110,teh_tarik,teh tarik (pulled milk tea),food,,high
+111,teksi,taxi,transport,,high
+112,terima_kasih,thank you,greeting,,high
+113,tidur,sleep,verb,,high
+114,tolong,help,verb,,high
+115,tolong_2,help,verb,alternate sign form of 'tolong',high
+116,waalaikumussalam,and peace be upon you too (greeting reply),greeting,,high

@@ -1,0 +1,298 @@
+"""
+Live BIM sign recognizer: webcam -> MediaPipe Holistic -> SignNet -> word on screen.
+
+Put this file in the same folder as train.py and the out/ folder (best.pt, labels.json).
+Run:  py -3.11 demo.py        Keys: q = quit, c = clear sentences
+
+How it works: while at least one hand is raised, frames are recorded. When hands drop
+(or the clip gets too long) the recorded clip is classified as one sign. After a pause
+with no signing (SENTENCE_PAUSE seconds) the sentence ends and a new one starts.
+Speech: plays pre-generated voice/<word>.mp3 clips (make them once with make_voice.py).
+"""
+import ctypes
+import json
+import queue
+import re
+import sys
+import threading
+import time
+import types
+from collections import deque
+from pathlib import Path
+
+# Windows Application Control can block matplotlib's compiled helper (kiwisolver), and
+# MediaPipe imports matplotlib only for a plotting function this demo never uses.
+# So hand MediaPipe an empty stand-in instead (only if the real one fails to load).
+try:
+    import matplotlib.pyplot  # noqa: F401
+except Exception:
+    for _name in ("matplotlib", "matplotlib.pyplot"):
+        sys.modules[_name] = types.ModuleType(_name)
+    sys.modules["matplotlib"].pyplot = sys.modules["matplotlib.pyplot"]
+
+import cv2
+import mediapipe as mp
+import numpy as np
+import torch
+
+from train import SignNet, predict_ready   # same preprocessing as training
+
+# ----------------------------------------------------------------------------
+# SETTINGS (tune these while testing)
+# ----------------------------------------------------------------------------
+MODEL_PATH = "out/best.pt"
+LABELS_PATH = "out/labels.json"
+CAMERA = 0
+CONF_MIN = 0.0         # signs below this confidence are dropped. 0 = always keep the most likely
+                       # word. Raise it (e.g. 0.15) if random movements turn into words.
+LOW_CONF = 0.50        # a guess below this is only marked with a ? on screen
+RAISE_FACTOR = 1.3     # hands count as "raised" above shoulders + this * shoulder width.
+                       # Hands resting on your desk should NOT count: raise it if they do not
+                       # trigger recording when you sign, lower it if resting hands trigger it.
+START_FRAMES = 3       # raised frames in a row before recording starts
+END_FRAMES = 10        # not-raised frames in a row that end a sign
+PRE_ROLL = 5           # frames kept from just before the sign started
+MIN_LEN = 10           # ignore clips shorter than this (accidental twitches)
+MAX_LEN = 150          # force-classify clips longer than this
+SENTENCE_PAUSE = 3.0   # seconds without signing that end a sentence
+SPEAK_MODE = "word"    # "word": say each word right after it is recognized
+                       # "sentence": say all the words of the sentence when the pause ends
+                       # "off": no sound
+VOICE_DIR = "voice"    # folder of <word>.mp3 clips made by make_voice.py
+
+mp_holistic = mp.solutions.holistic
+mp_draw = mp.solutions.drawing_utils
+
+
+# ----------------------------------------------------------------------------
+# Landmarks -> the same 258 features as the dataset: pose(33x4) + left hand + right hand
+# ----------------------------------------------------------------------------
+def extract(res) -> np.ndarray:
+    if res.pose_landmarks:
+        pose = np.array([[l.x, l.y, l.z, l.visibility] for l in res.pose_landmarks.landmark]).ravel()
+    else:
+        pose = np.zeros(132)
+
+    def hand(h):
+        if h:
+            return np.array([[l.x, l.y, l.z] for l in h.landmark]).ravel()
+        return np.zeros(63)
+
+    return np.concatenate([pose, hand(res.left_hand_landmarks), hand(res.right_hand_landmarks)])
+
+
+def hands_raised(res) -> bool:
+    wrists = [h.landmark[0].y for h in (res.left_hand_landmarks, res.right_hand_landmarks) if h]
+    if not wrists:
+        return False
+    if not res.pose_landmarks:
+        return True
+    p = res.pose_landmarks.landmark
+    shoulder_y = (p[11].y + p[12].y) / 2
+    width = abs(p[11].x - p[12].x)
+    return min(wrists) < shoulder_y + RAISE_FACTOR * width
+
+
+# ----------------------------------------------------------------------------
+# Sign start/end detection
+# ----------------------------------------------------------------------------
+class SignSegmenter:
+    def __init__(self):
+        self.pre = deque(maxlen=PRE_ROLL)
+        self.reset()
+
+    def reset(self):
+        self.pre.clear()
+        self.clip = []
+        self.recording = False
+        self.up = 0
+        self.down = 0
+
+    def update(self, feat, raised):
+        """Feed one frame. Returns a finished clip (T,258) when a sign ends, else None."""
+        if not self.recording:
+            self.up = self.up + 1 if raised else 0
+            self.pre.append(feat)
+            if self.up >= START_FRAMES:
+                self.recording = True
+                self.clip = list(self.pre)
+                self.down = 0
+            return None
+
+        self.clip.append(feat)
+        self.down = 0 if raised else self.down + 1
+        if self.down >= END_FRAMES or len(self.clip) >= MAX_LEN:
+            keep = len(self.clip) - max(self.down - 3, 0)   # trim resting frames, keep a few
+            clip = self.clip[:keep]
+            self.reset()
+            return np.stack(clip) if len(clip) >= MIN_LEN else None
+        return None
+
+
+class SentenceBuilder:
+    """Collects recognized signs and ends the sentence after a long enough pause.
+    Each sign is its list of top-3 (word, confidence) candidates, best first."""
+
+    def __init__(self):
+        self.signs = []
+        self.last_activity = time.time()
+
+    @property
+    def words(self):
+        return [cands[0][0] for cands in self.signs]
+
+    def text(self, n=8):
+        """Last n best-guess words for the screen; a ? marks a low-confidence guess."""
+        return " ".join(w + ("?" if c < LOW_CONF else "") for w, c in (s[0] for s in self.signs[-n:]))
+
+    def add(self, cands, now):
+        self.signs.append(cands)
+        self.last_activity = now
+
+    def check(self, now, busy):
+        """Call once per frame. busy = hands raised or a sign being recorded.
+        Returns the finished sentence (list of signs) after SENTENCE_PAUSE, else None."""
+        if busy:
+            self.last_activity = now
+            return None
+        if self.signs and now - self.last_activity >= SENTENCE_PAUSE:
+            done, self.signs = self.signs, []
+            return done
+        return None
+
+
+def clip_name(gloss):
+    """File name for a word's audio. Must match make_voice.py."""
+    return re.sub(r"[^\w\-]+", "_", gloss)
+
+
+class Speaker:
+    """Plays voice/<word>.mp3 one clip after another in a background thread.
+    Uses the Windows built-in media player (MCI), so no extra packages are needed."""
+
+    def __init__(self, folder):
+        self.folder = Path(folder)
+        self.q = queue.Queue()
+        self.ok = hasattr(ctypes, "windll") and self.folder.is_dir()
+        if not hasattr(ctypes, "windll"):
+            print("Speech is only supported on Windows - running silent.")
+        elif not self.folder.is_dir():
+            print(f"No '{folder}' folder - run make_voice.py first. Running silent.")
+        if self.ok:
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def say(self, word):
+        if not self.ok:
+            return
+        path = self.folder / f"{clip_name(word)}.mp3"
+        if path.exists():
+            self.q.put(str(path.resolve()))
+        else:
+            print(f"(no audio file for '{word}')")
+
+    def _run(self):
+        mci = ctypes.windll.winmm.mciSendStringW
+        while True:
+            path = self.q.get()
+            if mci(f'open "{path}" type mpegvideo alias clip', None, 0, None) == 0:
+                mci("play clip wait", None, 0, None)
+                mci("close clip", None, 0, None)
+
+
+@torch.no_grad()
+def classify(model, clip, classes):
+    x = predict_ready(clip)                                   # (FIXED_LEN, 351)
+    probs = torch.softmax(model(torch.from_numpy(x)[None]), 1)[0]
+    top = torch.topk(probs, 3)
+    return [(classes[int(i)], float(v)) for v, i in zip(top.values, top.indices)]
+
+
+def main():
+    meta = json.load(open(LABELS_PATH, encoding="utf-8"))
+    classes = meta["classes"]
+    model = SignNet(n_classes=len(classes))
+    model.load_state_dict(torch.load(MODEL_PATH, map_location="cpu"))
+    model.eval()
+
+    cap = cv2.VideoCapture(CAMERA, cv2.CAP_DSHOW)   # CAP_DSHOW opens faster on Windows
+    if not cap.isOpened():
+        raise SystemExit("Could not open the webcam. Try CAMERA = 1, and close other apps using it.")
+    cap.set(cv2.CAP_PROP_FPS, 30)
+
+    seg = SignSegmenter()
+    builder = SentenceBuilder()
+    speaker = Speaker(VOICE_DIR) if SPEAK_MODE != "off" else None
+    previous, last_top, last_time = "", [], 0.0
+
+    # Same confidence settings the dataset was extracted with.
+    with mp_holistic.Holistic(min_detection_confidence=0.5, min_tracking_confidence=0.5) as holistic:
+        while cap.isOpened():
+            ok, frame = cap.read()
+            if not ok:
+                break
+
+            # IMPORTANT: feed the UNFLIPPED frame to the model (left/right must not swap).
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            rgb.flags.writeable = False
+            res = holistic.process(rgb)
+
+            now = time.time()
+            raised = hands_raised(res)
+            clip = seg.update(extract(res), raised)
+            if clip is not None:
+                last_top = classify(model, clip, classes)
+                last_time = now
+                word, conf = last_top[0]
+                if conf >= CONF_MIN:
+                    builder.add(last_top, now)
+                    if speaker and SPEAK_MODE == "word":
+                        speaker.say(word)
+                print(f"{len(clip)} frames -> " + ", ".join(f"{w} {c:.2f}" for w, c in last_top))
+
+            done = builder.check(now, raised or seg.recording)
+            if done:
+                previous = " ".join(s[0][0] for s in done)
+                print("sentence:", previous)
+                if speaker and SPEAK_MODE == "sentence":
+                    for s in done:
+                        speaker.say(s[0][0])
+
+            # Draw on the frame, then mirror it for display only.
+            mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_holistic.POSE_CONNECTIONS)
+            mp_draw.draw_landmarks(frame, res.left_hand_landmarks, mp_holistic.HAND_CONNECTIONS)
+            mp_draw.draw_landmarks(frame, res.right_hand_landmarks, mp_holistic.HAND_CONNECTIONS)
+            disp = cv2.flip(frame, 1)
+
+            if seg.recording:
+                status, color = f"RECORDING ({len(seg.clip)} frames)", (0, 0, 255)
+            else:
+                status, color = ("hands up" if raised else "ready - raise your hands to sign"), (0, 200, 0)
+            cv2.putText(disp, status, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+
+            if last_top and time.time() - last_time < 5:
+                word, conf = last_top[0]
+                shown = word + ("?" if conf < LOW_CONF else "")
+                cv2.putText(disp, f"{shown} ({conf:.0%})", (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 0), 3)
+                for i, (w, c) in enumerate(last_top):
+                    cv2.putText(disp, f"{i + 1}. {w} {c:.0%}", (10, 105 + 25 * i),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+            if previous:
+                cv2.putText(disp, previous, (10, disp.shape[0] - 50),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (180, 180, 180), 2)
+            cv2.putText(disp, builder.text(), (10, disp.shape[0] - 15),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
+
+            cv2.imshow("BIM sign recognizer", disp)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                break
+            if key == ord("c"):
+                builder.signs.clear()
+                previous = ""
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
