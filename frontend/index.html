@@ -1,0 +1,828 @@
+<!DOCTYPE html><html class="dark" lang="en"><head><meta charset="utf-8"><meta content="width=device-width, initial-scale=1.0" name="viewport"><meta content="web_standard" name="shell-type"><link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"><link href="https://fonts.googleapis.com" rel="preconnect"><link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"><link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&amp;family=Nunito:ital,wght@0,300;0,400;0,600;0,700;0,800;1,400&amp;family=Quicksand:wght@500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+  @layer base {
+    html, body { margin:0; padding:0; background-color: #080d24; color: #dee0ff; }
+    body { overscroll-behavior: none; }
+    main > :first-child { margin-top: 0 !important; }
+    main > :last-child { margin-bottom: 0 !important; }
+  }
+  ::-webkit-scrollbar { display: none; }
+  @keyframes gentle-twinkle {
+    0%, 100% { opacity: 0.35; transform: scale(0.92); }
+    50% { opacity: 1; transform: scale(1.1); filter: drop-shadow(0 0 6px rgba(250, 204, 21, 0.9)); }
+  }
+  @keyframes slow-swirl {
+    0% { transform: rotate(0deg); }
+    100% { transform: rotate(360deg); }
+  }
+  @keyframes gentle-sway {
+    0%, 100% { transform: rotate(-2deg); }
+    50% { transform: rotate(2.5deg); }
+  }
+  .twinkle-star { animation: gentle-twinkle 4s ease-in-out infinite; }
+  .twinkle-star-delayed { animation: gentle-twinkle 5.5s ease-in-out infinite 2s; }
+  .twinkle-star-fast { animation: gentle-twinkle 3s ease-in-out infinite 1s; }
+  .swaying-star { transform-origin: top center; animation: gentle-sway 6s ease-in-out infinite alternate; }
+  .swaying-star-2 { transform-origin: top center; animation: gentle-sway 7.5s ease-in-out infinite alternate-reverse; }
+  .starry-glow-yellow { text-shadow: 0 0 16px rgba(250, 204, 21, 0.7), 0 0 32px rgba(250, 204, 21, 0.4); }
+  .starry-glow-cyan { filter: drop-shadow(0 0 10px rgba(34, 211, 238, 0.5)); }
+</style>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+tailwind.config = {
+  darkMode: "class",
+  theme: {
+    extend: {
+      colors: {
+        "midnight": "#080d24",
+        "background": "#080d24",
+        "surface": "#0c1232",
+        "surface-container": "#131a42",
+        "surface-container-high": "#1b2354",
+        "surface-container-lowest": "#050818",
+        "surface-container-low": "#0f163b",
+        "surface-container-highest": "#242d6a",
+        "on-surface": "#dee0ff",
+        "on-surface-variant": "#a7b2db",
+        "primary": "#22d3ee",
+        "primary-container": "#0891b2",
+        "on-primary": "#042f2e",
+        "on-primary-container": "#cffafe",
+        "secondary": "#2dd4bf",
+        "on-secondary": "#022c22",
+        "secondary-container": "#0f766e",
+        "tertiary": "#facc15",
+        "tertiary-container": "#ca8a04",
+        "on-tertiary": "#422006",
+        "outline": "#3b4a7d",
+        "outline-variant": "#222c54"
+      },
+      borderRadius: {
+        "DEFAULT": "0.375rem",
+        "lg": "0.75rem",
+        "xl": "1rem",
+        "2xl": "1.5rem",
+        "3xl": "2rem",
+        "full": "9999px"
+      },
+      fontFamily: {
+        "display": ["Fredoka", "Quicksand", "sans-serif"],
+        "headline-xl": ["Fredoka", "Quicksand", "sans-serif"],
+        "headline-lg": ["Fredoka", "Quicksand", "sans-serif"],
+        "headline-md": ["Fredoka", "Quicksand", "sans-serif"],
+        "title-lg": ["Fredoka", "Quicksand", "sans-serif"],
+        "title-md": ["Quicksand", "sans-serif"],
+        "body-lg": ["Nunito", "sans-serif"],
+        "body-md": ["Nunito", "sans-serif"],
+        "body-sm": ["Nunito", "sans-serif"],
+        "label-lg": ["Quicksand", "sans-serif"],
+        "label-md": ["Quicksand", "sans-serif"],
+        "label-sm": ["Quicksand", "sans-serif"]
+      },
+      spacing: {
+        "gutter": "1.5rem",
+        "space-xs": "0.25rem",
+        "space-sm": "0.5rem",
+        "space-md": "1rem",
+        "space-lg": "1.5rem",
+        "space-xl": "2.5rem",
+        "margin": "2.5rem",
+        "margin-mobile": "1.25rem"
+      }
+    }
+  }
+};
+</script>
+</head>
+<body class="bg-midnight font-body-md text-on-surface antialiased selection:bg-tertiary selection:text-on-tertiary relative overflow-x-hidden">
+<!-- CELESTIAL STARRY NIGHT BACKDROP: Layered SVG Nebulae, Constellations & Painterly Swirls -->
+<div class="fixed inset-0 pointer-events-none -z-20 overflow-hidden select-none">
+<!-- Deep Celestial Atmospheric Gradients -->
+<div class="absolute inset-0 bg-[radial-gradient(ellipse_at_70%_15%,_rgba(34,211,238,0.15),transparent_50%),radial-gradient(ellipse_at_20%_65%,_rgba(250,204,21,0.10),transparent_55%),radial-gradient(circle_at_85%_80%,_rgba(45,212,191,0.12),transparent_48%),radial-gradient(circle_at_10%_10%,_rgba(27,35,84,0.8),transparent_60%)]"></div>
+<!-- Painterly Swirling Nebula Rings (SVG Van Gogh-style arcs) -->
+<svg class="absolute -top-24 right-[-5%] w-[680px] h-[680px] opacity-35" fill="none" viewBox="0 0 500 500" xmlns="http://www.w3.org/2000/svg">
+<!-- Concentric Van Gogh Brushstroke Rings in Navy, Turquoise & Yellow -->
+<circle cx="250" cy="250" opacity="0.6" r="180" stroke="#22d3ee" stroke-dasharray="14 12 6 10" stroke-linecap="round" stroke-width="2.5"></circle>
+<circle cx="250" cy="250" opacity="0.75" r="150" stroke="#facc15" stroke-dasharray="18 10 4 12" stroke-linecap="round" stroke-width="2.5"></circle>
+<circle cx="250" cy="250" opacity="0.7" r="120" stroke="#2dd4bf" stroke-dasharray="8 8 20 6" stroke-linecap="round" stroke-width="3"></circle>
+<circle cx="250" cy="250" opacity="0.85" r="90" stroke="#fde047" stroke-dasharray="12 14" stroke-linecap="round" stroke-width="3.5"></circle>
+<circle cx="250" cy="250" opacity="0.9" r="60" stroke="#22d3ee" stroke-dasharray="10 8" stroke-linecap="round" stroke-width="3"></circle>
+<circle cx="250" cy="250" fill="#facc15" opacity="0.4" r="30"></circle>
+<circle cx="250" cy="250" fill="#fef08a" r="14"></circle>
+<!-- Radiating Swirl Feathers -->
+<path d="M 250 70 C 350 70, 430 150, 430 250 C 430 330, 360 410, 270 410 C 180 410, 110 340, 120 250" opacity="0.5" stroke="#22d3ee" stroke-dasharray="16 10" stroke-width="2"></path>
+<path d="M 250 100 C 330 100, 400 170, 400 250 C 400 320, 330 380, 260 380" opacity="0.65" stroke="#facc15" stroke-dasharray="20 12" stroke-width="2"></path>
+</svg>
+<!-- Left Lower Swirl Ring -->
+<svg class="absolute top-[48%] -left-36 w-[540px] h-[540px] opacity-25" fill="none" viewBox="0 0 400 400" xmlns="http://www.w3.org/2000/svg">
+<circle cx="200" cy="200" opacity="0.6" r="160" stroke="#22d3ee" stroke-dasharray="10 14 6 10" stroke-width="2.5"></circle>
+<circle cx="200" cy="200" opacity="0.75" r="120" stroke="#facc15" stroke-dasharray="16 8 4 12" stroke-width="3"></circle>
+<circle cx="200" cy="200" opacity="0.7" r="80" stroke="#2dd4bf" stroke-dasharray="8 12" stroke-width="2.5"></circle>
+<circle cx="200" cy="200" fill="#fde047" opacity="0.6" r="20"></circle>
+</svg>
+<!-- Scattered Starfield & Constellation Lines -->
+<svg class="w-full h-full" xmlns="http://www.w3.org/2000/svg">
+<!-- Constellation segments -->
+<g opacity="0.3" stroke="#22d3ee" stroke-dasharray="3 4" stroke-width="0.8">
+<line x1="12%" x2="19%" y1="18%" y2="28%"></line>
+<line x1="19%" x2="27%" y1="28%" y2="24%"></line>
+<line x1="72%" x2="81%" y1="14%" y2="22%"></line>
+<line x1="81%" x2="88%" y1="22%" y2="16%"></line>
+<line x1="14%" x2="22%" y1="72%" y2="80%"></line>
+<line x1="68%" x2="77%" y1="65%" y2="76%"></line>
+</g>
+<!-- Radiating Starburst 1 (Top Left) -->
+<g transform="translate(180, 160)">
+<path d="M0,-24 Q0,0 24,0 Q0,0 0,24 Q0,0 -24,0 Q0,0 0,-24 Z" fill="#facc15"></path>
+<circle cx="0" cy="0" fill="#ffffff" r="3.5"></circle>
+<circle cx="0" cy="0" opacity="0.6" r="14" stroke="#fde047" stroke-dasharray="2 2" stroke-width="1"></circle>
+</g>
+<!-- Radiating Starburst 2 (Upper Middle) -->
+<g transform="translate(680, 110)">
+<path d="M0,-18 Q0,0 18,0 Q0,0 0,18 Q0,0 -18,0 Q0,0 0,-18 Z" fill="#22d3ee"></path>
+<circle cx="0" cy="0" fill="#ffffff" r="2.5"></circle>
+</g>
+<!-- Radiating Starburst 3 (Right Top) -->
+<g transform="translate(1180, 220)">
+<path d="M0,-28 Q0,0 28,0 Q0,0 0,28 Q0,0 -28,0 Q0,0 0,-28 Z" fill="#facc15"></path>
+<circle cx="0" cy="0" fill="#ffffff" r="4"></circle>
+<line opacity="0.6" stroke="#fef08a" stroke-width="1.2" x1="0" x2="0" y1="-38" y2="38"></line>
+<line opacity="0.6" stroke="#fef08a" stroke-width="1.2" x1="-38" x2="38" y1="0" y2="0"></line>
+</g>
+<!-- Radiating Starburst 4 (Mid-Right) -->
+<g transform="translate(1320, 520)">
+<path d="M0,-16 Q0,0 16,0 Q0,0 0,16 Q0,0 -16,0 Q0,0 0,-16 Z" fill="#2dd4bf"></path>
+<circle cx="0" cy="0" fill="#ffffff" r="2.5"></circle>
+</g>
+<!-- Radiating Starburst 5 (Lower Left) -->
+<g transform="translate(140, 740)">
+<path d="M0,-22 Q0,0 22,0 Q0,0 0,22 Q0,0 -22,0 Q0,0 0,-22 Z" fill="#facc15"></path>
+<circle cx="0" cy="0" fill="#ffffff" r="3"></circle>
+</g>
+<!-- Golden & Turquoise Dust Particles -->
+<circle cx="8%" cy="12%" fill="#fde047" opacity="0.75" r="1.5"></circle>
+<circle cx="15%" cy="32%" fill="#22d3ee" opacity="0.6" r="2"></circle>
+<circle cx="28%" cy="18%" fill="#dee0ff" opacity="0.5" r="1"></circle>
+<circle cx="34%" cy="42%" fill="#facc15" opacity="0.8" r="1.8"></circle>
+<circle cx="48%" cy="14%" fill="#2dd4bf" opacity="0.6" r="1.2"></circle>
+<circle cx="56%" cy="26%" fill="#fde047" opacity="0.7" r="2"></circle>
+<circle cx="64%" cy="40%" fill="#22d3ee" opacity="0.6" r="1.5"></circle>
+<circle cx="78%" cy="30%" fill="#facc15" opacity="0.8" r="2.2"></circle>
+<circle cx="84%" cy="8%" fill="#dee0ff" opacity="0.7" r="1.2"></circle>
+<circle cx="92%" cy="38%" fill="#22d3ee" opacity="0.7" r="1.8"></circle>
+<circle cx="10%" cy="58%" fill="#fde047" opacity="0.6" r="1.5"></circle>
+<circle cx="24%" cy="66%" fill="#22d3ee" opacity="0.75" r="2.2"></circle>
+<circle cx="38%" cy="84%" fill="#facc15" opacity="0.7" r="1.2"></circle>
+<circle cx="52%" cy="68%" fill="#dee0ff" opacity="0.6" r="1.8"></circle>
+<circle cx="66%" cy="88%" fill="#2dd4bf" opacity="0.7" r="2"></circle>
+<circle cx="82%" cy="72%" fill="#fde047" opacity="0.8" r="1.6"></circle>
+<circle cx="90%" cy="92%" fill="#22d3ee" opacity="0.7" r="1.4"></circle>
+</svg>
+<div class="absolute top-16 right-16 lg:right-32 w-48 h-48 pointer-events-none opacity-90"><svg class="w-full h-full drop-shadow-[0_0_24px_rgba(250,204,21,0.5)]" viewBox="0 0 120 120" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M68 18C44 22 28 43 30 68C32 93 54 110 78 106C58 104 46 88 47 70C48 52 60 30 78 22C74 19 71 18 68 18Z" fill="#facc15" stroke="#fef08a" stroke-width="1.5"></path><path d="M60 30C46 38 38 54 40 70" stroke="#fde047" stroke-dasharray="4 4" stroke-width="1.5"></path><ellipse cx="48" cy="62" rx="5" ry="7" stroke="#ca8a04" stroke-width="1" opacity="0.6"></ellipse><ellipse cx="55" cy="78" rx="3" ry="4" stroke="#ca8a04" stroke-width="0.8" opacity="0.6"></ellipse><ellipse cx="45" cy="46" rx="3" ry="3" stroke="#ca8a04" stroke-width="0.8" opacity="0.5"></ellipse><path d="M84 42L86 48L92 50L86 52L84 58L82 52L76 50L82 48Z" fill="#22d3ee"></path><path d="M98 68L99 72L103 73L99 74L98 78L97 74L93 73L97 72Z" fill="#facc15"></path><path d="M74 88L75 91L78 92L75 93L74 96L73 93L70 92L73 91Z" fill="#2dd4bf"></path></svg></div></div>
+<!-- TOP HEADER -->
+<header class="fixed top-0 left-0 right-0 z-50 flex flex-col">
+<!-- Celestial Announcement Ribbon with Star Ornaments -->
+<aside aria-label="Announcement" class="w-full bg-[#10173d]/95 backdrop-blur-md border-b border-primary/20 px-margin-mobile lg:px-margin py-2 flex items-center justify-center gap-2 text-center shadow-lg relative overflow-hidden">
+<!-- Subtle Stardust Accent inside ribbon -->
+<span class="inline-flex items-center gap-1.5 font-label-sm text-label-sm text-tertiary font-bold tracking-wide">
+<svg class="w-3.5 h-3.5 fill-tertiary" viewBox="0 0 24 24"><path d="M12 0L14.8 9.2L24 12L14.8 14.8L12 24L9.2 14.8L0 12L9.2 9.2L12 0Z"></path></svg>
+      ✦ Live Gesture Recognition &amp; Real-time Two-Way Translation is now in Open Beta ✦
+    </span>
+<span class="hidden sm:inline font-body-sm text-body-sm text-on-surface-variant font-medium">— Try interactive demo below</span>
+<a class="inline-flex items-center font-label-sm text-label-sm text-primary hover:text-tertiary transition-colors ml-1.5 underline underline-offset-4 font-bold" data-path="demo" href="#">Experience Beta ✨</a>
+</aside>
+<!-- Navbar -->
+<div class="w-full bg-surface-container-lowest/85 backdrop-blur-xl border-b border-[#1f2a5e]/80 shadow-[0_4px_24px_rgba(5,8,24,0.6)]">
+<div class="h-20 max-w-[1440px] mx-auto px-margin-mobile lg:px-margin flex items-center justify-between gap-space-md">
+<!-- Brand Wordmark with Celestial Motif -->
+<div class="flex items-center gap-space-md">
+<a class="flex items-center gap-2.5 group" data-path="home" href="#">
+<!-- Whimsical Star Emblem -->
+<div class="w-9 h-9 rounded-xl bg-gradient-to-br from-tertiary to-tertiary-container flex items-center justify-center shadow-[0_0_16px_rgba(250,204,21,0.5)] group-hover:rotate-12 transition-transform duration-300">
+<svg class="w-6 h-6 text-on-tertiary fill-current" viewBox="0 0 24 24">
+<path d="M12 1.5L14.5 8.5L22 10.5L16.5 15.5L18.5 22.5L12 18.5L5.5 22.5L7.5 15.5L2 10.5L9.5 8.5L12 1.5Z"></path>
+</svg>
+</div>
+<span class="font-display text-[26px] tracking-tight font-bold text-on-surface flex items-center gap-1">IsyaratKu <svg class="w-5 h-5 text-tertiary fill-current ml-0.5" viewBox="0 0 24 24"><path d="M12.3 2a10 10 0 0 0 9.7 12.3 10 10 0 1 1-12-12 7.7 7.7 0 0 0 2.3-.3z"></path><circle cx="17" cy="7" r="1.5" fill="#fef08a"></circle><circle cx="20" cy="11" r="1" fill="#fef08a"></circle></svg><span class="text-tertiary text-lg starry-glow-yellow">✨</span></span>
+</a>
+</div>
+<!-- Whimsical Navigation Links -->
+<nav class="hidden lg:flex items-center gap-1.5 bg-surface-container-low/70 px-3 py-1.5 rounded-full border border-outline-variant/60 shadow-inner">
+<a class="px-4 py-1.5 rounded-full font-label-md text-label-md text-on-surface-variant hover:text-tertiary hover:bg-surface-container transition-all" data-path="how-it-works" href="#">How it works</a>
+<a class="px-4 py-1.5 rounded-full font-label-md text-label-md text-on-surface-variant hover:text-tertiary hover:bg-surface-container transition-all" data-path="features" href="#">Features</a>
+<a class="px-4 py-1.5 rounded-full font-label-md text-label-md text-on-surface-variant hover:text-tertiary hover:bg-surface-container transition-all" data-path="community-and-accessibility" href="#">Community &amp; Accessibility</a>
+<a class="px-4 py-1.5 rounded-full font-label-md text-label-md text-on-surface-variant hover:text-tertiary hover:bg-surface-container transition-all" data-path="our-mission" href="#">Our mission</a>
+</nav>
+<!-- Right CTAs -->
+<div class="flex items-center gap-3">
+<a class="inline-flex items-center justify-center gap-1.5 px-6 py-2.5 rounded-full font-label-lg text-label-lg font-bold bg-primary text-on-primary hover:bg-[#38bdf8] transition-all shadow-[0_0_20px_rgba(34,211,238,0.45)] hover:scale-105 active:scale-95" data-path="demo" href="#">
+<span>Try the demo</span>
+<svg class="w-4 h-4 fill-current" viewBox="0 0 24 24"><path d="M12 2L14.4 8.6L21.5 11L14.4 13.4L12 20L9.6 13.4L2.5 11L9.6 8.6L12 2Z"></path></svg>
+</a>
+<div class="w-9 h-9 rounded-full bg-surface-container-high border border-primary/40 flex items-center justify-center text-primary shadow-sm hover:border-tertiary hover:text-tertiary transition-colors">
+<span class="material-symbols-outlined text-[20px]">person</span>
+</div>
+</div>
+</div>
+</div>
+</header>
+<main class="relative z-10 w-full pt-32 bg-transparent max-w-[1440px] mx-auto px-margin-mobile lg:px-margin">
+<div class="flex flex-col w-full relative">
+<!-- HERO SECTION: Split 2-Column Desktop Grid -->
+<section class="w-full py-space-md lg:py-space-xl relative">
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-gutter lg:gap-space-xl items-center">
+<!-- Left Column: Copy & Value Proposition -->
+<div class="lg:col-span-6 flex flex-col gap-5 relative">
+<!-- Whimsical Floating Star Accent (SVG 8-point Star) -->
+<div class="absolute -top-10 -left-6 hidden sm:block text-tertiary">
+<svg class="w-8 h-8 fill-tertiary" viewBox="0 0 24 24"><path d="M12 0L14.5 8.5L23 11L14.5 13.5L12 22L9.5 13.5L1 11L9.5 8.5L12 0Z"></path></svg>
+</div>
+<!-- Whimsical Eyebrow Badge -->
+<div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-surface-container-high/90 border border-secondary/40 text-secondary w-fit shadow-[0_0_14px_rgba(45,212,191,0.25)] backdrop-blur-md">
+<span class="text-tertiary text-sm">✦</span>
+<span class="font-label-sm text-label-sm uppercase tracking-widest font-bold">COMMUNICATION FOR EVERYONE</span>
+<span class="text-tertiary text-sm">✦</span>
+</div><div class="hidden sm:flex items-center gap-3 -mb-2 mt-1"><svg class="w-5 h-5 fill-tertiary drop-shadow-[0_0_8px_#facc15]" viewBox="0 0 24 24"><path d="M12 0L14.5 8.5L23 11L14.5 13.5L12 22L9.5 13.5L1 11L9.5 8.5L12 0Z"></path></svg><span class="w-12 h-[1px] bg-gradient-to-r from-tertiary/60 via-primary/40 to-transparent"></span><svg class="w-4 h-4 fill-primary" viewBox="0 0 24 24"><path d="M12 2a10 10 0 0 0 9.7 12.3 10 10 0 1 1-12-12 7.7 7.7 0 0 0 2.3-.3z"></path></svg><span class="font-label-sm text-label-sm text-tertiary font-bold tracking-wide">Cosmic Gesture Intelligence</span></div>
+<!-- Headline with Celestial Warm Glow -->
+<h1 class="font-display text-4xl sm:text-5xl lg:text-[54px] font-bold text-on-surface tracking-tight leading-[1.15]">
+            Every conversation deserves to be 
+            <span class="text-tertiary relative inline-block font-extrabold starry-glow-yellow">
+              heard.
+              <!-- Whimsical Curved Painterly Underline -->
+<svg class="absolute -bottom-2 left-0 w-full h-3 text-tertiary overflow-visible" fill="none" preserveAspectRatio="none" viewBox="0 0 100 12">
+<path d="M 0 6 Q 50 12, 100 4" stroke="#facc15" stroke-linecap="round" stroke-width="3.5"></path>
+<circle cx="98" cy="4" fill="#fde047" r="2.5"></circle>
+</svg>
+</span>
+</h1>
+<!-- Subtext -->
+<p class="font-body-lg text-body-lg text-on-surface-variant max-w-xl leading-relaxed">IsyaratKu translates American Sign Language (ASL) into expressive speech and high-clarity text in real-time, while turning hearing voices into instantaneous visual sign cues—giving natural momentum to mutual understanding.</p>
+<!-- Dual CTA Button Group -->
+<div class="flex flex-wrap items-center gap-4 pt-2">
+<a class="inline-flex items-center justify-center gap-2 px-8 py-3.5 rounded-full bg-tertiary text-on-tertiary font-display text-lg font-bold shadow-[0_0_24px_rgba(250,204,21,0.45)] hover:scale-105 active:scale-95 transition-all hover:bg-[#fde047]" data-path="demo" href="#">
+<span>Launch Live Demo ✦</span>
+<svg class="w-5 h-5 fill-current" viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5"></path></svg>
+</a>
+<button class="inline-flex items-center justify-center gap-2 px-7 py-3.5 rounded-full bg-surface-container-high/80 text-on-surface border border-primary/40 hover:border-primary font-display text-base font-semibold hover:bg-surface-container-highest transition-all shadow-md group" id="overviewModalBtn" type="button">
+<span class="material-symbols-outlined text-[22px] text-primary group-hover:scale-110 transition-transform">play_circle</span>
+<span>Watch 2-min Overview</span>
+</button>
+</div>
+<!-- Trust & Social Proof Row with Constellation Accents -->
+<div class="pt-4 flex flex-wrap items-center gap-4">
+<div class="flex items-center -space-x-2.5">
+<div class="w-10 h-10 rounded-full bg-surface-container-highest border-2 border-midnight flex items-center justify-center text-primary shadow-md">
+<span class="material-symbols-outlined text-[20px]">interpreter_mode</span>
+</div>
+<div class="w-10 h-10 rounded-full bg-surface-container border-2 border-midnight flex items-center justify-center text-secondary shadow-md">
+<span class="material-symbols-outlined text-[20px]">hearing</span>
+</div>
+<div class="w-10 h-10 rounded-full bg-surface-container-high border-2 border-midnight flex items-center justify-center text-tertiary shadow-md">
+<span class="material-symbols-outlined text-[20px]">record_voice_over</span>
+</div>
+<div class="w-10 h-10 rounded-full bg-primary-container border-2 border-midnight flex items-center justify-center text-on-primary-container font-display text-xs font-bold shadow-md">
+                +1.4k
+              </div>
+</div>
+<div class="flex flex-col gap-0.5">
+<div class="flex items-center gap-1 text-tertiary">
+<svg class="w-4 h-4 fill-current" viewBox="0 0 24 24"><path d="M12 2l2.6 6.9 7.4.6-5.6 4.9 1.7 7.2L12 17.8 5.9 21.6l1.7-7.2L2 9.5l7.4-.6z"></path></svg>
+<svg class="w-4 h-4 fill-current" viewBox="0 0 24 24"><path d="M12 2l2.6 6.9 7.4.6-5.6 4.9 1.7 7.2L12 17.8 5.9 21.6l1.7-7.2L2 9.5l7.4-.6z"></path></svg>
+<svg class="w-4 h-4 fill-current" viewBox="0 0 24 24"><path d="M12 2l2.6 6.9 7.4.6-5.6 4.9 1.7 7.2L12 17.8 5.9 21.6l1.7-7.2L2 9.5l7.4-.6z"></path></svg>
+<svg class="w-4 h-4 fill-current" viewBox="0 0 24 24"><path d="M12 2l2.6 6.9 7.4.6-5.6 4.9 1.7 7.2L12 17.8 5.9 21.6l1.7-7.2L2 9.5l7.4-.6z"></path></svg>
+<svg class="w-4 h-4 fill-current" viewBox="0 0 24 24"><path d="M12 2l2.6 6.9 7.4.6-5.6 4.9 1.7 7.2L12 17.8 5.9 21.6l1.7-7.2L2 9.5l7.4-.6z"></path></svg>
+<span class="font-display text-sm text-on-surface font-bold ml-1">4.9 / 5</span>
+</div>
+<p class="font-label-sm text-label-sm text-on-surface-variant font-medium">Active Deaf &amp; Hearing Beta Community</p>
+</div>
+</div>
+</div>
+<!-- Right Column: Whimsical Starry Demo HUD Card -->
+<div class="lg:col-span-6 relative mt-space-lg lg:mt-0">
+<!-- Hanging Star Ornaments Top Accent -->
+<div class="absolute -top-7 right-8 flex items-start gap-4 z-20 pointer-events-none">
+<!-- Hanging Star 1 -->
+<div class="flex flex-col items-center swaying-star">
+<div class="w-[1.5px] h-6 bg-gradient-to-b from-primary/20 via-tertiary/60 to-tertiary"></div>
+<svg class="w-5 h-5 fill-tertiary drop-shadow-[0_0_8px_rgba(250,204,21,0.8)]" viewBox="0 0 24 24">
+<path d="M12 2l2.4 6.8L21.5 10l-5.3 4.8 1.6 7.2L12 18.2 6.2 22l1.6-7.2L2.5 10l7.1-1.2z"></path>
+</svg>
+</div>
+<!-- Hanging Star 2 -->
+<div class="flex flex-col items-center swaying-star-2">
+<div class="w-[1.5px] h-10 bg-gradient-to-b from-primary/20 via-primary/60 to-primary"></div>
+<svg class="w-4 h-4 fill-primary drop-shadow-[0_0_8px_rgba(34,211,238,0.8)]" viewBox="0 0 24 24">
+<path d="M12 0L14 8L22 10L15 15L17 23L12 18L7 23L9 15L2 10L10 8z"></path>
+</svg>
+</div>
+<!-- Hanging Star 3 (Mini) -->
+<div class="flex flex-col items-center swaying-star">
+<div class="w-[1px] h-4 bg-gradient-to-b from-tertiary/20 to-tertiary"></div>
+<svg class="w-3 h-3 fill-tertiary" viewBox="0 0 24 24">
+<circle cx="12" cy="12" r="5"></circle>
+</svg>
+</div>
+</div>
+<!-- Ambient Backing Glow Accent -->
+<div class="absolute -top-8 -right-8 w-72 h-72 rounded-full bg-primary/15 blur-3xl -z-10 pointer-events-none"></div>
+<div class="absolute -bottom-8 -left-8 w-60 h-60 rounded-full bg-tertiary/15 blur-3xl -z-10 pointer-events-none"></div>
+<!-- Main Demo Card Surface with Starry Night Border Styling -->
+<div class="w-full bg-[#10173d]/90 rounded-3xl p-5 lg:p-7 shadow-[0_12px_48px_rgba(0,0,0,0.5)] relative backdrop-blur-xl border border-primary/30">
+<!-- Card Header HUD -->
+<div class="flex items-center justify-between pb-4 border-b border-outline-variant/60">
+<div class="flex items-center gap-3">
+
+<div>
+<h3 class="font-display text-lg text-on-surface leading-tight flex items-center gap-1.5">
+                    A Little Conversation <span class="text-tertiary text-xs">✨</span>
+</h3>
+<p class="font-label-sm text-label-sm text-secondary font-semibold" id="statusIndicator">Live ASL Stream Active</p>
+</div>
+</div>
+<button class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-surface-container-high border border-primary/30 text-on-surface text-label-sm font-bold hover:bg-surface-container-highest transition-colors shadow-sm" id="camToggleBtn">
+<span class="material-symbols-outlined text-[16px] text-secondary">videocam</span>
+<span id="camStatusText">Camera ON</span>
+</button>
+</div>
+<!-- ASL Skeletal Hand Tracking Module (Constellation Node Stardust Aesthetic) -->
+<div class="relative w-full rounded-2xl bg-[#090e29] p-3.5 overflow-hidden my-4 border border-outline-variant/80 shadow-inner">
+<div class="flex items-center justify-between mb-2">
+<span class="font-label-sm text-label-sm text-on-surface-variant uppercase tracking-wider flex items-center gap-1.5 font-bold">
+<svg class="w-3.5 h-3.5 fill-secondary" viewBox="0 0 24 24"><path d="M12 2L14.5 9L22 9.5L16.5 14.5L18.5 22L12 17.5L5.5 22L7.5 14.5L2 9.5L9.5 9z"></path></svg>
+                  Neural Constellation Tracking (21 Nodes)
+                </span>
+<span class="font-label-sm text-label-sm px-2.5 py-0.5 rounded-full bg-tertiary/20 border border-tertiary/30 text-tertiary font-bold">99.4% Latency: 12ms</span>
+</div>
+<!-- Constellation Hand Coordinates Canvas -->
+<div class="relative w-full h-36 flex items-center justify-center bg-surface-container-lowest/80 rounded-xl overflow-hidden border border-outline-variant/40" id="trackingCanvas">
+<!-- Decorative Swirl in background of tracking canvas -->
+<svg class="absolute inset-0 w-full h-full opacity-20 pointer-events-none" fill="none" viewBox="0 0 320 140">
+<path d="M 40 100 C 100 30, 220 20, 290 80" stroke="#22d3ee" stroke-dasharray="6 6" stroke-width="1.5"></path>
+<path d="M 60 120 C 120 60, 200 50, 270 110" stroke="#facc15" stroke-dasharray="8 6" stroke-width="1.2"></path>
+</svg>
+<svg class="w-full h-full relative z-10" viewBox="0 0 320 140" xmlns="http://www.w3.org/2000/svg" id="constellationSvg">
+<!-- Skeletal Hand Bones styled as luminous stardust threads -->
+<g opacity="0.75" stroke="#22d3ee" stroke-dasharray="3 2" stroke-linecap="round" stroke-width="1.6" id="constellationBones">
+<!-- Wrist to Base Nodes -->
+<line x1="160" x2="135" y1="125" y2="100"></line>
+<line x1="160" x2="152" y1="125" y2="92"></line>
+<line x1="160" x2="168" y1="125" y2="92"></line>
+<line x1="160" x2="185" y1="125" y2="98"></line>
+<!-- Thumb -->
+<line x1="135" x2="115" y1="100" y2="82"></line>
+<line x1="115" x2="105" y1="82" y2="62"></line>
+<line x1="105" x2="98" y1="62" y2="45"></line>
+<!-- Index Finger -->
+<line x1="152" x2="148" y1="92" y2="68"></line>
+<line x1="148" x2="145" y1="68" y2="48"></line>
+<line x1="145" x2="142" y1="48" y2="30"></line>
+<!-- Middle Finger -->
+<line x1="168" x2="168" y1="92" y2="64"></line>
+<line x1="168" x2="168" y1="64" y2="42"></line>
+<line x1="168" x2="168" y1="42" y2="24"></line>
+<!-- Ring & Pinky -->
+<line x1="185" x2="190" y1="98" y2="72"></line>
+<line x1="190" x2="192" y1="72" y2="52"></line>
+<line x1="192" x2="194" y1="52" y2="38"></line>
+<line x1="185" x2="208" y1="98" y2="84"></line>
+<line x1="208" x2="218" y1="84" y2="70"></line>
+<line x1="218" x2="225" y1="70" y2="56"></line>
+</g>
+<!-- 21 Constellation Joint Stars -->
+<g>
+<!-- Wrist Base (Star Hub) -->
+<circle cx="160" cy="125" fill="#facc15" filter="drop-shadow(0 0 6px #facc15)" r="5"></circle>
+<circle cx="160" cy="125" fill="#ffffff" r="2"></circle>
+<!-- Thumb Chain -->
+<circle cx="135" cy="100" fill="#2dd4bf" r="3.5"></circle>
+<circle cx="115" cy="82" fill="#2dd4bf" r="3.5"></circle>
+<circle cx="105" cy="62" fill="#2dd4bf" r="3.5"></circle>
+<polygon fill="#facc15" filter="drop-shadow(0 0 5px #facc15)" points="98,39 100,43 104,45 100,47 98,51 96,47 92,45 96,43"></polygon>
+<!-- Index Finger Chain -->
+<circle cx="152" cy="92" fill="#2dd4bf" r="3.5"></circle>
+<circle cx="148" cy="68" fill="#2dd4bf" r="3.5"></circle>
+<circle cx="145" cy="48" fill="#2dd4bf" r="3.5"></circle>
+<polygon fill="#facc15" filter="drop-shadow(0 0 5px #facc15)" points="142,24 144,28 148,30 144,32 142,36 140,32 136,30 140,28"></polygon>
+<!-- Middle Finger Chain -->
+<circle cx="168" cy="92" fill="#2dd4bf" r="3.5"></circle>
+<circle cx="168" cy="64" fill="#2dd4bf" r="3.5"></circle>
+<circle cx="168" cy="42" fill="#2dd4bf" r="3.5"></circle>
+<polygon fill="#facc15" filter="drop-shadow(0 0 5px #facc15)" points="168,18 170,22 174,24 170,26 168,30 166,26 162,24 166,22"></polygon>
+<!-- Ring Finger Chain -->
+<circle cx="190" cy="72" fill="#2dd4bf" r="3.5"></circle>
+<circle cx="192" cy="52" fill="#2dd4bf" r="3.5"></circle>
+<polygon fill="#facc15" filter="drop-shadow(0 0 4px #facc15)" points="194,32 196,36 200,38 196,40 194,44 192,40 188,38 192,36"></polygon>
+<!-- Pinky Finger Chain -->
+<circle cx="185" cy="98" fill="#2dd4bf" r="3.5"></circle>
+<circle cx="208" cy="84" fill="#2dd4bf" r="3.5"></circle>
+<circle cx="218" cy="70" fill="#2dd4bf" r="3.5"></circle>
+<polygon fill="#facc15" filter="drop-shadow(0 0 4px #facc15)" points="225,50 227,54 231,56 227,58 225,62 223,58 219,56 223,54"></polygon>
+</g>
+</svg>
+<!-- Recognition Badge Overlay with Starry Sparkle -->
+<div class="absolute bottom-2 left-2 right-2 flex items-center justify-between px-3 py-1.5 rounded-lg bg-surface-container-high/90 backdrop-blur-md border border-primary/20">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-tertiary text-[18px]">waving_hand</span>
+<span class="font-label-sm text-label-sm font-bold text-on-surface" id="recognizedText">Recognized: "HELLO / NICE TO MEET YOU" ✦</span>
+</div>
+<!-- Audio visualizer bars -->
+<div class="flex items-center gap-1">
+<span class="w-1 h-3 rounded-full bg-secondary"></span>
+<span class="w-1 h-5 rounded-full bg-tertiary"></span>
+<span class="w-1 h-4 rounded-full bg-primary"></span>
+<span class="w-1 h-2 rounded-full bg-secondary"></span>
+</div>
+</div>
+</div>
+</div>
+<!-- High-Contrast Live Chat Stream -->
+<div class="flex flex-col gap-3 max-h-60 overflow-y-auto pr-1" id="demoChatContainer">
+<!-- Incoming ASL Stream Bubble (Turquoise Accent) -->
+<div class="flex flex-col items-start gap-1 max-w-[90%]">
+<span class="font-label-sm text-label-sm text-secondary font-bold flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]">sign_language</span>
+                  Maya (via ASL Camera) ✦
+                </span>
+<div class="bg-gradient-to-r from-secondary to-[#20b2aa] text-[#032822] px-4 py-2.5 rounded-2xl rounded-bl-sm font-body-md text-body-md font-semibold shadow-md">
+                  Hi there! I'm so excited to test out this new conversation space 👋
+                </div>
+</div>
+<!-- Outgoing Speech-to-Text Bubble (Deep Midnight Navy with Cyan Glow Border) -->
+<div class="flex flex-col items-end gap-1 max-w-[90%] self-end">
+<span class="font-label-sm text-label-sm text-primary font-bold flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]">mic</span>
+                  Alex (Voice-to-Text) ✦
+                </span>
+<div class="bg-surface-container-high border border-primary/50 text-on-surface px-4 py-2.5 rounded-2xl rounded-br-sm font-body-md text-body-md shadow-[0_0_12px_rgba(34,211,238,0.2)]">
+                  It's working seamlessly! Your signs are translating in real-time with zero delay.
+                </div>
+</div>
+<!-- Second Incoming ASL Bubble -->
+<div class="flex flex-col items-start gap-1 max-w-[90%]">
+<span class="font-label-sm text-label-sm text-secondary font-bold flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]">sign_language</span>
+                  Maya (via ASL Camera) ✦
+                </span>
+<div class="bg-gradient-to-r from-secondary to-[#20b2aa] text-[#032822] px-4 py-2.5 rounded-2xl rounded-bl-sm font-body-md text-body-md font-semibold shadow-md">
+                  This feels so natural. Thank you for listening with your eyes! ✨
+                </div>
+</div>
+</div>
+<!-- Whimsical Message Composer HUD -->
+<div class="mt-4 pt-2.5 bg-surface-container-low rounded-2xl p-2.5 border border-outline-variant/60">
+<div class="flex items-center gap-1.5 mb-2 px-1">
+<button class="px-2.5 py-1 rounded-full bg-surface-container-high text-on-surface-variant hover:text-on-surface text-label-sm font-semibold flex items-center gap-1 transition-colors border border-outline-variant/40">
+<span class="material-symbols-outlined text-[14px] text-secondary">videocam</span> Sign Video
+                </button>
+<button class="px-2.5 py-1 rounded-full bg-surface-container-high text-on-surface-variant hover:text-on-surface text-label-sm font-semibold flex items-center gap-1 transition-colors border border-outline-variant/40">
+<span class="material-symbols-outlined text-[14px] text-primary">graphic_eq</span> Voice-to-Text
+                </button>
+<button class="px-2.5 py-1 rounded-full bg-surface-container-high text-on-surface-variant hover:text-on-surface text-label-sm font-semibold flex items-center gap-1 transition-colors border border-outline-variant/40">
+<span class="material-symbols-outlined text-[14px] text-tertiary">mood</span> Quick Signs ✦
+                </button>
+</div>
+<form class="flex items-center gap-2" id="chatForm">
+<input class="flex-1 bg-surface-container-lowest text-on-surface placeholder:text-on-surface-variant/60 text-body-sm font-body-sm rounded-xl px-4 py-2.5 focus:outline-none focus:ring-1 focus:ring-primary border border-outline-variant/50" id="chatInput" placeholder="Type or hold space to speak..." type="text">
+<button aria-label="Send message" class="w-10 h-10 rounded-xl bg-tertiary text-on-tertiary flex items-center justify-center hover:scale-105 active:scale-95 transition-all shadow-[0_0_12px_rgba(250,204,21,0.5)] flex-shrink-0" type="submit">
+<span class="material-symbols-outlined text-[20px]">send</span>
+</button>
+</form>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- Visual Proof: Human Impact Feature Mosaic -->
+<section class="w-full py-space-xl relative">
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-gutter">
+<!-- Photo Card 1: ASL in Practice -->
+<div class="bg-surface-container/90 border border-outline-variant/80 rounded-3xl overflow-hidden shadow-xl flex flex-col group relative">
+<!-- Corner Starburst -->
+<div class="absolute top-2 right-2 z-20 text-tertiary/60 group-hover:text-tertiary transition-colors">
+<svg class="w-5 h-5 fill-current" viewBox="0 0 24 24"><path d="M12 2L14.5 9L22 10L16.5 15L18.5 22L12 18L5.5 22L7.5 15L2 10L9.5 9z"></path></svg>
+</div>
+<div class="relative w-full h-56 overflow-hidden">
+<img class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" data-alt="Close up photography of two young diverse friends conversing with American Sign Language gestures in a brightly lit modern library, warm amber light filtering through windows, expressive facial gestures, high contrast cinematic photography" src="https://lh3.googleusercontent.com/aida-public/AB6AXuDLyI3DMdGY0Xr1w5JpCBtYaffrCcnBrTOtkplHMNdxK29C6ErV4oTCsR8aUHNOj1TeJuXcb6cTAZsjij8geYmc8Npt2hL_Lm5UWsuFRUyzRJCSMlNkm9b9OOl7AVmVbi8LJzziUW_Cmuz8f7ZtgdPee708Xnm7D-pTTsvFOurMI4pXOQgiFdgezQP2BvsqqwrcFKm3z0BLt7U2NAU5dkJwIdpXogJN8N1mkn_GzLo">
+<div class="absolute inset-0 bg-gradient-to-t from-surface-container via-transparent to-transparent"></div>
+<span class="absolute top-3 left-3 px-3 py-1 rounded-full bg-midnight/80 backdrop-blur-md text-secondary border border-secondary/30 text-label-sm font-bold flex items-center gap-1.5 shadow-sm">
+<span class="material-symbols-outlined text-[15px]">groups</span> Dual Presence
+            </span>
+</div>
+<div class="p-6 flex flex-col gap-1.5">
+<h4 class="font-display text-xl text-on-surface">Mutual, non-verbal expression ✦</h4>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">Real-time facial expression and sentiment detection preserves the emotional warmth behind every signed hand movement.</p>
+</div>
+</div>
+<!-- Photo Card 2: Classroom & Workplace Inclusivity -->
+<div class="bg-surface-container/90 border border-outline-variant/80 rounded-3xl overflow-hidden shadow-xl flex flex-col group relative">
+<!-- Corner Starburst -->
+<div class="absolute top-2 right-2 z-20 text-primary/60 group-hover:text-primary transition-colors">
+<svg class="w-5 h-5 fill-current" viewBox="0 0 24 24"><path d="M12 2L14.5 9L22 10L16.5 15L18.5 22L12 18L5.5 22L7.5 15L2 10L9.5 9z"></path></svg>
+</div>
+<div class="relative w-full h-56 overflow-hidden">
+<img class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" data-alt="Deaf university student smiling and actively participating in an engineering lecture, laptop screen displaying live teal and gold sign-language transcript overlay, soft natural illumination, dignified educational portrait" src="https://lh3.googleusercontent.com/aida-public/AB6AXuBTM3wccqzrDsgh3XQ_ALngu2GqRMHaLhbKIVlvIjCnQ-F7Pkwnk_GUFk9innAvoU99pksWgXM1rN0TVBWsAoPa1HVzqvLpSGjebL_PzcGLk1CjSbFczoN1XsLQtmMfSdMe3KsfNd1plxLhjiglWNUfvxL6Y0uViJGEt5e_ZQAfuGg8D7mTqI_jNKVCaSdm-9mLPbxhhkr-5LL4FWLtBRVyoRVuZRX9tWtxYx37yps">
+<div class="absolute inset-0 bg-gradient-to-t from-surface-container via-transparent to-transparent"></div>
+<span class="absolute top-3 left-3 px-3 py-1 rounded-full bg-midnight/80 backdrop-blur-md text-tertiary border border-tertiary/30 text-label-sm font-bold flex items-center gap-1.5 shadow-sm">
+<span class="material-symbols-outlined text-[15px]">school</span> Higher Education
+            </span>
+</div>
+<div class="p-6 flex flex-col gap-1.5">
+<h4 class="font-display text-xl text-on-surface">Zero-lag academic collaboration ✨</h4>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">Lectures and group critiques flow naturally with sub-50ms synchronized transcript and gesture relay on any laptop or tablet.</p>
+</div>
+</div>
+<!-- Data Graphic: Accuracy Metrics with Star Accents -->
+<div class="bg-surface-container/90 border border-outline-variant/80 rounded-3xl p-6 shadow-xl flex flex-col justify-between relative overflow-hidden">
+<!-- Subtle Swirl Watermark in corner -->
+<svg class="absolute -right-12 -bottom-12 w-44 h-44 opacity-20 pointer-events-none" fill="none" viewBox="0 0 100 100">
+<circle cx="50" cy="50" r="40" stroke="#22d3ee" stroke-dasharray="4 6" stroke-width="2"></circle>
+<circle cx="50" cy="50" r="25" stroke="#facc15" stroke-dasharray="5 4" stroke-width="2"></circle>
+</svg>
+<div>
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-primary uppercase font-bold tracking-widest flex items-center gap-1">
+                ✦ PERFORMANCE INDEX
+              </span>
+<span class="material-symbols-outlined text-primary text-[22px]">analytics</span>
+</div>
+<div class="my-5 flex flex-col gap-4">
+<!-- Metric 1 -->
+<div>
+<div class="flex justify-between items-center text-label-sm font-bold mb-1.5">
+<span class="text-on-surface">Vocabulary Recognition (ASL Core)</span>
+<span class="text-secondary font-display text-base">99.8%</span>
+</div>
+<div class="w-full h-2.5 rounded-full bg-surface-container-high overflow-hidden border border-outline-variant/30">
+<div class="w-[99.8%] h-full bg-secondary rounded-full shadow-[0_0_8px_#2dd4bf]"></div>
+</div>
+</div>
+<!-- Metric 2 -->
+<div>
+<div class="flex justify-between items-center text-label-sm font-bold mb-1.5">
+<span class="text-on-surface">Low-Light Vision Robustness</span>
+<span class="text-tertiary font-display text-base">96.4%</span>
+</div>
+<div class="w-full h-2.5 rounded-full bg-surface-container-high overflow-hidden border border-outline-variant/30">
+<div class="w-[96.4%] h-full bg-tertiary rounded-full shadow-[0_0_8px_#facc15]"></div>
+</div>
+</div>
+<!-- Metric 3 -->
+<div>
+<div class="flex justify-between items-center text-label-sm font-bold mb-1.5">
+<span class="text-on-surface">Signer Pacing Adaptation</span>
+<span class="text-primary font-display text-base">100%</span>
+</div>
+<div class="w-full h-2.5 rounded-full bg-surface-container-high overflow-hidden border border-outline-variant/30">
+<div class="w-full h-full bg-primary rounded-full shadow-[0_0_8px_#22d3ee]"></div>
+</div>
+</div>
+</div>
+</div>
+<div class="pt-2 flex items-center gap-2.5 bg-surface-container-low px-4 py-2.5 rounded-xl border border-outline-variant/40">
+<span class="material-symbols-outlined text-secondary text-[20px]">verified</span>
+<p class="font-label-sm text-label-sm text-on-surface-variant font-medium">Validated against Gallaudet University and ASL Deaf community benchmarks.</p>
+</div>
+</div>
+</div>
+</section>
+<!-- 3-COLUMN FEATURE GRID: "Engineered for human connection" -->
+<section class="w-full py-space-xl relative">
+<!-- Section Header with Celestial Twinkle -->
+<div class="text-center max-w-2xl mx-auto mb-space-xl flex flex-col items-center gap-2">
+<span class="font-label-sm text-label-sm text-secondary uppercase font-bold tracking-widest px-4 py-1 rounded-full bg-surface-container-high border border-secondary/30 inline-flex items-center gap-1.5">
+          ✦ EFFORTLESS INCLUSION ✦
+        </span>
+<h2 class="font-display text-3xl sm:text-4xl lg:text-[42px] font-bold text-on-surface mt-1">
+          Engineered for human connection ✨
+        </h2>
+<p class="font-body-md text-body-md text-on-surface-variant max-w-xl">IsyaratKu removes the invisible walls between modalities, allowing each person to communicate in their most comfortable, native expression.</p>
+</div>
+<!-- 3 Elevated Cosmic Cards -->
+<div class="grid grid-cols-1 md:grid-cols-3 gap-gutter">
+<!-- Card 1: Warm Gold Celestial Accent -->
+<div class="bg-surface-container/90 rounded-3xl p-7 shadow-xl relative overflow-hidden flex flex-col justify-between border border-tertiary/30 group hover:border-tertiary/70 transition-all">
+<!-- Top Accent Ribbon -->
+<div class="absolute top-0 left-0 right-0 h-1.5 bg-gradient-to-r from-tertiary via-tertiary to-tertiary-container shadow-[0_0_12px_rgba(250,204,21,0.6)]"></div>
+<div>
+<!-- Starburst Icon Graphic -->
+<div class="w-14 h-14 rounded-2xl bg-tertiary/20 text-tertiary flex items-center justify-center mb-5 border border-tertiary/40 group-hover:scale-110 transition-transform shadow-[0_0_16px_rgba(250,204,21,0.25)]">
+<svg class="w-7 h-7 fill-current" viewBox="0 0 24 24"><path d="M12 2l2.4 6.8L21.5 10l-5.3 4.8 1.6 7.2L12 18.2 6.2 22l1.6-7.2L2.5 10l7.1-1.2z"></path></svg>
+</div>
+<h3 class="font-display text-2xl text-on-surface mb-2 flex items-center gap-1.5">
+              Clear, friendly chat <span class="text-tertiary text-base">✦</span>
+</h3>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+              Instant two-way speech-to-text and text-to-speech with adaptive pacing, caption size controls, and sentiment-aware visual cues designed for natural conversational rhythm.
+            </p>
+</div>
+<!-- Waveform Caption Capsule -->
+<div class="mt-6 p-3 rounded-2xl bg-surface-container-low border border-outline-variant/40 flex items-center gap-3">
+<div class="w-8 h-8 rounded-xl bg-tertiary/25 flex items-center justify-center text-tertiary">
+<span class="material-symbols-outlined text-[18px]">graphic_eq</span>
+</div>
+<div class="flex-1">
+<div class="h-2 rounded-full bg-tertiary/60 w-3/4 mb-1.5"></div>
+<div class="h-2 rounded-full bg-surface-container-high w-1/2"></div>
+</div>
+</div>
+</div>
+<!-- Card 2: Turquoise Starry Accent -->
+<div class="bg-surface-container/90 rounded-3xl p-7 shadow-xl relative overflow-hidden flex flex-col justify-between border border-secondary/30 group hover:border-secondary/70 transition-all">
+<!-- Top Accent Ribbon -->
+<div class="absolute top-0 left-0 right-0 h-1.5 bg-gradient-to-r from-secondary via-secondary to-secondary-container shadow-[0_0_12px_rgba(45,212,191,0.6)]"></div>
+<div>
+<!-- Starburst Icon Graphic -->
+<div class="w-14 h-14 rounded-2xl bg-secondary/20 text-secondary flex items-center justify-center mb-5 border border-secondary/40 group-hover:scale-110 transition-transform shadow-[0_0_16px_rgba(45,212,191,0.25)]">
+<svg class="w-7 h-7 fill-current" viewBox="0 0 24 24"><path d="M12 0L14.5 8.5L23 11L14.5 13.5L12 22L9.5 13.5L1 11L9.5 8.5L12 0Z"></path></svg>
+</div>
+<h3 class="font-display text-2xl text-on-surface mb-2 flex items-center gap-1.5">
+              Sign-first thinking <span class="text-secondary text-base">✦</span>
+</h3>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+              Built from the ground up alongside Deaf native signers. Computer-vision landmark models track 21 hand points and facial expressions without requiring specialized hardware or gloves.
+            </p>
+</div>
+<!-- Mini Skeletal Hand Hardware Pill -->
+<div class="mt-6 p-3 rounded-2xl bg-surface-container-low border border-outline-variant/40 flex items-center justify-between px-4">
+<div class="flex items-center gap-2">
+<span class="w-2.5 h-2.5 rounded-full bg-secondary shadow-[0_0_6px_#2dd4bf]"></span>
+<span class="font-label-sm text-label-sm text-on-surface font-semibold">Standard Webcams Supported</span>
+</div>
+<span class="material-symbols-outlined text-secondary text-[20px]">sensors</span>
+</div>
+</div>
+<!-- Card 3: Deep Cyan / Ocean Accent -->
+<div class="bg-surface-container/90 rounded-3xl p-7 shadow-xl relative overflow-hidden flex flex-col justify-between border border-primary/30 group hover:border-primary/70 transition-all">
+<!-- Top Accent Ribbon -->
+<div class="absolute top-0 left-0 right-0 h-1.5 bg-gradient-to-r from-primary via-primary to-primary-container shadow-[0_0_12px_rgba(34,211,238,0.6)]"></div>
+<div>
+<!-- Starburst Icon Graphic -->
+<div class="w-14 h-14 rounded-2xl bg-primary/20 text-primary flex items-center justify-center mb-5 border border-primary/40 group-hover:scale-110 transition-transform shadow-[0_0_16px_rgba(34,211,238,0.25)]">
+<svg class="w-7 h-7 fill-current" viewBox="0 0 24 24"><path d="M12 2l2.6 6.9 7.4.6-5.6 4.9 1.7 7.2L12 17.8 5.9 21.6l1.7-7.2L2 9.5l7.4-.6z"></path></svg>
+</div>
+<h3 class="font-display text-2xl text-on-surface mb-2 flex items-center gap-1.5">
+              Made to feel welcoming <span class="text-primary text-base">✦</span>
+</h3>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+              High-contrast WCAG AAA typography, customizable dark/warm color modes, screen-reader optimized landmarks, and haptic notifications so no message is ever missed.
+            </p>
+</div>
+<!-- WCAG Certified Badge -->
+<div class="mt-6 p-3 rounded-2xl bg-surface-container-low border border-outline-variant/40 flex items-center justify-between px-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[18px]">verified_user</span>
+<span class="font-label-sm text-label-sm text-on-surface font-semibold">AAA Contrast Standards</span>
+</div>
+<span class="text-tertiary font-display text-sm font-bold">21:1 Ratio</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Interactive Modal: Overview Video -->
+<div class="fixed inset-0 z-50 flex items-center justify-center bg-midnight/85 backdrop-blur-xl hidden px-margin-mobile" id="videoModal">
+<div class="bg-surface-container p-6 lg:p-8 rounded-3xl max-w-lg w-full shadow-2xl relative border border-primary/40">
+<div class="flex items-center justify-between mb-4">
+<h4 class="font-display text-xl text-on-surface flex items-center gap-2">
+<span class="material-symbols-outlined text-tertiary">play_circle</span>
+            Signa in 2 Minutes ✨
+          </h4>
+<button class="w-8 h-8 rounded-full bg-surface-container-high border border-outline-variant flex items-center justify-center text-on-surface hover:text-tertiary hover:border-tertiary transition-colors" id="closeModalBtn">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<div class="w-full aspect-video rounded-2xl bg-surface-container-lowest flex flex-col items-center justify-center text-center p-6 relative overflow-hidden border border-outline-variant/60">
+<div class="w-16 h-16 rounded-full bg-tertiary/20 flex items-center justify-center mb-3">
+<svg class="w-10 h-10 fill-tertiary" viewBox="0 0 24 24"><path d="M12 2l2.4 6.8L21.5 10l-5.3 4.8 1.6 7.2L12 18.2 6.2 22l1.6-7.2L2.5 10l7.1-1.2z"></path></svg>
+</div>
+<p class="font-display text-lg text-on-surface">Interactive Prototype Preview</p>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-1 max-w-sm">Demonstrating continuous two-way video hand tracking and conversational synthesis under starry skies.</p>
+</div>
+<div class="mt-5 flex justify-end">
+<button class="px-6 py-2.5 rounded-full bg-tertiary text-on-tertiary font-display text-base font-bold shadow-md hover:bg-[#fde047] transition-colors" id="closeModalBtn2">
+            Close Overview
+          </button>
+</div>
+</div>
+</div>
+</div>
+</main>
+<!-- STARRY FOOTER -->
+<footer class="relative z-10 w-full bg-surface-container-lowest mt-space-xl py-space-xl border-t border-primary/20">
+<div class="max-w-[1440px] mx-auto px-margin-mobile lg:px-margin">
+<div class="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-space-lg pb-space-lg">
+<div class="flex flex-col gap-2 max-w-md">
+<div class="flex items-center gap-2.5">
+<div class="w-8 h-8 rounded-lg bg-tertiary flex items-center justify-center text-on-tertiary">
+<svg class="w-5 h-5 fill-current" viewBox="0 0 24 24"><path d="M12 2l2.4 6.8L21.5 10l-5.3 4.8 1.6 7.2L12 18.2 6.2 22l1.6-7.2L2.5 10l7.1-1.2z"></path></svg>
+</div>
+<span class="font-display text-2xl tracking-tight font-bold text-on-surface">IsyaratKu <svg class="w-4 h-4 inline-block text-tertiary fill-current ml-0.5" viewBox="0 0 24 24"><path d="M12.3 2a10 10 0 0 0 9.7 12.3 10 10 0 1 1-12-12 7.7 7.7 0 0 0 2.3-.3z"></path></svg><span class="text-tertiary text-sm">✨</span></span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+          Bridging conversations between Deaf and hearing communities everywhere with respectful, frictionless multi-modal technology.
+        </p>
+</div>
+<div class="flex flex-wrap items-center gap-3">
+<div class="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-surface-container border border-secondary/30 text-secondary">
+<span class="material-symbols-outlined text-[18px]">verified</span>
+<span class="font-label-sm text-label-sm font-bold">WCAG 2.2 AAA Compliant</span>
+</div>
+<div class="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-surface-container border border-tertiary/30 text-tertiary">
+<span class="material-symbols-outlined text-[18px]">workspace_premium</span>
+<span class="font-label-sm text-label-sm font-bold">Global Accessibility Honor ✦</span>
+</div>
+</div>
+</div>
+<div class="flex flex-col sm:flex-row items-center justify-between gap-3 pt-6 border-t border-outline-variant/40 text-center sm:text-left">
+<p class="font-label-sm text-label-sm text-on-surface-variant">© 2025 IsyaratKu Project. Engineered with dignified accessibility and celestial clarity.</p>
+<div class="flex items-center gap-6">
+<a class="font-label-sm text-label-sm text-on-surface-variant hover:text-tertiary transition-colors" data-path="accessibility" href="#">Accessibility Statement</a>
+<a class="font-label-sm text-label-sm text-on-surface-variant hover:text-tertiary transition-colors" data-path="privacy" href="#">Privacy Framework</a>
+</div>
+</div>
+</div>
+</footer>
+<!-- Interactive Micro-interactions Script -->
+<script>
+  (function initSignaLanding() {
+    const camToggleBtn = document.getElementById('camToggleBtn');
+    const camStatusText = document.getElementById('camStatusText');
+    let camActive = true;
+
+    if (camToggleBtn && camStatusText) {
+      camToggleBtn.addEventListener('click', () => {
+        camActive = !camActive;
+        camStatusText.textContent = camActive ? 'Camera ON' : 'Camera OFF';
+        camToggleBtn.classList.toggle('text-secondary', camActive);
+        camToggleBtn.classList.toggle('text-amber-300', !camActive);
+      });
+    }
+
+    const chatForm = document.getElementById('chatForm');
+    const chatInput = document.getElementById('chatInput');
+    const chatContainer = document.getElementById('demoChatContainer');
+
+    if (chatForm && chatInput && chatContainer) {
+      chatForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const val = chatInput.value.trim();
+        if (!val) return;
+
+        const outgoingWrapper = document.createElement('div');
+        outgoingWrapper.className = 'flex flex-col items-end gap-1 max-w-[90%] self-end';
+        outgoingWrapper.innerHTML = `
+          <span class="font-label-sm text-label-sm text-primary font-bold flex items-center gap-1">
+            <span class="material-symbols-outlined text-[14px]">mic</span> You (Live Voice) ✦
+          </span>
+          <div class="bg-surface-container-high border border-primary/50 text-on-surface px-4 py-2.5 rounded-2xl rounded-br-sm font-body-md text-body-md shadow-[0_0_12px_rgba(34,211,238,0.2)]">
+            ${val.replace(/</g, "&lt;").replace(/>/g, "&gt;")}
+          </div>
+        `;
+        chatContainer.appendChild(outgoingWrapper);
+        chatInput.value = '';
+        chatContainer.scrollTop = chatContainer.scrollHeight;
+
+        setTimeout(() => {
+          const incomingWrapper = document.createElement('div');
+          incomingWrapper.className = 'flex flex-col items-start gap-1 max-w-[90%]';
+          incomingWrapper.innerHTML = `
+            <span class="font-label-sm text-label-sm text-secondary font-bold flex items-center gap-1">
+              <span class="material-symbols-outlined text-[14px]">sign_language</span> Maya (via ASL Camera) ✦
+            </span>
+            <div class="bg-gradient-to-r from-secondary to-[#20b2aa] text-[#032822] px-4 py-2.5 rounded-2xl rounded-bl-sm font-body-md text-body-md font-semibold shadow-md">
+              Got it clearly! Signa translated your voice instantly onto my tactile display. ✨
+            </div>
+          `;
+          chatContainer.appendChild(incomingWrapper);
+          chatContainer.scrollTop = chatContainer.scrollHeight;
+        }, 1100);
+      });
+    }
+
+    const overviewBtn = document.getElementById('overviewModalBtn');
+    const videoModal = document.getElementById('videoModal');
+    const closeModalBtn = document.getElementById('closeModalBtn');
+    const closeModalBtn2 = document.getElementById('closeModalBtn2');
+
+    const toggleModal = (show) => {
+      if (!videoModal) return;
+      if (show) {
+        videoModal.classList.remove('hidden');
+      } else {
+        videoModal.classList.add('hidden');
+      }
+    };
+
+    if (overviewBtn) overviewBtn.addEventListener('click', () => toggleModal(true));
+    if (closeModalBtn) closeModalBtn.addEventListener('click', () => toggleModal(false));
+    if (closeModalBtn2) closeModalBtn2.addEventListener('click', () => toggleModal(false));
+    if (videoModal) {
+      videoModal.addEventListener('click', (e) => {
+        if (e.target === videoModal) toggleModal(false);
+      });
+    }
+  })();
+</script>
+
+
+<script src="/static/app.js"></script>
+</body></html>
