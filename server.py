@@ -16,17 +16,19 @@ Development: `npm run dev` in frontend/ serves the app on :5173 with /api and
 """
 import asyncio
 import json
+import os
 import sys
 import threading
 import time
 import traceback
+from collections import deque
 from pathlib import Path
 
 import cv2
 import mediapipe as mp
 import numpy as np
 import torch
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from mediapipe.tasks.python import BaseOptions
@@ -41,6 +43,10 @@ from train import SignNet
 
 MODEL_PATH = "out/best.pt"
 LABELS_PATH = "out/labels.json"
+
+# "browser" = frames come from the visitor's webcam via WebSocket (cloud
+# deployment); default (unset/anything else) = server-local webcam.
+FRAME_SOURCE = os.getenv("ISYARATKU_FRAME_SOURCE", "local").lower()
 
 app = FastAPI(title="IsyaratKu")
 
@@ -143,11 +149,64 @@ async def _classify_task(model, clip, classes):
     return classify(model, clip, classes)
 
 
+class BrowserFrameSource:
+    """Frame source fed by the browser: /demo's getUserMedia() stream sends
+    JPEG frames over a WebSocket, which land in a small drop-oldest queue.
+    The camera worker reads from this instead of cv2.VideoCapture - so the
+    exact same MediaPipe/SignNet/translation pipeline runs on the VISITOR's
+    webcam, making the app deployable to the cloud.
+
+    Multiple sockets may connect (e.g. page reloads); frames from the most
+    recent one win, older ones are ignored.
+    """
+
+    def __init__(self, maxlen=2):
+        self.lock = threading.Lock()
+        self.queue = deque(maxlen=maxlen)     # drop-oldest bounded queue
+        self.active_id = None                 # socket id currently feeding us
+
+    def submit(self, socket_id, jpeg_bytes):
+        """Called by the WebSocket handler (event loop thread)."""
+        with self.lock:
+            self.active_id = socket_id
+            self.queue.append((socket_id, jpeg_bytes))
+            self.arrived = True  # wake a waiting read
+
+    def read(self, timeout=0.5):
+        """Called by the camera thread; returns (ok, frame_bgr) like
+        cap.read(). BGR conversion happens here so the worker loop is
+        byte-for-byte identical for local and browser sources."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with self.lock:
+                if self.queue:
+                    sid, jpeg = self.queue.popleft()
+                    if sid == self.active_id or sid is None:
+                        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8),
+                                           cv2.IMREAD_COLOR)
+                        if img is not None:
+                            return True, img
+            time.sleep(0.005)
+        return False, None
+
+    def is_active(self):
+        with self.lock:
+            return self.active_id is not None
+
+
+# global browser frame source - one per server, shared by all sockets
+BROWSER_FRAMES = BrowserFrameSource()
+
+
 class CameraWorker:
-    """Webcam -> MediaPipe Holistic overlay -> SignNet -> SentenceBuilder.
+    """Webcam (or browser stream) -> MediaPipe Holistic overlay -> SignNet ->
+    SentenceBuilder.
 
     Reuses demo.py's exact extraction/segmentation/classification code so the
-    web pipeline matches the desktop demo frame-for-frame.
+    web pipeline matches the desktop demo frame-for-frame. With frame_source
+    set (BrowserFrameSource), frames come from the visitor's browser webcam
+    over a WebSocket instead of the server's local camera - the recognition
+    pipeline itself is identical either way.
 
     Threading layout (all Windows-native-crash avoidances):
     * The torch model is LOADED on the main thread (load()) - constructing
@@ -159,8 +218,9 @@ class CameraWorker:
       torch on this setup crashes on any non-main thread.
     """
 
-    def __init__(self, camera_index=0):
+    def __init__(self, camera_index=0, frame_source=None):
         self.camera_index = camera_index
+        self.frame_source = frame_source     # None = local webcam
         self.thread = None
         self.stop_flag = threading.Event()
         self.model = None
@@ -237,12 +297,17 @@ class CameraWorker:
         return cv2.VideoCapture(index)      # default backend, last resort
 
     def _run(self):
-        cap = self._open_camera(self.camera_index)
-        if not cap.isOpened():
-            print(f"camera worker: cannot open camera {self.camera_index} - idle", flush=True)
-            self.thread = None
-            return
-        cap.set(cv2.CAP_PROP_FPS, 30)
+        if self.frame_source is not None:
+            # browser mode: frames arrive via WebSocket (no local camera)
+            cap = None
+            print("camera worker: browser frame mode (WebSocket stream)", flush=True)
+        else:
+            cap = self._open_camera(self.camera_index)
+            if not cap.isOpened():
+                print(f"camera worker: cannot open camera {self.camera_index} - idle", flush=True)
+                self.thread = None
+                return
+            cap.set(cv2.CAP_PROP_FPS, 30)
 
         # Landmarker lives on THIS thread and is closed by THIS thread -
         # sharing it across threads (or across a stop/start cycle) trips
@@ -260,7 +325,10 @@ class CameraWorker:
         ts_ms = 0
         try:
             while not self.stop_flag.is_set():
-                ok, frame = cap.read()
+                if self.frame_source is not None:
+                    ok, frame = self.frame_source.read(timeout=0.5)
+                else:
+                    ok, frame = cap.read()
                 if not ok or frame is None or frame.size == 0:
                     time.sleep(0.02)        # empty frame - never feed MediaPipe
                     continue
@@ -305,8 +373,11 @@ class CameraWorker:
                         STATE.frame_jpeg = buf.tobytes()
         finally:
             landmarker.close()
-            cap.release()
-            print("camera worker: released camera", flush=True)
+            if cap is not None:
+                cap.release()
+                print("camera worker: released camera", flush=True)
+            else:
+                print("camera worker: browser stream stopped", flush=True)
 
 
 WORKER = None
@@ -316,7 +387,10 @@ WORKER = None
 def _startup():
     global WORKER, MAIN_LOOP
     MAIN_LOOP = asyncio.get_running_loop()      # inference target (main thread)
-    WORKER = CameraWorker()
+    if FRAME_SOURCE == "browser":
+        WORKER = CameraWorker(frame_source=BROWSER_FRAMES)
+    else:
+        WORKER = CameraWorker()
     # Preload model weights so the first "Launch Live Demo" click starts the
     # camera instantly - but ONLY on the real main thread. Under TestClient
     # the lifespan runs on a portal thread where constructing torch modules
@@ -386,6 +460,47 @@ def set_mode(body: ModeBody):
     with STATE.lock:
         STATE.mode = mode
     return {"ok": True, "mode": mode}
+
+
+# ----------------------------------------------------------------------------
+# Browser webcam stream (cloud mode): the visitor's browser captures frames
+# with getUserMedia and pushes JPEG bytes over this WebSocket.
+# ----------------------------------------------------------------------------
+@app.websocket("/ws/frames")
+async def ws_frames(ws: WebSocket):
+    """Receive JPEG frames from the browser and feed the camera worker.
+
+    Only meaningful in browser mode (ISYARATKU_FRAME_SOURCE=browser), but
+    harmless otherwise - in local mode the worker reads the server webcam
+    and submitted frames are simply ignored."""
+    await ws.accept()
+    sid = id(ws)
+    print(f"ws/frames: browser stream connected ({sid})", flush=True)
+    # in browser mode the worker should be running to consume these frames
+    if FRAME_SOURCE == "browser" and WORKER is not None and not WORKER.is_running():
+        WORKER.start()
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            data = msg.get("bytes")
+            if data:
+                BROWSER_FRAMES.submit(sid, data)
+    except Exception:
+        pass    # client vanished mid-frame; the drop-oldest queue self-heals
+    finally:
+        with BROWSER_FRAMES.lock:
+            if BROWSER_FRAMES.active_id == sid:
+                BROWSER_FRAMES.active_id = None
+        print(f"ws/frames: browser stream disconnected ({sid})", flush=True)
+
+
+@app.get("/api/source")
+def frame_source():
+    """Tell the frontend which frame source the server expects, so /demo can
+    pick local MJPEG mode vs browser-stream mode automatically."""
+    return {"source": FRAME_SOURCE}
 
 
 @app.get("/api/state")

@@ -1,0 +1,18 @@
+[phases.setup]
+nixpkgsArchive = "nixpkgs-unstable"
+
+[phases.install]
+dependsOn = ["setup"]
+cmds = [
+  "pip install --upgrade pip",
+  "pip install -r requirements.txt",
+]
+
+[phases.build]
+dependsOn = ["install"]
+cmds = [
+  "cd frontend && npm ci && npm run build && cd ..",
+]
+
+[start]
+cmd = "python -m uvicorn server:app --host 0.0.0.0 --port $PORT"

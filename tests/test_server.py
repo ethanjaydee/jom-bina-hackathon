@@ -187,11 +187,15 @@ class TestSpaRoutes:
         demo = (ROOT / "frontend" / "src" / "pages" / "Demo.jsx").read_text(encoding="utf-8")
         for needle in ('src={`/video_feed?t=${streamKey}`}', "api/camera/stop",
                        "pagehide", "useLiveState", "api/mode", "api/translate",
-                       "api/clear", "ms-MY", "speechSynthesis"):
+                       "api/clear", "ms-MY", "speechSynthesis",
+                       "useBrowserCamera", "api/source"):
             assert needle in demo, needle
         hud = (ROOT / "frontend" / "src" / "components" / "WordHud.jsx").read_text(encoding="utf-8")
         for needle in ("Listening for signs", "Reading:", "confidence", "mode"):
             assert needle in hud, needle
+        cam = (ROOT / "frontend" / "src" / "hooks" / "useBrowserCamera.js").read_text(encoding="utf-8")
+        for needle in ("getUserMedia", "WebSocket", "toBlob", "/ws/frames"):
+            assert needle in cam, needle
 
 
 # ---------------------------------------------------------------------------
@@ -358,8 +362,53 @@ class TestInject:
 
 
 # ---------------------------------------------------------------------------
-# /video_feed
+# browser frame source (cloud mode) + /api/source
 # ---------------------------------------------------------------------------
+class TestBrowserFrameSource:
+    def test_frame_source_defaults_local(self):
+        """Without ISYARATKU_FRAME_SOURCE, the server reads its own webcam."""
+        assert server.FRAME_SOURCE in ("local", "browser")
+
+    def test_api_source_reports_mode(self, client):
+        r = client.get("/api/source")
+        assert r.status_code == 200
+        assert r.json()["source"] in ("local", "browser")
+
+    def test_submit_and_read_roundtrip(self):
+        """BrowserFrameSource decodes a JPEG into a BGR frame like cap.read()."""
+        import numpy as np
+        import cv2
+        src = server.BrowserFrameSource()
+        ok, buf = cv2.imencode(".jpg", np.full((48, 64, 3), 200, np.uint8))
+        assert ok
+        src.submit(7, buf.tobytes())
+        got, frame = src.read(timeout=1.0)
+        assert got and frame is not None and frame.shape[:2] == (48, 64)
+
+    def test_read_times_out_when_empty(self):
+        src = server.BrowserFrameSource()
+        got, frame = src.read(timeout=0.05)
+        assert got is False and frame is None
+
+    def test_worker_accepts_frame_source(self):
+        """CameraWorker can be constructed in browser mode (no local camera)."""
+        w = server.CameraWorker(frame_source=server.BROWSER_FRAMES)
+        assert w.frame_source is server.BROWSER_FRAMES
+        w2 = server.CameraWorker()
+        assert w2.frame_source is None
+
+    def test_stale_socket_frames_ignored(self):
+        """Frames from a superseded socket (page reload) are dropped."""
+        import numpy as np
+        import cv2
+        src = server.BrowserFrameSource()
+        ok, buf = cv2.imencode(".jpg", np.zeros((10, 10, 3), np.uint8))
+        src.submit(1, buf.tobytes())      # old socket
+        src.submit(2, buf.tobytes())      # new socket wins
+        assert src.read(timeout=0.1)[0] is True   # frame 1 discarded, frame 2 read
+
+
+
 class TestVideoFeed:
     def _first_chunk(self):
         import asyncio

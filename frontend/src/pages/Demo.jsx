@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import WordHud from "../components/WordHud";
 import HandIllustration from "../components/HandIllustration";
 import useLiveState from "../hooks/useLiveState";
+import useBrowserCamera from "../hooks/useBrowserCamera";
 
 const STATUS_TEXT = {
   idle: "Kamera sedia — tekan Launch Kamera",
@@ -40,11 +41,13 @@ export default function Demo() {
   const [flash, setFlash] = useState("");
   const [chat, setChat] = useState([]);           // {kind, label, text}
   const [input, setInput] = useState("");
+  const [frameSource, setFrameSource] = useState("local");   // local | browser
   const lastSpokenId = useRef(0);
   const lastSentence = useRef("");
 
   const live = useLiveState(true);
   const flashTimer = useRef(null);
+  const browserCam = useBrowserCamera(false);     // cloud mode: visitor webcam
 
   const flashStatus = useCallback((text) => {
     setFlash(text);
@@ -52,27 +55,49 @@ export default function Demo() {
     flashTimer.current = setTimeout(() => setFlash(""), 1800);
   }, []);
 
+  // ask the server which frame source it expects (local webcam vs browser
+  // stream) - deployed instances run in browser mode.
+  useEffect(() => {
+    fetch("/api/source")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((s) => { if (s && s.source) setFrameSource(s.source); })
+      .catch(() => {});
+  }, []);
+
   // ---- camera lifecycle -------------------------------------------------
   const startCamera = useCallback(async () => {
-    const r = await post("/api/start");
-    if (r && r.ok) {
-      setCamActive(true);
-      setStreamKey(Date.now());       // cache-bust: remount the <img>
+    if (frameSource === "browser") {
+      // cloud mode: the browser captures its own webcam and streams frames
+      await post("/api/start");          // worker must run to consume frames
+      browserCam.start();
+      setStreamKey(Date.now());
       flashStatus("Kamera dimulakan 🎥");
     } else {
-      flashStatus("Kamera tidak tersedia");
+      const r = await post("/api/start");
+      if (r && r.ok) {
+        setCamActive(true);
+        setStreamKey(Date.now());       // cache-bust: remount the <img>
+        flashStatus("Kamera dimulakan 🎥");
+      } else {
+        flashStatus("Kamera tidak tersedia");
+      }
     }
-  }, [flashStatus]);
+  }, [frameSource, browserCam, flashStatus]);
 
   const stopCamera = useCallback(async () => {
     await post("/api/camera/stop");
+    if (frameSource === "browser") browserCam.stop();
     setCamActive(false);
-  }, []);
+  }, [frameSource, browserCam]);
+
+  const effectiveActive = frameSource === "browser"
+    ? browserCam.status === "live"
+    : camActive;
 
   // auto-start when entering /demo; stop when navigating away (cleanup +
   // pagehide beacon for hard navigation/close).
   useEffect(() => {
-    startCamera();
+    if (frameSource) startCamera();
     const onLeave = () => {
       try { navigator.sendBeacon("/api/camera/stop"); } catch { /* best effort */ }
     };
@@ -84,7 +109,7 @@ export default function Demo() {
       stopCamera();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [frameSource]);
 
   // ---- auto-speak new sentences + chat bubble ----------------------------
   useEffect(() => {
@@ -236,12 +261,12 @@ export default function Demo() {
               </div>
               <button
                 type="button"
-                onClick={() => (camActive ? stopCamera() : startCamera())}
+                onClick={() => (effectiveActive ? stopCamera() : startCamera())}
                 className="ik-chip-btn"
-                style={{ padding: "0.375rem 0.875rem", color: camActive ? "#2dd4bf" : "#fbbf24" }}
+                style={{ padding: "0.375rem 0.875rem", color: effectiveActive ? "#2dd4bf" : "#fbbf24" }}
               >
-                <span className="material-symbols-outlined" style={{ fontSize: 16 }}>{camActive ? "videocam" : "videocam_off"}</span>
-                {camActive ? "Camera ON" : "Camera OFF"}
+                <span className="material-symbols-outlined" style={{ fontSize: 16 }}>{effectiveActive ? "videocam" : "videocam_off"}</span>
+                {effectiveActive ? "Camera ON" : "Camera OFF"}
               </button>
             </div>
 
@@ -254,23 +279,35 @@ export default function Demo() {
                 className="relative w-full rounded-xl overflow-hidden"
                 style={{ height: "min(58vh, 420px)", background: "rgba(5,8,24,0.9)", border: "1px solid rgba(34,44,84,0.4)" }}
               >
-                {/* Live MJPEG stream: cache-busting key remounts it whenever
-                    the camera starts; object-fit cover fills the wrapper. */}
-                {camActive ? (
+                {/* Hidden <video> + canvas: browser-mode frame capture source.
+                    The visible feed is still the server's annotated MJPEG. */}
+                <video ref={browserCam.videoRef} playsInline muted style={{ display: "none" }} />
+                <canvas ref={browserCam.canvasRef} style={{ display: "none" }} />
+
+                {/* Live MJPEG stream (annotated output, both modes):
+                    cache-busting key remounts on camera start. */}
+                {effectiveActive ? (
                   <img
                     key={streamKey}
                     src={`/video_feed?t=${streamKey}`}
                     alt="Live webcam feed"
                     className="live-feed-img absolute inset-0"
                     style={{ zIndex: 20 }}
-                    onError={() => setCamActive(false)}
                   />
                 ) : (
                   <HandIllustration className="opacity-60" />
                 )}
 
                 {/* Word HUD overlay — always present over feed or artwork */}
-                <WordHud currentSign={camActive ? currentSign : null} mode={mode} status={live.status} />
+                <WordHud currentSign={effectiveActive ? currentSign : null} mode={mode} status={live.status} />
+
+                {frameSource === "browser" && browserCam.status === "error" && (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-2 px-6 text-center" style={{ background: "rgba(5,8,24,0.85)" }}>
+                    <span className="material-symbols-outlined" style={{ color: "#facc15", fontSize: 32 }}>videocam_off</span>
+                    <p className="font-body-md text-on-surface">Camera access was denied or is unavailable.</p>
+                    <p className="font-body-sm text-on-surface-variant">Allow camera permission in your browser, then click Launch Kamera.</p>
+                  </div>
+                )}
 
                 {/* audio visualizer bars corner */}
                 <div className="absolute bottom-3 right-3 z-30 flex items-center gap-1 pointer-events-none">
@@ -284,8 +321,8 @@ export default function Demo() {
 
             {/* Launch / camera actions */}
             <div className="flex flex-wrap items-center gap-3">
-              <button type="button" onClick={() => (camActive ? stopCamera() : startCamera())} className="ik-launch-btn ik-launch-btn--hero" style={{ fontSize: "1.0625rem", padding: "0.875rem 1.75rem" }}>
-                <span>{camActive ? "Hentikan Kamera ✦" : "Launch Kamera ✦"}</span>
+              <button type="button" onClick={() => (effectiveActive ? stopCamera() : startCamera())} className="ik-launch-btn ik-launch-btn--hero" style={{ fontSize: "1.0625rem", padding: "0.875rem 1.75rem" }}>
+                <span>{effectiveActive ? "Hentikan Kamera ✦" : "Launch Kamera ✦"}</span>
                 <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24">
                   <path d="M5 12h14M12 5l7 7-7 7" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" />
                 </svg>
