@@ -34,6 +34,7 @@ def client():
         STATE.sentence_id = 0
         STATE.translating = False
         STATE.mode = "BIM"
+        STATE.frame_jpeg = None
     server.WORKER = server.CameraWorker()
     server.WORKER.model = None        # simulate "not loaded" for /api/start
 
@@ -188,8 +189,12 @@ class TestSpaRoutes:
         for needle in ('src={`/video_feed?t=${streamKey}`}', "api/camera/stop",
                        "pagehide", "useLiveState", "api/mode", "api/translate",
                        "api/clear", "ms-MY", "speechSynthesis",
-                       "useBrowserCamera", "api/source"):
+                       "useBrowserCamera", "api/source", "onError",
+                       "live-feed-img"):
             assert needle in demo, needle
+        # stream retry: /video_feed failures remount the <img> after 500ms
+        # while the camera is enabled
+        assert "500" in demo and "setStreamKey" in demo
         hud = (ROOT / "frontend" / "src" / "components" / "WordHud.jsx").read_text(encoding="utf-8")
         for needle in ("Listening for signs", "Reading:", "confidence", "mode"):
             assert needle in hud, needle
@@ -409,6 +414,16 @@ class TestBrowserFrameSource:
 
 
 
+def _real_jpeg(fill=120):
+    """A genuinely decodable JPEG frame (SOI ... EOI), like cv2.imencode emits."""
+    import cv2
+    import numpy as np
+    ok, buf = cv2.imencode(".jpg", np.full((24, 32, 3), fill, np.uint8),
+                           [cv2.IMWRITE_JPEG_QUALITY, 80])
+    assert ok
+    return buf.tobytes()
+
+
 class TestVideoFeed:
     def _first_chunk(self):
         import asyncio
@@ -422,12 +437,38 @@ class TestVideoFeed:
         return asyncio.run(pull())
 
     def test_stream_chunk_format(self, client):
+        jpeg = _real_jpeg()
         with STATE.lock:
-            STATE.frame_jpeg = b"\xff\xd8FAKEJPEG\xff\xd9"
+            server._publish_frame(jpeg)
         first = self._first_chunk()
         assert b"--frame" in first
         assert b"Content-Type: image/jpeg" in first
-        assert b"\xff\xd8FAKEJPEG\xff\xd9" in first
+        # full JPEG payload, SOI header first and EOI trailer last
+        assert jpeg in first
+        assert first[first.index(jpeg):first.index(jpeg) + 2] == b"\xff\xd8"
+        assert first[first.index(jpeg) + len(jpeg) - 2:
+                    first.index(jpeg) + len(jpeg)] == b"\xff\xd9"
+
+    def test_publish_frame_bumps_id_and_sets_event(self, client):
+        """Every encoded frame lands in latest_jpeg behind the lock and wakes
+        /video_feed waiters (monotonic frame_id + event)."""
+        with STATE.lock:
+            server._publish_frame(_real_jpeg(1))
+            first_id = STATE.frame_id
+            assert STATE.frame_jpeg is not None
+            assert STATE.frame_event.is_set()
+        with STATE.lock:
+            server._publish_frame(_real_jpeg(2))
+            second_id = STATE.frame_id
+        assert second_id > first_id          # monotonic, never overwritten
+
+    def test_clear_frame_replaces_not_dupe(self, client):
+        with STATE.lock:
+            server._publish_frame(_real_jpeg())
+        with STATE.lock:
+            server._clear_frame()
+        with STATE.lock:
+            assert STATE.frame_jpeg is None and STATE.frame_event.is_set()
 
     def test_stream_keepalive_when_no_frame(self, client):
         """No frame yet: the keepalive part is still a VALID JPEG (browsers
@@ -448,19 +489,33 @@ class TestVideoFeed:
 
     def test_video_feed_http_headers(self, client):
         """/video_feed responds with the multipart/x-mixed-replace content type
-        the browser <img> MJPEG decoder requires, and yields a valid JPEG
+        the browser <img> MJPEG decoder requires (plus no-cache headers so
+        proxies/browsers never serve a stale stream), and yields a valid JPEG
         frame chunk (SOI/EOI markers) when a frame is available. Only the
         first chunk is read - the stream itself is infinite by design."""
+        jpeg = _real_jpeg()
         with STATE.lock:
-            STATE.frame_jpeg = b"\xff\xd8FAKEJPEG\xff\xd9"
+            server._publish_frame(jpeg)
         with client.stream("GET", "/video_feed") as r:
             assert r.status_code == 200
             assert r.headers["content-type"].startswith("multipart/x-mixed-replace")
             assert "boundary=frame" in r.headers["content-type"]
+            assert r.headers["cache-control"] == "no-cache, no-store, must-revalidate"
+            assert r.headers["pragma"] == "no-cache"
             chunk = next(r.iter_bytes())    # first frame chunk, then stop
         assert chunk.startswith(b"--frame\r\nContent-Type: image/jpeg\r\n")
-        assert b"\xff\xd8FAKEJPEG\xff\xd9" in chunk   # full JPEG frame bytes
-        assert f"Content-Length: {len(b'\xff\xd8FAKEJPEG\xff\xd9')}".encode() in chunk
+        # payload is a real JPEG: opens with the SOI header, ends with EOI
+        payload_start = chunk.index(jpeg)
+        assert chunk[payload_start:payload_start + 2] == b"\xff\xd8"     # SOI
+        assert chunk[payload_start + len(jpeg) - 2:
+                    payload_start + len(jpeg)] == b"\xff\xd9"            # EOI
+        assert f"Content-Length: {len(jpeg)}".encode() in chunk
+
+    def test_placeholder_jpeg_is_decodable(self, client):
+        """The warm-up placeholder must itself be a valid JPEG (SOI/EOI), so
+        the <img> MJPEG decoder never receives a malformed part."""
+        p = server._PLACEHOLDER_JPEG
+        assert p[:2] == b"\xff\xd8" and p[-2:] == b"\xff\xd9"
 
 
 # ---------------------------------------------------------------------------

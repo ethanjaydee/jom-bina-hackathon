@@ -64,6 +64,8 @@ class AppState:
         self.translation_source = ""  # ilmu | fallback | ""
         self.sentence_id = 0         # increments on every new translated sentence
         self.frame_jpeg = None       # last annotated frame, as JPEG bytes
+        self.frame_id = 0            # monotonic counter, bumped per frame
+        self.frame_event = threading.Event()  # set whenever a frame lands
         self.translating = False     # a translation request is in flight
         self.mode = "BIM"            # recognition language: BIM | ASL (UI toggle)
 
@@ -83,6 +85,20 @@ def _snapshot():
             "sentence_id": STATE.sentence_id,
             "mode": STATE.mode,
         }
+
+
+def _publish_frame(jpeg):
+    """Store the latest annotated JPEG (or None on teardown) and wake any
+    /video_feed reader waiting for it. Always called under STATE.lock held by
+    the caller; signals via the monotonic frame_id + frame_event."""
+    STATE.frame_jpeg = jpeg
+    STATE.frame_id += 1
+    STATE.frame_event.set()
+
+
+def _clear_frame():
+    """Drop the current frame (camera stopped); waiters see frame_jpeg=None."""
+    _publish_frame(None)
 
 
 # ----------------------------------------------------------------------------
@@ -281,7 +297,7 @@ class CameraWorker:
         finally:
             with STATE.lock:
                 STATE.status = "idle"
-                STATE.frame_jpeg = None
+                _clear_frame()
 
     @staticmethod
     def _open_camera(index):
@@ -362,15 +378,18 @@ class CameraWorker:
                     with STATE.lock:   # sentence finished: reset the gloss strip
                         STATE.glosses = []
 
-                # annotate + encode for the MJPEG stream
+                # annotate + encode for the MJPEG stream - EVERY frame is
+                # published (hands or not), so the feed never stalls while
+                # inference/segmentation runs.
                 mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_holistic.POSE_LANDMARKS)
                 mp_draw.draw_landmarks(frame, res.left_hand_landmarks, mp_hand_conn)
                 mp_draw.draw_landmarks(frame, res.right_hand_landmarks, mp_hand_conn)
                 disp = cv2.flip(frame, 1)
-                ok2, buf = cv2.imencode(".jpg", disp, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                ok2, buf = cv2.imencode(".jpg", disp,
+                                        [cv2.IMWRITE_JPEG_QUALITY, 80])
                 if ok2:
                     with STATE.lock:
-                        STATE.frame_jpeg = buf.tobytes()
+                        _publish_frame(buf.tobytes())   # guard: buf is a real frame
         finally:
             landmarker.close()
             if cap is not None:
@@ -529,7 +548,7 @@ def stop_camera():
         return {"ok": True}
     WORKER.stop()
     with STATE.lock:
-        STATE.frame_jpeg = None
+        _clear_frame()
         if STATE.status != "ready":
             STATE.status = "idle"
     return {"ok": True}
@@ -585,19 +604,36 @@ async def mjpeg_frames():
     """Yield multipart/x-mixed-replace chunks from the latest annotated frame.
 
     Async so the event loop stays responsive while streaming (a sync generator
-    would pin a threadpool thread for the connection's lifetime). When no
-    frame is available yet (camera warming up), a keepalive chunk is yielded
-    so clients (and tests) never block forever.
+    would pin a threadpool thread for the connection's lifetime). If no frame
+    is available yet (camera warming up), first waits briefly for a real frame
+    to land, then falls back to a valid placeholder JPEG keepalive so clients
+    (and tests) never block forever and never see an empty multipart part.
     """
+    # Wait up to ~2s for the camera's first real frame instead of streaming
+    # placeholder-only chunks the instant the connection opens - but only
+    # while a worker is actually running (idle server: yield at once).
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        with STATE.lock:
+            if STATE.frame_jpeg is not None:
+                break
+        if WORKER is None or not (WORKER and WORKER.is_running()):
+            break
+        await asyncio.sleep(0.02)
+
     boundary = b"--frame\r\n"
+    last_sent_id = -1
     while True:
         with STATE.lock:
             jpeg = STATE.frame_jpeg
+            frame_id = STATE.frame_id
         if jpeg is not None:
-            yield (boundary
-                   + b"Content-Type: image/jpeg\r\n"
-                   + f"Content-Length: {len(jpeg)}\r\n\r\n".encode()
-                   + jpeg + b"\r\n")
+            if frame_id != last_sent_id:
+                last_sent_id = frame_id
+                yield (boundary
+                       + b"Content-Type: image/jpeg\r\n"
+                       + f"Content-Length: {len(jpeg)}\r\n\r\n".encode()
+                       + jpeg + b"\r\n")
         else:
             # No frame yet (camera warming up): yield a VALID placeholder
             # JPEG, not an empty part - an empty multipart part makes
@@ -619,8 +655,14 @@ def video_feed():
         with STATE.lock:
             if STATE.status in ("idle", "ready"):
                 STATE.status = "detecting"
-    return StreamingResponse(mjpeg_frames(),
-                             media_type="multipart/x-mixed-replace; boundary=frame")
+    return StreamingResponse(
+        mjpeg_frames(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 def _make_placeholder_jpeg():

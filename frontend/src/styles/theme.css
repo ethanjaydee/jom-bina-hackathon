@@ -70,7 +70,9 @@
   -webkit-backdrop-filter: blur(20px);
 }
 
-/* HUD overlay pill on the live feed (glassmorphic) */
+/* HUD overlay pill on the live feed (glassmorphic). The WordHud wrapper is
+   position:absolute z-10 pointer-events-none, so these pills float above the
+   z-1 live <img> without intercepting clicks. */
 .hud-pill {
   background: rgba(27, 35, 84, 0.92);
   backdrop-filter: blur(12px);
@@ -80,12 +82,16 @@
   box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5), 0 0 12px rgba(34, 211, 238, 0.15);
 }
 
-/* Live feed image: always fills its wrapper, never collapses */
+/* Live feed image: always fills its wrapper, never collapses. Sits at
+   z-index 1 (position: relative) so it renders above the wrapper's dark
+   placeholder backdrop but below the z-10 HUD overlay. */
 .live-feed-img {
+  display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
-  display: block;
+  position: relative;
+  z-index: 1;
 }
 
 /* -------------------------------------------------- shared components */

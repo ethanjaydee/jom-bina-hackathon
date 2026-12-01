@@ -195,6 +195,31 @@ export default function Demo() {
   const statusLabel = flash || STATUS_TEXT[live.status] || STATUS_TEXT.idle;
   const currentSign = live.current_sign;
 
+  // ---- MJPEG stream resilience -------------------------------------------
+  // A connection opened before the webcam finished warming up (or dropped
+  // mid-stream) leaves a dead <img> that MJPEG decoders never retry on their
+  // own. Bump streamKey after 500ms to remount the <img> with a fresh
+  // cache-busted /video_feed URL while the camera is enabled.
+  const retryTimer = useRef(null);
+  useEffect(() => {
+    return () => clearTimeout(retryTimer.current);
+  }, []);
+  const handleStreamError = useCallback(() => {
+    if (!effectiveActive) return;
+    clearTimeout(retryTimer.current);
+    retryTimer.current = setTimeout(() => {
+      if (effectiveActive) setStreamKey(Date.now());
+    }, 500);
+  }, [effectiveActive]);
+
+  // bump the key once the camera is actually live so the <img> never mounts
+  // against a not-yet-ready stream from the previous idle render
+  const lastActive = useRef(false);
+  useEffect(() => {
+    if (effectiveActive && !lastActive.current) setStreamKey(Date.now());
+    lastActive.current = effectiveActive;
+  }, [effectiveActive]);
+
   return (
     <section className="w-full py-6 lg:py-10 relative">
       {/* Mode toggle (BIM | ASL) */}
@@ -285,14 +310,16 @@ export default function Demo() {
                 <canvas ref={browserCam.canvasRef} style={{ display: "none" }} />
 
                 {/* Live MJPEG stream (annotated output, both modes):
-                    cache-busting key remounts on camera start. */}
+                    cache-busting key remounts on camera start; onError
+                    retries after 500ms while the camera is enabled. */}
                 {effectiveActive ? (
                   <img
                     key={streamKey}
                     src={`/video_feed?t=${streamKey}`}
                     alt="Live webcam feed"
+                    onError={handleStreamError}
                     className="live-feed-img absolute inset-0"
-                    style={{ zIndex: 20 }}
+                    style={{ zIndex: 1 }}
                   />
                 ) : (
                   <HandIllustration className="opacity-60" />
@@ -310,7 +337,7 @@ export default function Demo() {
                 )}
 
                 {/* audio visualizer bars corner */}
-                <div className="absolute bottom-3 right-3 z-30 flex items-center gap-1 pointer-events-none">
+                <div className="absolute bottom-3 right-3 z-10 flex items-center gap-1 pointer-events-none">
                   <span className="w-1 h-3 rounded-full" style={{ background: "#2dd4bf" }} />
                   <span className="w-1 h-5 rounded-full" style={{ background: "#facc15" }} />
                   <span className="w-1 h-4 rounded-full" style={{ background: "#22d3ee" }} />

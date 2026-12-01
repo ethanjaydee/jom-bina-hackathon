@@ -8,7 +8,7 @@ export default function WordHud({ currentSign, mode, status }) {
   const confidence = hasSign ? Math.round((currentSign.confidence || 0) * 100) : 0;
 
   return (
-    <div className="absolute top-3 left-3 right-3 z-30 flex items-start justify-between gap-2 pointer-events-none">
+    <div className="absolute top-3 left-3 right-3 z-10 flex items-start justify-between gap-2 pointer-events-none">
       <div className="hud-pill flex items-center gap-2.5 px-4 py-2 max-w-[75%]">
         <span
           className="w-2.5 h-2.5 rounded-full flex-shrink-0"
