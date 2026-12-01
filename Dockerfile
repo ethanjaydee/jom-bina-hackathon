@@ -26,11 +26,10 @@ COPY requirements-deploy.txt ./
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements-deploy.txt
 
-# app code + model artifacts
+# app code + model artifacts (voice/ clips are desktop-demo only - excluded)
 COPY server.py translator.py train.py demo.py ./
 COPY out/ out/
 COPY holistic_landmarker.task ./
-COPY voice/ voice/
 
 # built SPA from stage 1
 COPY --from=frontend /build/dist frontend/dist
