@@ -120,13 +120,19 @@ class TestSpeechAndTranslation:
     def test_speaker_silent_offline_no_exception(self, tmp_path, capsys):
         """Speaker with an empty folder: say() logs the missing clip, never raises."""
         sp = demo.Speaker(folder=tmp_path)
-        sp.say("tidur")
-        assert sp.q.empty()                       # nothing queued: no file
-        assert "tidur" in capsys.readouterr().out  # ...but the miss is reported
+        try:
+            sp.say("tidur")
+            assert sp.q.empty()                       # nothing queued: no file
+            assert "tidur" in capsys.readouterr().out  # ...but the miss is reported
+        finally:
+            sp.close()
 
     def test_speaker_say_existing_word_queues(self, tmp_path):
         (tmp_path / "saya.mp3").write_bytes(b"")
         sp = demo.Speaker(folder=tmp_path)
-        sp.say("saya")
-        assert sp.q.qsize() == 1
-        sp.q.get_nowait()
+        try:
+            sp.say("saya")
+            assert sp.q.qsize() == 1
+            sp.q.get_nowait()
+        finally:
+            sp.close()

@@ -38,4 +38,9 @@ ENV ISYARATKU_FRAME_SOURCE=browser \
     PYTHONUNBUFFERED=1
 
 EXPOSE 8000
-CMD ["python", "-m", "uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000"]
+# Single worker is MANDATORY: the sliding sequence buffer, SentenceBuilder and
+# all live state live in-process. --workers 1 (uvicorn default, pinned here)
+# keeps every request on the same memory so predictions never flicker across
+# separate worker processes. sh -c resolves $PORT at runtime (Railway injects
+# it); local Docker defaults to 8000.
+CMD ["sh", "-c", "python -m uvicorn server:app --host 0.0.0.0 --port \"${PORT:-8000}\" --workers 1"]

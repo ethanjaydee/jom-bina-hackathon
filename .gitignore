@@ -17,6 +17,13 @@ __pycache__/
 # Raw dataset (1.7 GB - obtain separately, see README)
 Data/
 
+# Auto-downloaded ASL/Spell datasets + extracted tensor caches
+# (prepare_asl.py / prepare_spell.py re-fetch these on demand)
+data/wlasl/
+data/alphabet/
+data/asl_cache.pt
+data/spell_cache.pt
+
 # Preprocessed tensor caches and stale checkpoints
 out/cache/
 out/best_legacy.pt

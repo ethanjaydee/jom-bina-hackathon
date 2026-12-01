@@ -25,20 +25,91 @@ async function post(path, body) {
   }
 }
 
-function speak(text) {
-  if (!text || !("speechSynthesis" in window)) return;
-  window.speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(text);
-  u.lang = "ms-MY";
-  u.rate = 0.95;
-  window.speechSynthesis.speak(u);
+// ---- neural Malay TTS playback (POST /api/tts -> mp3 blob) ---------------
+// Windows has no native ms-MY speechSynthesis voice, so the browser fallback
+// reads Malay with an English accent. The server's Edge Neural TTS
+// (ms-MY-YasminNeural) is the primary voice; speechSynthesis is only the
+// offline last resort.
+let currentAudio = null;
+
+function stopAudio() {
+  if (currentAudio) {
+    try { currentAudio.pause(); currentAudio.currentTime = 0; } catch { /* already stopped */ }
+    if (currentAudio.src && currentAudio.src.startsWith("blob:")) {
+      URL.revokeObjectURL(currentAudio.src);
+    }
+    currentAudio = null;
+  }
+}
+
+async function speak(text) {
+  if (!text) return;
+  stopAudio();
+  try {
+    const r = await fetch("/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    if (r.ok) {
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      currentAudio = audio;
+      audio.onended = () => { URL.revokeObjectURL(url); if (currentAudio === audio) currentAudio = null; };
+      await audio.play();
+      return;
+    }
+  } catch { /* server unreachable - fall through to speechSynthesis */ }
+  // offline-only last resort
+  if ("speechSynthesis" in window) {
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "ms-MY";
+    u.rate = 0.95;
+    window.speechSynthesis.speak(u);
+  }
+}
+
+// ---- local (desktop) mode video -------------------------------------------
+// Local mode reads the server's OWN webcam; the visible feed is that local
+// camera rendered directly (mirrored), never a delayed MJPEG echo.
+function LocalCameraVideo({ className = "", style }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    let stream = null;
+    const on = async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, facingMode: "user" },
+          audio: false,
+        });
+        if (ref.current) {
+          ref.current.srcObject = stream;
+          ref.current.play().catch(() => {});
+        }
+      } catch { /* camera unavailable - the illustration stays visible */ }
+    };
+    on();
+    return () => {
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
+  return (
+    <video
+      ref={ref}
+      autoPlay
+      playsInline
+      muted
+      className={className}
+      style={{ ...style, transform: "scaleX(-1)" }}
+    />
+  );
 }
 
 export default function Demo() {
-  const [camActive, setCamActive] = useState(false);   // <img> mounted?
+  const [camActive, setCamActive] = useState(false);   // <video> mounted?
   const [isToggling, setIsToggling] = useState(false); // start/stop in flight
-  const [sessionId, setSessionId] = useState(0);       // server camera session
-  const [streamKey, setStreamKey] = useState(0);
   const [mode, setMode] = useState("BIM");
   const [flash, setFlash] = useState("");
   const [chat, setChat] = useState([]);           // {kind, label, text}
@@ -52,13 +123,17 @@ export default function Demo() {
 
   const live = useLiveState(true);
   const flashTimer = useRef(null);
-  const browserCam = useBrowserCamera(false);     // cloud mode: visitor webcam
+  const browserCam = useBrowserCamera(false);     // local webcam + /api/predict loop
+  const overlayCanvasRef = useRef(null);          // transparent landmark overlay
 
   const flashStatus = useCallback((text) => {
     setFlash(text);
     clearTimeout(flashTimer.current);
     flashTimer.current = setTimeout(() => setFlash(""), 1800);
   }, []);
+
+  // stop any TTS audio when leaving the page
+  useEffect(() => () => stopAudio(), []);
 
   // ask the server which frame source it expects (local webcam vs browser
   // stream) - deployed instances run in browser mode.
@@ -70,11 +145,10 @@ export default function Demo() {
   }, []);
 
   // ---- camera lifecycle -------------------------------------------------
-  // Ordering contract that fixes the rapid-toggle race:
-  //   OFF: unmount <img> FIRST (closes the MJPEG connection cleanly), then
-  //        POST /api/camera/stop.
-  //   ON:  await POST /api/start first (read its session_id), THEN mount
-  //        <img src="/video_feed?session=...">.
+  // The VISIBLE feed is the local <video> itself (no server round-trip, so
+  // the picture can never flicker or jump against a delayed cloud stream).
+  // POST /api/start only arms the server-side recognition pipeline; frames
+  // for inference go via useBrowserCamera's /api/predict loop.
   // isToggling + a 400ms cooldown make overlapping requests impossible.
   const startCamera = useCallback(async () => {
     if (toggleInFlight.current) return;           // overlap guard (precise)
@@ -82,15 +156,14 @@ export default function Demo() {
     setIsToggling(true);
     stopRequested.current = false;
     try {
+      if (frameSource === "browser") {
+        // cloud mode: the browser captures its own webcam (local display +
+        // /api/predict inference loop) and arms the server worker.
+        browserCam.start();
+      }
       const r = await post("/api/start");
       if (r && r.ok) {
-        if (r.session_id) setSessionId(r.session_id);
-        if (frameSource === "browser") {
-          // cloud mode: the browser captures its own webcam and streams frames
-          browserCam.start();
-        }
-        setCamActive(true);                 // mount <img> only after the OK
-        setStreamKey(Date.now());           // cache-bust: remount the <img>
+        setCamActive(true);
         flashStatus("Kamera dimulakan 🎥");
       } else {
         flashStatus("Kamera tidak tersedia");
@@ -107,9 +180,9 @@ export default function Demo() {
     if (toggleInFlight.current && !stopRequested.current) return;
     toggleInFlight.current = true;
     setIsToggling(true);
-    stopRequested.current = true;           // gate onError retries: we WANT off
+    stopRequested.current = true;           // we WANT off: no auto-retries
     try {
-      setCamActive(false);                  // unmount <img> FIRST (closes stream)
+      setCamActive(false);                  // unmount local <video> FIRST
       if (frameSource === "browser") browserCam.stop();
       await post("/api/camera/stop");
     } finally {
@@ -159,7 +232,15 @@ export default function Demo() {
     setMode(m);
     const r = await post("/api/mode", { mode: m });
     if (!r || !r.ok) setMode(prev);       // revert on failure
-    else flashStatus(m === "BIM" ? "Mod BIM aktif ✦" : "Mod ASL aktif ✦");
+    else flashStatus(
+      m === "BIM" ? "Mod BIM aktif ✦" :
+      m === "ASL" ? "Mod ASL aktif ✦" : "Mod Spell aktif ✦");
+  };
+
+  const handleCommitWord = async () => {
+    const r = await post("/api/spell/commit");
+    if (r && r.ok) flashStatus(`Kata "${r.word}" dimasukkan ✦`);
+    else flashStatus("Tiada perkataan untuk dimasukkan");
   };
 
   const handleTranslate = async () => {
@@ -226,35 +307,79 @@ export default function Demo() {
   const statusLabel = flash || STATUS_TEXT[live.status] || STATUS_TEXT.idle;
   const currentSign = live.current_sign;
 
-  // ---- MJPEG stream resilience -------------------------------------------
-  // A connection opened before the webcam finished warming up (or dropped
-  // mid-stream) leaves a dead <img> that MJPEG decoders never retry on their
-  // own. Bump streamKey after 500ms to remount the <img> with a fresh
-  // cache-busted /video_feed URL while the camera is enabled - but never
-  // when the user has asked to stop (that close is intentional).
-  const retryTimer = useRef(null);
+  // ---- skeleton overlay canvas -------------------------------------------
+  // Draws the landmarks from the latest /api/predict response onto a
+  // transparent canvas aligned over the local <video>. Landmarks are in
+  // normalized coords of the CAPTURED frame; the <video> is mirrored
+  // (scaleX(-1)) so x is mirrored here to stay aligned.
+  const prediction = browserCam.prediction;
   useEffect(() => {
-    return () => clearTimeout(retryTimer.current);
-  }, []);
-  const handleStreamError = useCallback(() => {
-    if (!effectiveActive || stopRequested.current) return;
-    clearTimeout(retryTimer.current);
-    retryTimer.current = setTimeout(() => {
-      if (effectiveActive && !stopRequested.current) setStreamKey(Date.now());
-    }, 500);
-  }, [effectiveActive]);
+    if (frameSource !== "browser" || !effectiveActive) return undefined;
+    const canvas = overlayCanvasRef.current;
+    const video = browserCam.videoRef.current;
+    if (!canvas || !video) return undefined;
+    const ctx = canvas.getContext("2d");
 
-  // bump the key once the camera is actually live so the <img> never mounts
-  // against a not-yet-ready stream from the previous idle render
-  const lastActive = useRef(false);
-  useEffect(() => {
-    if (effectiveActive && !lastActive.current) setStreamKey(Date.now());
-    lastActive.current = effectiveActive;
-  }, [effectiveActive]);
+    const draw = () => {
+      const lm = prediction && prediction.landmarks;
+      // match the canvas bitmap size to the displayed video box
+      if (canvas.width !== video.videoWidth && video.videoWidth) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+      }
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (!lm) return;
+      const { pose = [], left_hand = [], right_hand = [], hands = [] } = lm;
+      // pose: faint constellation dots
+      ctx.fillStyle = "rgba(45, 212, 191, 0.85)";
+      for (const [x, y] of pose) {
+        ctx.beginPath();
+        ctx.arc((1 - x) * canvas.width, y * canvas.height, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // hands: connected star limbs
+      const handColor = "rgba(250, 204, 21, 0.95)";
+      const HAND_CONNECTIONS = [
+        [0, 1], [1, 2], [2, 3], [3, 4],
+        [0, 5], [5, 6], [6, 7], [7, 8],
+        [5, 9], [9, 10], [10, 11], [11, 12],
+        [9, 13], [13, 14], [14, 15], [15, 16],
+        [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
+      ];
+      const drawHand = (pts) => {
+        if (!pts || pts.length < 21) return;
+        ctx.strokeStyle = handColor;
+        ctx.lineWidth = 2;
+        for (const [a, b] of HAND_CONNECTIONS) {
+          const pa = pts[a];
+          const pb = pts[b];
+          if (!pa || !pb) continue;
+          ctx.beginPath();
+          ctx.moveTo((1 - pa[0]) * canvas.width, pa[1] * canvas.height);
+          ctx.lineTo((1 - pb[0]) * canvas.width, pb[1] * canvas.height);
+          ctx.stroke();
+        }
+        ctx.fillStyle = handColor;
+        for (const p of pts) {
+          ctx.beginPath();
+          ctx.arc((1 - p[0]) * canvas.width, p[1] * canvas.height, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      };
+      drawHand(left_hand);
+      drawHand(right_hand);
+      for (const h of hands || []) drawHand(h);
+    };
+
+    draw();
+    return () => {
+      ctx && ctx.clearRect(0, 0, canvas.width, canvas.height);
+    };
+  }, [prediction, frameSource, effectiveActive, browserCam.videoRef]);
 
   return (
     <section className="w-full py-6 lg:py-10 relative">
-      {/* Mode toggle (BIM | ASL) */}
+      {/* Mode toggle (BIM | ASL | Spell) */}
       <div className="flex justify-center mb-6">
         <div
           className="inline-flex items-center gap-1 p-1.5 rounded-full"
@@ -262,7 +387,7 @@ export default function Demo() {
           aria-label="Sign language mode"
           style={{ background: "rgba(15,22,59,0.8)", border: "1px solid rgba(34,44,84,0.6)", boxShadow: "inset 0 1px 3px rgba(0,0,0,0.3)" }}
         >
-          {["BIM", "ASL"].map((m) => (
+          {[["BIM", "sign_language"], ["ASL", "translate"], ["Spell", "abc"]].map(([m, icon]) => (
             <button
               key={m}
               type="button"
@@ -277,7 +402,7 @@ export default function Demo() {
               }
             >
               <span className="material-symbols-outlined" style={{ fontSize: 16 }}>
-                {m === "BIM" ? "sign_language" : "translate"}
+                {icon}
               </span>
               {m}
             </button>
@@ -342,30 +467,53 @@ export default function Demo() {
                 className="relative w-full rounded-xl overflow-hidden"
                 style={{ height: "min(58vh, 420px)", background: "rgba(5,8,24,0.9)", border: "1px solid rgba(34,44,84,0.4)" }}
               >
-                {/* Hidden <video> + canvas: browser-mode frame capture source.
-                    The visible feed is still the server's annotated MJPEG. */}
-                <video ref={browserCam.videoRef} playsInline muted style={{ display: "none" }} />
-                <canvas ref={browserCam.canvasRef} style={{ display: "none" }} />
-
-                {/* Live MJPEG stream (annotated output, both modes): mounted
-                    only AFTER /api/start OK, with the server session_id so
-                    the stream ends the moment its camera session ends.
-                    onError retries after 500ms unless a stop was requested. */}
-                {effectiveActive ? (
-                  <img
-                    key={streamKey}
-                    src={`/video_feed?session=${sessionId || streamKey}&t=${streamKey}`}
-                    alt="Live webcam feed"
-                    onError={handleStreamError}
-                    className="live-feed-img absolute inset-0"
-                    style={{ zIndex: 1 }}
-                  />
+                {/* Local webcam rendered DIRECTLY (single element, mirrored):
+                    zero server round-trip for video pixels, so the picture
+                    can never flicker against a delayed cloud MJPEG echo.
+                    The transparent canvas overlay on top draws the skeleton
+                    landmarks from /api/predict. The <video> stays mounted
+                    (hidden) so the capture ref is always available. */}
+                {frameSource === "browser" ? (
+                  <>
+                    <video
+                      ref={browserCam.videoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className="live-feed-img absolute inset-0"
+                      style={{
+                        zIndex: 1,
+                        transform: "scaleX(-1)",
+                        visibility: effectiveActive ? "visible" : "hidden",
+                      }}
+                    />
+                    <canvas
+                      ref={overlayCanvasRef}
+                      style={{
+                        position: "absolute",
+                        inset: 0,
+                        width: "100%",
+                        height: "100%",
+                        pointerEvents: "none",
+                        zIndex: 2,
+                      }}
+                    />
+                    {!effectiveActive && <HandIllustration className="opacity-60" />}
+                  </>
+                ) : camActive ? (
+                  <LocalCameraVideo className="live-feed-img absolute inset-0" style={{ zIndex: 1 }} />
                 ) : (
                   <HandIllustration className="opacity-60" />
                 )}
 
                 {/* Word HUD overlay — always present over feed or artwork */}
-                <WordHud currentSign={effectiveActive ? currentSign : null} mode={mode} status={live.status} />
+                <WordHud
+                  currentSign={effectiveActive ? currentSign : null}
+                  mode={mode}
+                  status={live.status}
+                  spellLetter={mode === "Spell" ? live.spell_letter : null}
+                  spelledWord={mode === "Spell" ? live.spelled_word : ""}
+                />
 
                 {frameSource === "browser" && browserCam.status === "error" && (
                   <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-2 px-6 text-center" style={{ background: "rgba(5,8,24,0.85)" }}>
@@ -428,6 +576,12 @@ export default function Demo() {
               </p>
             )}
             <div className="flex flex-wrap gap-3 mt-4">
+              {mode === "Spell" && (
+                <button type="button" onClick={handleCommitWord} className="ik-chip-btn" style={{ padding: "0.375rem 0.875rem" }}>
+                  <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#2dd4bf" }}>done_all</span>
+                  Commit Word
+                </button>
+              )}
               <button type="button" onClick={handleClear} className="ik-chip-btn" style={{ padding: "0.375rem 0.875rem" }}>
                 <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#2dd4bf" }}>mop</span>
                 Clear ✦

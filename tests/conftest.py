@@ -1,4 +1,5 @@
 """Shared fixtures: fake MediaPipe results and synthetic (T,258) clips."""
+import gc
 import sys
 from pathlib import Path
 
@@ -7,6 +8,35 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+
+def pytest_collection_finish(session):
+    """CPython 3.15 + torch/MediaPipe on Windows: a full (gen-2) GC pass
+    running on a TestClient portal thread while native objects from earlier
+    imports are mid-finalization triggers an access violation (the same
+    native fragility server.py works around for inference threads). After
+    collection every test module is imported; settling the heap then and
+    freezing it into the permanent generation keeps later GC sweeps away
+    from those objects and makes the suite deterministic."""
+    gc.collect()
+    gc.freeze()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    """Settle the heap on the MAIN thread around every test.
+
+    Reference cycles created inside a test (TestClient portals, daemon
+    translation threads, FastAPI responses) are otherwise collected
+    whenever a worker/portal thread happens to allocate enough - and on
+    this Windows/Python 3.15 + torch/MediaPipe setup, GC on a non-main
+    thread while those native objects are mid-finalization is an access
+    violation. Collecting eagerly here keeps every collection on the main
+    thread, which is the same thread-affinity rule server.py applies to
+    torch inference."""
+    gc.collect()
+    yield
+    gc.collect()
 
 
 def synth_clip(T, seed=0, pose=True, lh=True, rh=True):

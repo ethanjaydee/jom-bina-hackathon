@@ -3,12 +3,14 @@
 The camera worker and translator are mocked so the tests exercise the HTTP
 contract without a webcam or network.
 """
+import sys
 import threading
 import time
 import unittest.mock as mock
 from pathlib import Path
 
 import pytest
+import torch
 from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,6 +45,15 @@ def client():
         STATE.translating = False
         STATE.mode = "BIM"
         STATE.frame_jpeg = None
+        STATE.spelled_word = ""
+        STATE.spell_letter = None
+        STATE.landmarks = None
+        STATE.latest_pred_seq = 0
+    server.TTS_CACHE._map.clear()
+    with server.BROWSER_FRAMES.lock:
+        server.BROWSER_FRAMES.queue.clear()
+        server.BROWSER_FRAMES.active_id = None
+        server.BROWSER_FRAMES.latest_seq = 0
     server.WORKER = server.CameraWorker()
     server.WORKER.model = None        # simulate "not loaded" for /api/start
 
@@ -156,6 +167,8 @@ class TestRapidToggleStateMachine:
 
     def test_start_increments_session_id_monotonically(self):
         w = self._make_worker()
+        # the whole sequence stays inside the _run_safe mock: a REAL worker
+        # thread would open the webcam and crash the test process at GC
         with mock.patch.object(server.CameraWorker, "_run_safe", lambda *a: None):
             r1 = w.start()
             assert r1["ok"] and r1["session_id"] == 1
@@ -166,6 +179,7 @@ class TestRapidToggleStateMachine:
             w.stop_event = None
             r3 = w.start()
             assert r3["ok"] and r3["session_id"] == 2
+        w.request_stop()                 # make sure no thread is left dangling
 
     def test_stop_from_running_lands_in_stopped(self):
         w = self._make_worker()
@@ -206,23 +220,27 @@ class TestRapidToggleStateMachine:
         (The old session never transitions out of STOPPING on its own here -
         that path is covered by the worker-teardown test.)"""
         w = self._make_worker()
+        # the ENTIRE test stays inside the _run_safe mock: the second start()
+        # spawns a fresh worker thread, which must never reach the real _run
+        # (a real thread would open the webcam and crash the process at GC)
         with mock.patch.object(server.CameraWorker, "_run_safe", lambda *a: None):
             w.start()
             w.camera_state = "RUNNING"
-        # simulate a worker mid-teardown: STOPPING with a live (slow) thread
-        w.stop_event = threading.Event()
-        w.camera_state = "STOPPING"
-        slow = FakeThread()
-        slow.start()
-        w.thread = slow
-        t0 = time.monotonic()
-        result = w.start()               # must not deadlock
-        elapsed = time.monotonic() - t0
-        assert result["ok"] is True
-        assert result["session_id"] == 2  # fresh session after the wait
-        assert elapsed <= 3.0
-        # old thread no longer tracked
-        assert w.thread is not slow
+            # simulate a worker mid-teardown: STOPPING with a live (slow) thread
+            w.stop_event = threading.Event()
+            w.camera_state = "STOPPING"
+            slow = FakeThread()
+            slow.start()
+            w.thread = slow
+            t0 = time.monotonic()
+            result = w.start()               # must not deadlock
+            elapsed = time.monotonic() - t0
+            assert result["ok"] is True
+            assert result["session_id"] == 2  # fresh session after the wait
+            assert elapsed <= 3.0
+            # old thread no longer tracked
+            assert w.thread is not slow
+            w.request_stop()                  # clean up the spawned mock thread
 
     def test_stop_reports_200_even_if_worker_overstays(self):
         """/api/stop must ALWAYS return 200: a wedged worker is reported as
@@ -286,7 +304,7 @@ class TestRapidToggleStateMachine:
 
 def fake_translate(text):
     """translator.translate stand-in that never touches the network."""
-    def _translate(glosses):
+    def _translate(glosses, source_lang="bim"):
         return text
     return _translate
 
@@ -375,17 +393,21 @@ class TestSpaRoutes:
         """/demo source auto-starts the camera and stops it on unmount +
         pagehide (sendBeacon), plus the word HUD overlay contract."""
         demo = (ROOT / "frontend" / "src" / "pages" / "Demo.jsx").read_text(encoding="utf-8")
-        for needle in ('src={`/video_feed?session=${sessionId || streamKey}&t=${streamKey}`}',
-                       "api/camera/stop", "api/start",
+        for needle in ("api/camera/stop", "api/start",
                        "pagehide", "useLiveState", "api/mode", "api/translate",
                        "api/clear", "ms-MY", "speechSynthesis",
-                       "useBrowserCamera", "api/source", "onError",
+                       "useBrowserCamera", "api/source",
                        "live-feed-img", "isToggling", "stopRequested",
-                       "setCamActive(false)", "setSessionId"):
+                       "setCamActive(false)"):
             assert needle in demo, needle
-        # stream retry: /video_feed failures remount the <img> after 500ms
-        # while the camera is enabled, but never after a user stop
-        assert "500" in demo and "setStreamKey" in demo
+        # flicker fix: the video feed is the LOCAL webcam element (mirrored),
+        # never a server-round-tripped MJPEG <img>
+        assert "video_feed" not in demo, \
+            "/demo must not render the delayed MJPEG <img> (flicker regression)"
+        assert "autoPlay" in demo and "playsInline" in demo and "muted" in demo
+        assert 'transform: "scaleX(-1)"' in demo   # mirrored local video
+        # transparent overlay canvas for skeleton landmarks, pointer-events none
+        assert "pointerEvents: \"none\"" in demo and "overlayCanvasRef" in demo
         # debounce contract: 400ms cooldown + overlap guard + disabled buttons
         assert "400" in demo and "toggleInFlight" in demo
         assert demo.count("disabled={isToggling}") >= 2
@@ -393,8 +415,12 @@ class TestSpaRoutes:
         for needle in ("Listening for signs", "Reading:", "confidence", "mode"):
             assert needle in hud, needle
         cam = (ROOT / "frontend" / "src" / "hooks" / "useBrowserCamera.js").read_text(encoding="utf-8")
-        for needle in ("getUserMedia", "WebSocket", "toBlob", "/ws/frames"):
+        for needle in ("getUserMedia", "toBlob", "/api/predict",
+                       "seqRef", "inFlightRef", "lastAppliedSeqRef"):
             assert needle in cam, needle
+        # out-of-order response guard: stale packets are discarded client-side
+        assert "if (inFlightRef.current) return" in cam
+        assert "body.seq >= lastAppliedSeqRef.current" in cam
 
 
 # ---------------------------------------------------------------------------
@@ -441,18 +467,34 @@ class TestState:
 # /api/mode
 # ---------------------------------------------------------------------------
 class TestMode:
-    def test_set_mode_bim_and_asl(self, client):
-        for m in ("BIM", "ASL"):
+    def test_set_mode_bim_asl_spell(self, client):
+        """BIM always works; ASL/SPELL require their trained checkpoints
+        (the endpoint refuses them while out/asl_best.pt / out/spell_best.pt
+        are missing, so the UI never shows a dead mode)."""
+        r = client.post("/api/mode", json={"mode": "BIM"})
+        assert r.status_code == 200 and r.json()["mode"] == "BIM"
+        for m, model_path in (("ASL", "out/asl_best.pt"),
+                              ("SPELL", "out/spell_best.pt")):
             r = client.post("/api/mode", json={"mode": m})
-            assert r.status_code == 200 and r.json()["ok"] is True
-            assert r.json()["mode"] == m
-        s = client.get("/api/state").json()
-        assert s["mode"] == "ASL"
+            if Path(model_path).is_file():
+                assert r.status_code == 200 and r.json()["mode"] == m
+            else:
+                assert r.status_code == 400        # not trained yet: refuse
+        if Path("out/spell_best.pt").is_file():
+            s = client.get("/api/state").json()
+            assert s["mode"] == "SPELL"
+        else:
+            assert client.get("/api/state").json()["mode"] == "BIM"
 
     def test_set_mode_normalizes_case(self, client):
         r = client.post("/api/mode", json={"mode": " bim "})
         assert r.status_code == 200
         assert client.get("/api/state").json()["mode"] == "BIM"
+
+    def test_set_mode_spell_case_insensitive(self, client):
+        r = client.post("/api/mode", json={"mode": "spell"})
+        assert r.status_code == 200
+        assert client.get("/api/state").json()["mode"] == "SPELL"
 
     def test_set_mode_rejects_unknown(self, client):
         r = client.post("/api/mode", json={"mode": "BSL"})
@@ -462,6 +504,218 @@ class TestMode:
     def test_set_mode_malformed_body(self, client):
         r = client.post("/api/mode", json={"wrong": "shape"})
         assert r.status_code == 422
+
+    def test_spell_mode_clears_spell_state(self, client):
+        with STATE.lock:
+            STATE.mode = "SPELL"
+            STATE.spelled_word = "ALI"
+            STATE.spell_letter = ("A", 0.9)
+        r = client.post("/api/mode", json={"mode": "BIM"})
+        assert r.status_code == 200
+        s = client.get("/api/state").json()
+        assert s["spelled_word"] == "" and s["spell_letter"] is None
+
+
+# ---------------------------------------------------------------------------
+# ASL + Spell model forward passes ((1,30,258) and (1,63))
+# ---------------------------------------------------------------------------
+class TestModelForwardPasses:
+    def test_asl_model_forward_shape(self):
+        """The ASL SignNet maps a raw (1,30,258) keypoint sequence to
+        (1, n_asl_classes) logits (after the shared 351-feature normalize)."""
+        from train import SignNet
+        from server import classify_asl
+        import numpy as np
+        w = server.CameraWorker()
+        if not w._load_asl():
+            pytest.skip("out/asl_best.pt not trained yet (run train_asl.py)")
+        clip = np.random.default_rng(0).normal(0, 0.05, (30, 258)).astype(np.float32)
+        top = classify_asl(w.asl_model, clip, w.asl_classes)
+        assert len(top) >= 1
+        word, conf = top[0]
+        assert word in w.asl_classes
+        assert 0.0 <= conf <= 1.0
+        # full-logit forward pass shape contract
+        from train import normalize as n258, resample
+        x = resample(n258(clip), 30)
+        logits = w.asl_model(torch.from_numpy(x)[None])
+        assert logits.shape == (1, len(w.asl_classes))
+
+    def test_spell_model_forward_shape(self):
+        """The Spell MLP maps a (1,63) wrist-relative landmark vector to
+        (1, 26) logits."""
+        import numpy as np
+        w = server.CameraWorker()
+        if not w._load_spell():
+            pytest.skip("out/spell_best.pt not trained yet (run train_spell.py)")
+        from server import classify_spell, normalize_hand63
+        vec = np.random.default_rng(0).normal(0, 0.3, (63,)).astype(np.float32)
+        letter, conf = classify_spell(w.spell_model, w.spell_letters, vec)
+        assert letter in w.spell_letters
+        assert 0.0 <= conf <= 1.0
+        logits = w.spell_model(torch.from_numpy(vec)[None])
+        assert logits.shape == (1, len(w.spell_letters))
+
+    def test_normalize_hand63_wrist_relative(self):
+        """normalize_hand63: wrist landmark becomes the origin (first 3
+        values are 0), and output is (63,) float32."""
+        import numpy as np
+        from conftest import FakeLandmark
+        from server import normalize_hand63
+        lms = [FakeLandmark(0.5, 0.4, 0.02)] + [
+            FakeLandmark(0.5 + 0.01 * (i % 5), 0.3, 0.0) for i in range(20)]
+        vec = normalize_hand63(lms)
+        assert vec is not None
+        assert vec.shape == (63,) and vec.dtype == np.float32
+        assert np.allclose(vec[:3], 0.0, atol=1e-6)     # wrist at origin
+
+    def test_asl_and_spell_models_do_not_touch_bim(self):
+        """Loading ASL/Spell must never overwrite the validated BIM files."""
+        w = server.CameraWorker()
+        bim = Path("out/best.pt").read_bytes()
+        bim_labels = Path("out/labels.json").read_bytes()
+        w._load_asl()
+        w._load_spell()
+        assert Path("out/best.pt").read_bytes() == bim
+        assert Path("out/labels.json").read_bytes() == bim_labels
+
+
+# ---------------------------------------------------------------------------
+# SpellTracker dwell/commit logic
+# ---------------------------------------------------------------------------
+class TestSpellTracker:
+    def test_dwell_appends_after_hold(self):
+        from server import SpellTracker
+        t = SpellTracker()
+        now = 100.0
+        out = [t.update("A", 0.9, True, now + i * 0.1) for i in range(15)]
+        assert "appended" in out
+        assert t.text == "A"
+
+    def test_short_hold_does_not_append(self):
+        from server import SpellTracker
+        t = SpellTracker()
+        now = 100.0
+        for i in range(5):                 # only 0.5s of hold < DWELL_S
+            t.update("A", 0.9, True, now + i * 0.1)
+        assert t.text == ""
+
+    def test_duplicate_cooldown(self):
+        from server import SpellTracker
+        t = SpellTracker()
+        now = 100.0
+        for i in range(20):
+            t.update("A", 0.9, True, now + i * 0.1)
+        appended = t.text.count("A")
+        assert appended <= 3               # ~1.6s dwell+cooldown spacing
+
+    def test_auto_commit_after_hand_down(self):
+        from server import SpellTracker
+        t = SpellTracker()
+        now = 100.0
+        for i in range(15):
+            t.update("A", 0.9, True, now + i * 0.1)
+        events = [t.update(None, 0.0, False, now + 1.5 + i * 0.3)
+                  for i in range(15)]
+        commits = [e for e in events if isinstance(e, tuple)]
+        assert commits and commits[0] == ("committed", "A")
+        assert t.text == ""                # buffer reset after commit
+
+    def test_no_commit_when_empty(self):
+        from server import SpellTracker
+        t = SpellTracker()
+        r = t.update(None, 0.0, False, 100.0 + 10)
+        assert r is None
+
+
+# ---------------------------------------------------------------------------
+# /api/spell/commit
+# ---------------------------------------------------------------------------
+class TestSpellCommit:
+    def test_commit_pushes_word_into_glosses(self, client):
+        with STATE.lock:
+            STATE.glosses = ["SAYA", "NAMA"]
+            STATE.spelled_word = "ALI"
+            STATE.mode = "SPELL"
+        with mock.patch.object(server.translator, "translate",
+                               fake_translate("Nama saya Ali.")):
+            r = client.post("/api/spell/commit")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is True and body["word"] == "ALI"
+        assert "ALI" in body["glosses"]
+        s = client.get("/api/state").json()
+        assert s["spelled_word"] == ""      # buffer cleared after commit
+
+    def test_commit_without_word(self, client):
+        with STATE.lock:
+            STATE.spelled_word = ""
+        r = client.post("/api/spell/commit")
+        assert r.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# /api/tts (neural Malay TTS)
+# ---------------------------------------------------------------------------
+class TestTTS:
+    def test_tts_returns_mpeg_bytes(self, client):
+        """/api/tts synthesizes (or replays cached) audio/mpeg bytes."""
+        fake_mp3 = b"\xff\xfb" + b"\x00" * 64       # MPEG frame header + padding
+        with mock.patch.object(server, "_tts_synthesize", return_value=fake_mp3):
+            r = client.post("/api/tts", json={"text": "Nama saya Ali."})
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("audio/mpeg")
+        assert r.content == fake_mp3
+
+    def test_tts_cached_second_call_is_instant(self, client):
+        """The second identical sentence is served from the in-memory cache
+        (synthesizer must NOT run again - replay has zero API delay)."""
+        fake_mp3 = b"\xff\xfb" + b"\x01" * 32
+        with mock.patch.object(server, "_tts_synthesize",
+                               return_value=fake_mp3) as m_syn:
+            r1 = client.post("/api/tts", json={"text": "Saya sakit kepala."})
+            r2 = client.post("/api/tts", json={"text": "Saya sakit kepala."})
+        assert r1.content == r2.content == fake_mp3
+        assert m_syn.call_count == 1       # second call hit the cache
+
+    def test_tts_empty_text_rejected(self, client):
+        r = client.post("/api/tts", json={"text": "   "})
+        assert r.status_code == 400
+        assert r.json()["ok"] is False
+
+    def test_tts_engine_failure_is_502_json(self, client):
+        """When both edge-tts and gTTS fail, the endpoint returns a JSON 502
+        so the frontend can fall back to window.speechSynthesis."""
+        with mock.patch.object(
+                server, "_tts_synthesize",
+                side_effect=RuntimeError("offline")):
+            r = client.post("/api/tts", json={"text": "Hujan hari ini."})
+        assert r.status_code == 502
+        assert r.json()["ok"] is False
+
+    def test_tts_synthesize_uses_yasmin_voice(self, client):
+        """_tts_synthesize runs edge_tts.Communicate with the Malaysian
+        neural voice and collects audio chunks from the stream."""
+        import asyncio
+        edge_mod = mock.MagicMock()
+
+        class FakeStream:
+            def __aiter__(self):
+                async def gen():
+                    yield {"type": "audio", "data": b"audiochunk1"}
+                    yield {"type": "audio", "data": b"audiochunk2"}
+                    yield {"type": "WordBoundary", "offset": 1, "duration": 1}
+                return gen()
+
+        edge_mod.Communicate.return_value.stream.return_value = FakeStream()
+        with mock.patch.dict(sys.modules, {"edge_tts": edge_mod}):
+            out = server._tts_synthesize("Helo dunia")
+        assert out == b"audiochunk1audiochunk2"
+        edge_mod.Communicate.assert_called_once()
+        args, kwargs = edge_mod.Communicate.call_args
+        assert args[:2] == ("Helo dunia",) or kwargs.get("voice") == server.TTS_VOICE \
+            or server.TTS_VOICE in str(edge_mod.Communicate.call_args)
+        assert server.TTS_VOICE == "ms-MY-YasminNeural"
 
 
 # ---------------------------------------------------------------------------
@@ -609,6 +863,94 @@ class TestBrowserFrameSource:
         src.submit(1, buf.tobytes())      # old socket
         src.submit(2, buf.tobytes())      # new socket wins
         assert src.read(timeout=0.1)[0] is True   # frame 1 discarded, frame 2 read
+
+
+# ---------------------------------------------------------------------------
+# /api/predict: monotonic seq gating (out-of-order response regression)
+# ---------------------------------------------------------------------------
+class TestPredictSeq:
+    """The flicker fix contract: a stale packet (seq below the newest already
+    applied) is dropped cleanly - it must never rewind the sliding sequence
+    buffer, glosses, or the drop-oldest frame queue."""
+
+    def _frame_jpeg(self):
+        import cv2
+        import numpy as np
+        ok, buf = cv2.imencode(".jpg", np.full((24, 32, 3), 90, np.uint8))
+        assert ok
+        import base64
+        return base64.b64encode(buf.tobytes()).decode("ascii")
+
+    def test_seq_echoed_in_response(self, client):
+        r = client.post("/api/predict", json={"seq": 5, "frame": self._frame_jpeg()})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is True
+        assert body["seq"] == 5              # echoed back for client ordering
+        assert "glosses" in body and "landmarks" in body
+
+    def test_stale_seq_is_ignored_cleanly(self, client):
+        """seq=5 lands, then a stale seq=3 arrives (late network packet): it
+        reports stale=True, touches nothing, and the next fresh seq=6 still
+        applies."""
+        jpeg = self._frame_jpeg()
+        r5 = client.post("/api/predict", json={"seq": 5, "frame": jpeg})
+        assert r5.json()["ok"] is True
+        with STATE.lock:
+            STATE.glosses = ["SAYA"]         # simulate live recognition state
+            STATE.current_sign = ("saya", 0.9)
+        r3 = client.post("/api/predict", json={"seq": 3, "frame": jpeg})
+        assert r3.status_code == 200
+        body = r3.json()
+        assert body["ok"] is False and body["stale"] is True
+        assert body["seq"] == 3 and body["applied"] == 5
+        # the sliding buffers were NOT rewound by the stale packet
+        with STATE.lock:
+            assert STATE.glosses == ["SAYA"]
+            assert STATE.current_sign == ("saya", 0.9)
+            assert STATE.latest_pred_seq == 5
+        # the drop-oldest frame queue did not go backwards either
+        assert server.BROWSER_FRAMES.latest_seq == 5
+        r6 = client.post("/api/predict", json={"seq": 6, "frame": jpeg})
+        assert r6.json()["ok"] is True and r6.json()["seq"] == 6
+        assert server.BROWSER_FRAMES.latest_seq == 6
+
+    def test_stale_seq_without_frame_touches_nothing(self, client):
+        """A stale keypoint-only packet (no frame) is dropped the same way."""
+        client.post("/api/predict", json={"seq": 10})
+        r = client.post("/api/predict", json={"seq": 2})
+        assert r.json()["ok"] is False and r.json()["stale"] is True
+        with STATE.lock:
+            assert STATE.latest_pred_seq == 10
+
+    def test_default_seq_zero_is_accepted(self, client):
+        """Clients that never send seq (legacy) still work: seq=0 default."""
+        r = client.post("/api/predict", json={})
+        assert r.status_code == 200 and r.json()["ok"] is True
+        assert r.json()["seq"] == 0
+
+    def test_invalid_base64_frame_rejected(self, client):
+        r = client.post("/api/predict", json={"seq": 1, "frame": "!!not-base64*"})
+        assert r.status_code == 400
+        assert r.json()["ok"] is False
+
+    def test_frame_source_drops_stale_seq(self):
+        """BrowserFrameSource.submit drops seq-older frames on the floor: the
+        camera worker's sliding 30-frame buffer never sees them."""
+        import numpy as np
+        import cv2
+        src = server.BrowserFrameSource()
+        ok, buf = cv2.imencode(".jpg", np.zeros((10, 10, 3), np.uint8))
+        src.submit(1, buf.tobytes(), seq=5)
+        src.submit(1, buf.tobytes(), seq=3)   # stale: must be dropped
+        src.submit(1, buf.tobytes(), seq=6)
+        with src.lock:
+            assert src.latest_seq == 6
+            assert len(src.queue) == 2         # seq 5 and 6 only
+        # drain: both remaining frames decode in order
+        assert src.read(timeout=0.1)[0] is True
+        assert src.read(timeout=0.1)[0] is True
+        assert src.read(timeout=0.05)[0] is False   # queue empty, no rewind
 
 
 

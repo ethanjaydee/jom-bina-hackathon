@@ -146,22 +146,40 @@ class TestClipName:
 class TestSpeaker:
     def test_missing_word_is_logged_not_queued(self, tmp_path, capsys):
         sp = demo.Speaker(folder=tmp_path)
-        sp.say("nonexistent_word_xyz")
-        assert sp.q.empty()
-        assert "nonexistent_word_xyz" in capsys.readouterr().out
+        try:
+            sp.say("nonexistent_word_xyz")
+            assert sp.q.empty()
+            assert "nonexistent_word_xyz" in capsys.readouterr().out
+        finally:
+            sp.close()
 
     def test_existing_word_is_queued(self, tmp_path):
         (tmp_path / "saya.mp3").write_bytes(b"")
         sp = demo.Speaker(folder=tmp_path)
-        sp.say("saya")
-        assert sp.q.qsize() == 1
-        sp.q.get_nowait()  # drain so the daemon thread stays idle
+        try:
+            sp.say("saya")
+            assert sp.q.qsize() == 1
+            sp.q.get_nowait()  # drain so the daemon thread stays idle
+        finally:
+            sp.close()
 
     def test_say_when_disabled_is_silent(self, tmp_path, capsys):
         sp = demo.Speaker(folder=tmp_path)
-        sp.ok = False
-        sp.say("whatever")
-        assert sp.q.empty()
+        try:
+            sp.ok = False
+            sp.say("whatever")
+            assert sp.q.empty()
+        finally:
+            sp.close()
+
+    def test_close_stops_worker_thread(self, tmp_path):
+        """close() must actually end the MCI worker: a lingering daemon
+        blocked in queue.get() crashes the process when a later TestClient
+        portal thread is garbage-collected (Windows access violation)."""
+        sp = demo.Speaker(folder=tmp_path)
+        assert sp._thread.is_alive()
+        sp.close()
+        assert not sp._thread.is_alive()
 
     def test_play_failure_still_closes_alias(self):
         """MCI 'play' can fail (codec/driver hiccup). The current _run loop only

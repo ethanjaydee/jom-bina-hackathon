@@ -106,8 +106,12 @@ def _post(payload: dict) -> dict:
     raise RuntimeError("no HTTP client installed (pip install httpx)")
 
 
-def translate(glosses: list) -> str:
+def translate(glosses: list, source_lang: str = "bim") -> str:
     """Gloss list -> one natural Bahasa Melayu sentence.
+
+    source_lang "bim": glosses are Bahasa Isyarat Malaysia keywords.
+    source_lang "asl": glosses are American Sign Language English keywords
+    (e.g. HELP ME) and are translated into natural Malay.
 
     Uses ILMU GLM 5.3 Flash when ILMU_API_KEY is set and reachable within
     TIMEOUT seconds; otherwise falls back to offline_fallback(). Never raises.
@@ -117,10 +121,18 @@ def translate(glosses: list) -> str:
         return fallback
     try:
         prompt = " ".join(str(g).upper().strip() for g in glosses)
+        system = SYSTEM_PROMPT
+        if source_lang and str(source_lang).lower() == "asl":
+            system = SYSTEM_PROMPT + (
+                "\nGloss yang diterima adalah ASL (American Sign Language) dalam "
+                "bahasa Inggeris (contohnya HELP ME, WHERE HOSPITAL). Terjemah "
+                "maknanya ke Bahasa Melayu yang semula jadi (contoh: HELP ME -> "
+                "\"Tolong saya.\", WHERE HOSPITAL -> \"Hospital di mana?\")."
+            )
         payload = {
             "model": ILMU_MODEL,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system},
                 {"role": "user", "content": prompt},
             ],
             "temperature": TEMPERATURE,

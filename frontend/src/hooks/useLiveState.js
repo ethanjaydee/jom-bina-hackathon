@@ -13,6 +13,9 @@ const INITIAL = {
   malay_sentence: "",
   translation_source: "",
   sentence_id: 0,
+  mode: "BIM",
+  spelled_word: "",
+  spell_letter: null,
 };
 
 export default function useLiveState(enabled) {

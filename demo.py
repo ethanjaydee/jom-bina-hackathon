@@ -179,7 +179,13 @@ def clip_name(gloss):
 
 class Speaker:
     """Plays voice/<word>.mp3 one clip after another in a background thread.
-    Uses the Windows built-in media player (MCI), so no extra packages are needed."""
+    Uses the Windows built-in media player (MCI), so no extra packages are needed.
+
+    The worker thread exits on a None sentinel (close()), so test suites can
+    shut speakers down deterministically instead of leaving daemon threads
+    blocked in queue.get() at interpreter shutdown - those lingering MCI
+    threads crash the process (access violation) when a later TestClient
+    portal thread is garbage-collected."""
 
     def __init__(self, folder):
         self.folder = Path(folder)
@@ -190,7 +196,14 @@ class Speaker:
         elif not self.folder.is_dir():
             print(f"No '{folder}' folder - run make_voice.py first. Running silent.")
         if self.ok:
-            threading.Thread(target=self._run, daemon=True).start()
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def close(self, timeout=1.0):
+        """Stop the worker thread: sentinel None breaks its queue.get()."""
+        if getattr(self, "_thread", None) is not None and self._thread.is_alive():
+            self.q.put(None)
+            self._thread.join(timeout=timeout)
 
     def say(self, word):
         if not self.ok:
@@ -232,6 +245,8 @@ class Speaker:
     def _run(self):
         while True:
             path = self.q.get()
+            if path is None:            # close() sentinel: exit, don't play
+                break
             self._play_one(path)
 
     def _play_one(self, path):
