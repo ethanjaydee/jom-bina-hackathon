@@ -430,11 +430,14 @@ class TestVideoFeed:
         assert b"\xff\xd8FAKEJPEG\xff\xd9" in first
 
     def test_stream_keepalive_when_no_frame(self, client):
+        """No frame yet: the keepalive part is still a VALID JPEG (browsers
+        permanently stop decoding an MJPEG stream after an empty part)."""
         with STATE.lock:
             STATE.frame_jpeg = None
         first = self._first_chunk()
         assert b"--frame" in first           # keepalive chunk, never blocks
-        assert b"\xff\xd8" not in first
+        assert b"\xff\xd8" in first and b"\xff\xd9" in first   # valid JPEG
+        assert first != b""
 
     def test_endpoint_returns_streaming_response(self, client):
         from fastapi.responses import StreamingResponse

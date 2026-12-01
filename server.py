@@ -599,7 +599,14 @@ async def mjpeg_frames():
                    + f"Content-Length: {len(jpeg)}\r\n\r\n".encode()
                    + jpeg + b"\r\n")
         else:
-            yield boundary + b"Content-Type: image/jpeg\r\nContent-Length: 0\r\n\r\n\r\n"
+            # No frame yet (camera warming up): yield a VALID placeholder
+            # JPEG, not an empty part - an empty multipart part makes
+            # browsers flag the stream as a broken image and stop decoding
+            # it permanently, so the feed stays blank even once frames flow.
+            yield (boundary
+                   + b"Content-Type: image/jpeg\r\n"
+                   + f"Content-Length: {len(_PLACEHOLDER_JPEG)}\r\n\r\n".encode()
+                   + _PLACEHOLDER_JPEG + b"\r\n")
         await asyncio.sleep(1 / 30)
 
 
@@ -614,6 +621,18 @@ def video_feed():
                 STATE.status = "detecting"
     return StreamingResponse(mjpeg_frames(),
                              media_type="multipart/x-mixed-replace; boundary=frame")
+
+
+def _make_placeholder_jpeg():
+    """1-pixel deep-navy JPEG shown while the camera warms up, so the
+    browser's <img> MJPEG decoder always receives valid image parts."""
+    ok, buf = cv2.imencode(
+        ".jpg", np.full((2, 2, 3), (30, 14, 8), np.uint8),   # BGR #080E1E
+        [cv2.IMWRITE_JPEG_QUALITY, 70])
+    return buf.tobytes() if ok else b""
+
+
+_PLACEHOLDER_JPEG = _make_placeholder_jpeg()
 
 
 # Built SPA assets (JS/CSS bundles) - mounted last so the routes above
