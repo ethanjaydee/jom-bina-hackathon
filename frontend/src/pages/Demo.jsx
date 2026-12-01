@@ -1,0 +1,452 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import WordHud from "../components/WordHud";
+import HandIllustration from "../components/HandIllustration";
+import useLiveState from "../hooks/useLiveState";
+
+const STATUS_TEXT = {
+  idle: "Kamera sedia — tekan Launch Kamera",
+  detecting: "Mengesan isyarat...",
+  translating: "Menterjemah dengan ILMU...",
+  ready: "Ayat sedia ✦",
+};
+
+async function post(path, body) {
+  try {
+    const r = await fetch(path, {
+      method: "POST",
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return r.ok ? await r.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+function speak(text) {
+  if (!text || !("speechSynthesis" in window)) return;
+  window.speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = "ms-MY";
+  u.rate = 0.95;
+  window.speechSynthesis.speak(u);
+}
+
+export default function Demo() {
+  const [camActive, setCamActive] = useState(false);
+  const [streamKey, setStreamKey] = useState(0);
+  const [mode, setMode] = useState("BIM");
+  const [flash, setFlash] = useState("");
+  const [chat, setChat] = useState([]);           // {kind, label, text}
+  const [input, setInput] = useState("");
+  const lastSpokenId = useRef(0);
+  const lastSentence = useRef("");
+
+  const live = useLiveState(true);
+  const flashTimer = useRef(null);
+
+  const flashStatus = useCallback((text) => {
+    setFlash(text);
+    clearTimeout(flashTimer.current);
+    flashTimer.current = setTimeout(() => setFlash(""), 1800);
+  }, []);
+
+  // ---- camera lifecycle -------------------------------------------------
+  const startCamera = useCallback(async () => {
+    const r = await post("/api/start");
+    if (r && r.ok) {
+      setCamActive(true);
+      setStreamKey(Date.now());       // cache-bust: remount the <img>
+      flashStatus("Kamera dimulakan 🎥");
+    } else {
+      flashStatus("Kamera tidak tersedia");
+    }
+  }, [flashStatus]);
+
+  const stopCamera = useCallback(async () => {
+    await post("/api/camera/stop");
+    setCamActive(false);
+  }, []);
+
+  // auto-start when entering /demo; stop when navigating away (cleanup +
+  // pagehide beacon for hard navigation/close).
+  useEffect(() => {
+    startCamera();
+    const onLeave = () => {
+      try { navigator.sendBeacon("/api/camera/stop"); } catch { /* best effort */ }
+    };
+    window.addEventListener("pagehide", onLeave);
+    window.addEventListener("beforeunload", onLeave);
+    return () => {
+      window.removeEventListener("pagehide", onLeave);
+      window.removeEventListener("beforeunload", onLeave);
+      stopCamera();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ---- auto-speak new sentences + chat bubble ----------------------------
+  useEffect(() => {
+    if (live.sentence_id > lastSpokenId.current && live.malay_sentence) {
+      lastSpokenId.current = live.sentence_id;
+      lastSentence.current = live.malay_sentence;
+      speak(live.malay_sentence);
+      setChat((c) => [...c, { kind: "incoming", label: "Maya (via BIM Camera)", text: live.malay_sentence }]);
+    }
+  }, [live.sentence_id, live.malay_sentence]);
+
+  // ---- actions -----------------------------------------------------------
+  const handleModeSwitch = async (m) => {
+    if (m === mode) return;
+    const prev = mode;
+    setMode(m);
+    const r = await post("/api/mode", { mode: m });
+    if (!r || !r.ok) setMode(prev);       // revert on failure
+    else flashStatus(m === "BIM" ? "Mod BIM aktif ✦" : "Mod ASL aktif ✦");
+  };
+
+  const handleTranslate = async () => {
+    flashStatus("Menterjemah dengan ILMU...");
+    await post("/api/translate");
+  };
+
+  const handleClear = async () => {
+    await post("/api/clear");
+    lastSentence.current = "";
+    setChat([]);
+    flashStatus("Dibersihkan ✨");
+  };
+
+  const handleReplay = () => {
+    if (lastSentence.current) {
+      speak(lastSentence.current);
+      flashStatus("Memainkan semula ayat 🔊");
+    } else {
+      flashStatus("Tiada ayat untuk dimainkan");
+    }
+  };
+
+  const sendMessage = (text) => {
+    const val = text.trim();
+    if (!val) return;
+    setChat((c) => [...c, { kind: "outgoing", label: "Alex (Voice-to-Text)", text: val }]);
+  };
+
+  // ---- hearing-user mic reply (SpeechRecognition, ms-MY) -----------------
+  const [listening, setListening] = useState(false);
+  const recognitionRef = useRef(null);
+  useEffect(() => {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) return undefined;
+    const rec = new SR();
+    rec.lang = "ms-MY";
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.addEventListener("result", (e) => {
+      let text = "";
+      for (let i = e.resultIndex; i < e.results.length; i++) text += e.results[i][0].transcript;
+      setInput(text.trim());
+    });
+    rec.addEventListener("end", () => setListening(false));
+    rec.addEventListener("error", () => setListening(false));
+    recognitionRef.current = rec;
+    return () => { try { rec.stop(); } catch { /* not started */ } };
+  }, []);
+
+  const toggleMic = () => {
+    const rec = recognitionRef.current;
+    if (!rec) { flashStatus("Pelayar tidak menyokong suara"); return; }
+    if (listening) { rec.stop(); setListening(false); }
+    else {
+      try {
+        rec.start();
+        setListening(true);
+        flashStatus("Mendengar balasan anda... 🎤");
+      } catch { /* already started */ }
+    }
+  };
+
+  const statusLabel = flash || STATUS_TEXT[live.status] || STATUS_TEXT.idle;
+  const currentSign = live.current_sign;
+
+  return (
+    <section className="w-full py-6 lg:py-10 relative">
+      {/* Mode toggle (BIM | ASL) */}
+      <div className="flex justify-center mb-6">
+        <div
+          className="inline-flex items-center gap-1 p-1.5 rounded-full"
+          role="tablist"
+          aria-label="Sign language mode"
+          style={{ background: "rgba(15,22,59,0.8)", border: "1px solid rgba(34,44,84,0.6)", boxShadow: "inset 0 1px 3px rgba(0,0,0,0.3)" }}
+        >
+          {["BIM", "ASL"].map((m) => (
+            <button
+              key={m}
+              type="button"
+              role="tab"
+              aria-selected={mode === m}
+              onClick={() => handleModeSwitch(m)}
+              className="px-5 py-2 rounded-full font-label-md font-bold transition-all flex items-center gap-1.5"
+              style={
+                mode === m
+                  ? { background: "#22d3ee", color: "#042f2e", boxShadow: "0 0 16px rgba(34,211,238,0.4)" }
+                  : { color: "var(--on-surface-variant)" }
+              }
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 16 }}>
+                {m === "BIM" ? "sign_language" : "translate"}
+              </span>
+              {m}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter lg:gap-10 items-start">
+        {/* ============ Left Column: Live camera + recognition ============ */}
+        <div className="lg:col-span-7 flex flex-col gap-5 relative">
+          {/* Hanging Star Ornaments */}
+          <div className="absolute -top-7 right-8 flex items-start gap-4 z-20 pointer-events-none">
+            <div className="flex flex-col items-center swaying-star">
+              <div className="w-[1.5px] h-6" style={{ background: "linear-gradient(to bottom, rgba(34,211,238,0.2), rgba(250,204,21,0.6), #facc15)" }} />
+              <svg className="w-5 h-5" viewBox="0 0 24 24" fill="#facc15" style={{ filter: "drop-shadow(0 0 8px rgba(250,204,21,0.8))" }}>
+                <path d="M12 2l2.4 6.8L21.5 10l-5.3 4.8 1.6 7.2L12 18.2 6.2 22l1.6-7.2L2.5 10l7.1-1.2z" />
+              </svg>
+            </div>
+            <div className="flex flex-col items-center swaying-star-2">
+              <div className="w-[1.5px] h-10" style={{ background: "linear-gradient(to bottom, rgba(34,211,238,0.2), rgba(34,211,238,0.6), #22d3ee)" }} />
+              <svg className="w-4 h-4" viewBox="0 0 24 24" fill="#22d3ee" style={{ filter: "drop-shadow(0 0 8px rgba(34,211,238,0.8))" }}>
+                <path d="M12 0L14 8L22 10L15 15L17 23L12 18L7 23L9 15L2 10L10 8z" />
+              </svg>
+            </div>
+          </div>
+
+          {/* Main Translator Card */}
+          <div className="w-full glass-card p-5 lg:p-7 relative" style={{ border: "1px solid rgba(34,211,238,0.3)" }}>
+            {/* Card Header HUD */}
+            <div className="flex items-center justify-between pb-4" style={{ borderBottom: "1px solid rgba(34,44,84,0.6)" }}>
+              <div className="flex items-center gap-3">
+                <div>
+                  <h3 className="font-display text-on-surface leading-tight flex items-center gap-1.5" style={{ fontSize: "1.125rem" }}>
+                    Translator Langsung <span style={{ color: "#facc15", fontSize: "0.75rem" }}>✨</span>
+                  </h3>
+                  <p className="font-label-sm font-semibold" style={{ color: "#2dd4bf" }}>{statusLabel}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => (camActive ? stopCamera() : startCamera())}
+                className="ik-chip-btn"
+                style={{ padding: "0.375rem 0.875rem", color: camActive ? "#2dd4bf" : "#fbbf24" }}
+              >
+                <span className="material-symbols-outlined" style={{ fontSize: 16 }}>{camActive ? "videocam" : "videocam_off"}</span>
+                {camActive ? "Camera ON" : "Camera OFF"}
+              </button>
+            </div>
+
+            {/* Live video wrapper — the feed NEVER collapses to 0px height */}
+            <div
+              className="relative w-full rounded-2xl p-3.5 overflow-hidden my-4"
+              style={{ background: "#090e29", border: "1px solid rgba(34,44,84,0.8)", boxShadow: "inset 0 2px 8px rgba(0,0,0,0.4)" }}
+            >
+              <div
+                className="relative w-full rounded-xl overflow-hidden"
+                style={{ height: "min(58vh, 420px)", background: "rgba(5,8,24,0.9)", border: "1px solid rgba(34,44,84,0.4)" }}
+              >
+                {/* Live MJPEG stream: cache-busting key remounts it whenever
+                    the camera starts; object-fit cover fills the wrapper. */}
+                {camActive ? (
+                  <img
+                    key={streamKey}
+                    src={`/video_feed?t=${streamKey}`}
+                    alt="Live webcam feed"
+                    className="live-feed-img absolute inset-0"
+                    style={{ zIndex: 20 }}
+                    onError={() => setCamActive(false)}
+                  />
+                ) : (
+                  <HandIllustration className="opacity-60" />
+                )}
+
+                {/* Word HUD overlay — always present over feed or artwork */}
+                <WordHud currentSign={camActive ? currentSign : null} mode={mode} status={live.status} />
+
+                {/* audio visualizer bars corner */}
+                <div className="absolute bottom-3 right-3 z-30 flex items-center gap-1 pointer-events-none">
+                  <span className="w-1 h-3 rounded-full" style={{ background: "#2dd4bf" }} />
+                  <span className="w-1 h-5 rounded-full" style={{ background: "#facc15" }} />
+                  <span className="w-1 h-4 rounded-full" style={{ background: "#22d3ee" }} />
+                  <span className="w-1 h-2 rounded-full" style={{ background: "#2dd4bf" }} />
+                </div>
+              </div>
+            </div>
+
+            {/* Launch / camera actions */}
+            <div className="flex flex-wrap items-center gap-3">
+              <button type="button" onClick={() => (camActive ? stopCamera() : startCamera())} className="ik-launch-btn ik-launch-btn--hero" style={{ fontSize: "1.0625rem", padding: "0.875rem 1.75rem" }}>
+                <span>{camActive ? "Hentikan Kamera ✦" : "Launch Kamera ✦"}</span>
+                <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24">
+                  <path d="M5 12h14M12 5l7 7-7 7" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" />
+                </svg>
+              </button>
+              <p className="font-body-sm text-on-surface-variant">
+                Camera starts only when you launch it — and releases the moment you leave this page.
+              </p>
+            </div>
+          </div>
+
+          {/* Accumulated gloss chips */}
+          <div className="glass-card p-5 lg:p-6" style={{ border: "1px solid rgba(45,212,191,0.3)" }}>
+            <h3 className="font-display text-on-surface leading-tight flex items-center gap-1.5 pb-3 mb-3" style={{ fontSize: "1.0625rem", borderBottom: "1px solid rgba(34,44,84,0.6)" }}>
+              <span className="material-symbols-outlined" style={{ color: "#2dd4bf", fontSize: 20 }}>polyline</span>
+              Recognised Glosses <span style={{ color: "#facc15", fontSize: "0.75rem" }}>✨</span>
+            </h3>
+            {live.glosses && live.glosses.length ? (
+              <div className="flex flex-wrap gap-2">
+                {live.glosses.map((g, i) => (
+                  <span key={`${g}-${i}`} className="gloss-chip">{g}</span>
+                ))}
+              </div>
+            ) : (
+              <p className="font-body-sm text-on-surface-variant" style={{ fontStyle: "italic" }}>
+                Glosses will appear here as signs are recognised...
+              </p>
+            )}
+            <div className="flex flex-wrap gap-3 mt-4">
+              <button type="button" onClick={handleClear} className="ik-chip-btn" style={{ padding: "0.375rem 0.875rem" }}>
+                <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#2dd4bf" }}>mop</span>
+                Clear ✦
+              </button>
+              <button type="button" onClick={handleTranslate} className="ik-chip-btn" style={{ padding: "0.375rem 0.875rem" }}>
+                <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#facc15" }}>auto_awesome</span>
+                Translate Now
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* ============ Right Column: translation + chat ============ */}
+        <div className="lg:col-span-5 flex flex-col gap-5 relative">
+          {/* ILMU Malay Translation Card */}
+          <div className="w-full glass-card p-5 lg:p-6" style={{ border: "1px solid rgba(45,212,191,0.3)" }}>
+            <div className="flex items-center justify-between pb-3" style={{ borderBottom: "1px solid rgba(34,44,84,0.6)" }}>
+              <h3 className="font-display text-on-surface leading-tight flex items-center gap-1.5" style={{ fontSize: "1.125rem" }}>
+                <span className="material-symbols-outlined" style={{ color: "#facc15", fontSize: 20 }}>auto_awesome</span>
+                Terjemahan ILMU <span style={{ color: "#facc15", fontSize: "0.75rem" }}>✨</span>
+              </h3>
+              <button type="button" onClick={handleReplay} className="ik-chip-btn">
+                <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#facc15" }}>replay</span>
+                Ulang Ayat
+              </button>
+            </div>
+            <div className="py-4 font-body-md text-on-surface leading-relaxed" style={{ minHeight: "3rem" }}>
+              {live.malay_sentence ? (
+                live.malay_sentence
+              ) : (
+                <em className="text-on-surface-variant">
+                  Ayat akan muncul di sini selepas isyarat dikenali...
+                </em>
+              )}
+            </div>
+            {live.translation_source && (
+              <div className="flex items-center gap-2">
+                <span className="gloss-chip" style={{ color: live.translation_source === "ilmu" ? "#facc15" : "#2dd4bf" }}>
+                  {live.translation_source === "ilmu" ? "ILMU GLM 5.3 Flash" : "Offline fallback"}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Live Chat Stream */}
+          <div className="w-full glass-card p-5 lg:p-6 flex flex-col" style={{ border: "1px solid rgba(34,211,238,0.3)" }}>
+            <h3 className="font-display text-on-surface leading-tight flex items-center gap-1.5 pb-3 mb-3" style={{ fontSize: "1.125rem", borderBottom: "1px solid rgba(34,44,84,0.6)" }}>
+              <span className="material-symbols-outlined" style={{ color: "#22d3ee", fontSize: 20 }}>forum</span>
+              A Little Conversation <span style={{ color: "#facc15", fontSize: "0.75rem" }}>✨</span>
+            </h3>
+            <div className="flex flex-col gap-3 overflow-y-auto pr-1" style={{ maxHeight: 288 }}>
+              {chat.length === 0 && (
+                <p className="font-body-sm text-on-surface-variant" style={{ fontStyle: "italic" }}>
+                  Recognised sentences and voice replies appear here...
+                </p>
+              )}
+              {chat.map((m, i) => (
+                <div key={i} className={m.kind === "incoming" ? "flex flex-col items-start gap-1 max-w-[90%]" : "flex flex-col items-end gap-1 max-w-[90%] self-end"}>
+                  <span className={`font-label-sm font-bold flex items-center gap-1 ${m.kind === "incoming" ? "" : ""}`} style={{ color: m.kind === "incoming" ? "#2dd4bf" : "#22d3ee" }}>
+                    <span className="material-symbols-outlined" style={{ fontSize: 14 }}>
+                      {m.kind === "incoming" ? "sign_language" : "mic"}
+                    </span>
+                    {m.label} ✦
+                  </span>
+                  <div
+                    className="px-4 py-2.5 font-body-md font-semibold shadow-md"
+                    style={
+                      m.kind === "incoming"
+                        ? {
+                            background: "linear-gradient(to right, #2dd4bf, #20b2aa)",
+                            color: "#032822",
+                            borderRadius: "1rem 1rem 1rem 0.25rem",
+                          }
+                        : {
+                            background: "#1b2354",
+                            border: "1px solid rgba(34,211,238,0.5)",
+                            color: "var(--on-surface)",
+                            borderRadius: "1rem 1rem 0.25rem 1rem",
+                            boxShadow: "0 0 12px rgba(34,211,238,0.2)",
+                          }
+                    }
+                  >
+                    {m.text}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Composer HUD */}
+            <div className="mt-4 pt-2.5 rounded-2xl p-2.5" style={{ background: "#0f163b", border: "1px solid rgba(34,44,84,0.6)" }}>
+              <div className="flex items-center gap-1.5 mb-2 px-1 flex-wrap">
+                <button
+                  type="button"
+                  onClick={toggleMic}
+                  className="ik-chip-btn"
+                  style={listening ? { color: "#facc15", borderColor: "rgba(250,204,21,0.5)" } : undefined}
+                >
+                  <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#22d3ee" }}>graphic_eq</span>
+                  {listening ? "Listening..." : "Voice-to-Text"}
+                </button>
+                <Link to="/how-it-works" className="ik-chip-btn" style={{ textDecoration: "none" }}>
+                  <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#2dd4bf" }}>polyline</span>
+                  How it works
+                </Link>
+              </div>
+              <form
+                className="flex items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  sendMessage(input);
+                  setInput("");
+                }}
+              >
+                <input
+                  className="flex-1 text-on-surface font-body-sm rounded-xl px-4 py-2.5 focus:outline-none"
+                  style={{ background: "#050818", border: "1px solid rgba(34,44,84,0.5)", color: "var(--on-surface)" }}
+                  placeholder="Type or use the mic to reply..."
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                />
+                <button
+                  aria-label="Send message"
+                  type="submit"
+                  className="w-10 h-10 rounded-xl flex items-center justify-center transition-all flex-shrink-0 hover:scale-105 active:scale-95"
+                  style={{ background: "#facc15", color: "#422006", boxShadow: "0 0 12px rgba(250,204,21,0.5)", border: "none", cursor: "pointer" }}
+                >
+                  <span className="material-symbols-outlined" style={{ fontSize: 20 }}>send</span>
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

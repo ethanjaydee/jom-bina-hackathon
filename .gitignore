@@ -27,3 +27,7 @@ out/test_correct.npy
 Thumbs.db
 .DS_Store
 *.log
+
+# React frontend build artifacts / node tooling
+frontend/node_modules/
+frontend/dist/

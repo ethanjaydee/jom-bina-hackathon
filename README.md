@@ -3,8 +3,9 @@
 Live webcam sign-language recognizer: MediaPipe Holistic landmarks → SignNet
 (MLP → temporal conv → BiGRU) → recognized Malay glosses on screen, translated
 into natural Malay sentences by ILMU GLM 5.3 Flash and spoken aloud in the
-browser. Ships as a FastAPI web app (static landing page + live translator
-demo page) alongside the desktop OpenCV demo.
+browser. Ships as a FastAPI web app serving a React (Vite + React Router)
+frontend — landing page, how-it-works, features, community, mission, and the
+live `/demo` translator — alongside the desktop OpenCV demo.
 
 **Test metrics on the official held-out split (1,621 clips, 117 classes):**
 
@@ -21,6 +22,7 @@ demo page) alongside the desktop OpenCV demo.
   `pip install torch --index-url https://download.pytorch.org/whl/cu130`)
 - `numpy`, `pandas`, `scikit-learn`, `mediapipe`, `opencv-python`
 - `fastapi`, `uvicorn` (for the web app)
+- Node.js 18+ and npm (only to build the React frontend)
 - `edge-tts` (optional, only to regenerate voice clips)
 - `ILMU_API_KEY` in `.env` (optional; enables ILMU GLM 5.3 Flash
   gloss-to-Malay sentence translation — falls back to an offline template
@@ -33,13 +35,14 @@ demo page) alongside the desktop OpenCV demo.
 | `train.py` | Trains SignNet on the keypoint dataset (GPU required) |
 | `evaluate.py` | Full test-split evaluation: metrics, worst classes, confusions, confidence calibration |
 | `demo.py` | Desktop webcam demo (keys: `q` quit, `c` clear sentence) |
-| `server.py` | FastAPI web app: serves the frontend, runs webcam + recognition + translation |
+| `server.py` | FastAPI web app: serves the built React SPA, runs webcam + recognition + translation |
 | `translator.py` | Gloss → Malay sentence translation via ILMU GLM 5.3 Flash (offline fallback) |
 | `make_voice.py` | One-time generation of `voice/<word>.mp3` clips via Edge TTS |
-| `frontend/index.html` | Static landing page (`/`): Stitch showcase, zero demo functionality, never claims the webcam |
-| `frontend/demo.html` | Live translator page (`/demo`): camera stream, gloss strip, ILMU translation card, chat, TTS replay, BIM/ASL toggle (ASL placeholder) |
-| `frontend/app.js` | Demo page wiring: MJPEG feed, state polling, Web Speech (TTS + voice-to-text), camera lifecycle |
-| `tests/` | 122 pytest tests (unit + end-to-end smoke + web API contract) |
+| `frontend/` | React (Vite + React Router) app: the IsyaratKu cosmic dark UI |
+| `frontend/src/pages/` | Routed pages: `Home` (`/`), `HowItWorks`, `Features`, `Community`, `Mission`, `Demo` (`/demo`) |
+| `frontend/src/styles/theme.css` | Global design system: navy `#070B1E`/`#080d24` cosmos, glass cards, gold `#facc15` + cyan `#22d3ee` accents, starlight animations |
+| `frontend/src/components/WordHud.jsx` | Glassmorphic live word overlay on the camera feed (gloss + confidence + mode) |
+| `tests/` | 133 pytest tests (unit + end-to-end smoke + web API/SPA contract) |
 | `out/best.pt` | Trained model (~4 MB, tracked in git) |
 | `out/labels.json` | Class list + preprocessing constants (must match `best.pt`) |
 | `voice/` | 117 pre-generated Malay audio clips (~1.7 MB total) |
@@ -68,8 +71,16 @@ together — always keep them as a pair.
 ## Usage
 
 ```bash
-# web app (recommended): http://127.0.0.1:8000/ landing, /demo live translator
+# build the React frontend (once, and after any UI change)
+cd frontend && npm install && npm run build && cd ..
+
+# web app (recommended): http://127.0.0.1:8000/ — SPA routes /, /how-it-works,
+# /features, /community, /mission, /demo all served from one port
 venv/Scripts/python -m uvicorn server:app --host 0.0.0.0 --port 8000
+
+# frontend development with hot reload: vite on :5173, /api and /video_feed
+# proxied to the FastAPI server on :8000 (run both)
+cd frontend && npm run dev
 
 # train (GPU, ~6 min) — writes out/best.pt + out/labels.json
 venv/Scripts/python -u train.py
@@ -89,12 +100,19 @@ venv/Scripts/python -m pytest tests/
 
 ### Web app behavior
 
-- `/` is a static showcase — no scripts, no camera. Clicking **Launch Live
-  Translator** navigates to `/demo`.
-- `/demo` holds the full translator. The webcam starts **only** when you click
-  **Launch Kamera** (`POST /api/start`), and is released automatically when
-  you leave the page (`navigator.sendBeacon("/api/camera/stop")` on
-  `pagehide`/`beforeunload`), so the camera light turns off immediately.
+- `/`, `/how-it-works`, `/features`, `/community`, `/mission` are static
+  React showcase routes — no camera. Every page shares the cosmic navbar with
+  one unified **Launch Live Translator** CTA routing to `/demo`.
+- `/demo` holds the full translator: live MJPEG feed with the word HUD overlay
+  (current sign + confidence + BIM/ASL mode tag, polled from `GET /api/state`
+  every 200 ms), gloss chips, ILMU translation card, Malay TTS replay, and the
+  hearing-user mic reply (SpeechRecognition, `ms-MY`).
+- The webcam starts when you enter `/demo` (or click **Launch Kamera**,
+  `POST /api/start`), and is released automatically when you navigate away
+  (`useEffect` cleanup + `navigator.sendBeacon("/api/camera/stop")` on
+  `pagehide`), so the camera light turns off immediately.
+- The `BIM | ASL` toggle switches the recognition mode tag via
+  `POST /api/mode` and is reflected in `/api/state` and the HUD.
 - Sign-to-text runs locally (MediaPipe + SignNet, no data leaves your machine
   until translation). Glosses are translated to a Malay sentence by ILMU GLM
   5.3 Flash when `ILMU_API_KEY` is set; otherwise an offline fallback joins

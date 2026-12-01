@@ -33,6 +33,7 @@ def client():
         STATE.translation_source = ""
         STATE.sentence_id = 0
         STATE.translating = False
+        STATE.mode = "BIM"
     server.WORKER = server.CameraWorker()
     server.WORKER.model = None        # simulate "not loaded" for /api/start
 
@@ -101,56 +102,96 @@ def fake_translate(text):
 
 
 # ---------------------------------------------------------------------------
-# static frontend
+# React SPA (frontend/dist) + video feed contract
 # ---------------------------------------------------------------------------
-class TestStaticFrontend:
-    def test_landing_is_static_showcase(self, client):
-        """/ serves the illustration landing page with NO demo bindings."""
-        r = client.get("/")
-        assert r.status_code == 200
-        assert "IsyaratKu" in r.text
-        # static showcase content present (hand-artwork, no ids)
-        assert "Neural Constellation" not in r.text or "starlight" in r.text
-        assert "Constellation Hand Tracking" in r.text      # illustration card
-        assert 'href="/demo"' in r.text                     # CTA to the demo page
-        # zero demo functionality on the landing page
-        assert "app.js" not in r.text                     # no wiring script
-        assert "video_feed" not in r.text                 # no camera stream
-        for hook in ("demoChatContainer", "trackingCanvas", "camToggleBtn",
-                     "chatForm", "chatInput", "statusIndicator"):
-            assert f'id="{hook}"' not in r.text, f"demo hook leaked to /: {hook}"
+SPA_ALL_ROUTES = ("/", "/demo", "/how-it-works", "/features", "/community", "/mission")
 
-    def test_demo_page_served(self, client):
-        """/demo carries the live translator UI and app.js wiring."""
+
+@pytest.fixture(scope="class")
+def spa_built():
+    """Skip SPA-serving tests when frontend/dist has not been built yet."""
+    if not (ROOT / "frontend" / "dist" / "index.html").is_file():
+        pytest.skip("frontend/dist not built - run `npm run build` in frontend/")
+    return True
+
+
+class TestSpaRoutes:
+    @pytest.mark.usefixtures("spa_built")
+    def test_all_spa_routes_serve_index(self, client):
+        """Every React Router route resolves to the SPA shell (200, no-cache)."""
+        for route in SPA_ALL_ROUTES:
+            r = client.get(route)
+            assert r.status_code == 200, route
+            assert "IsyaratKu" in r.text
+            assert "<div id=\"root\">" in r.text
+            assert "text/javascript" in r.headers.get("content-type", "") or \
+                "text/html" in r.headers.get("content-type", "")
+            assert r.headers.get("cache-control") == "no-cache"
+
+    @pytest.mark.usefixtures("spa_built")
+    def test_spa_assets_served(self, client):
+        """/assets/* bundles (JS/CSS) are served from frontend/dist."""
         r = client.get("/demo")
+        import re
+        m = re.search(r'src="(/assets/[^"]+\.js)"', r.text)
+        assert m, "no JS bundle reference in the SPA shell"
+        a = client.get(m.group(1))
+        assert a.status_code == 200
+        assert "javascript" in a.headers["content-type"]
+
+    @pytest.mark.usefixtures("spa_built")
+    def test_unknown_page_falls_back_to_spa(self, client):
+        """Deep links unknown to FastAPI fall back to the SPA shell."""
+        r = client.get("/some/unknown/client-route")
         assert r.status_code == 200
-        assert 'src="/static/app.js"' in r.text
-        assert "sendBeacon" in r.text                     # pagehide camera release
-        for hook in ("trackingCanvas", "recognizedText", "statusIndicator",
-                     "camToggleBtn", "camStatusText", "chatForm", "chatInput",
-                     "demoChatContainer", "malayTranslation", "launchDemoBtn"):
-            assert f'id="{hook}"' in r.text, f"missing demo id hook: {hook}"
+        assert "<div id=\"root\">" in r.text
 
-    def test_demo_shares_landing_styles(self):
-        """/demo uses the exact same head/fonts/styles as the landing page."""
-        index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
-        demo = (ROOT / "frontend" / "demo.html").read_text(encoding="utf-8")
+    def test_unknown_api_route_is_404_json(self, client):
+        """API paths must NOT fall back to the SPA (no HTML error pages)."""
+        r = client.get("/api/definitely-not-an-endpoint")
+        assert r.status_code == 404
+        assert r.headers["content-type"].startswith("application/json")
 
-        def head_of(html):
-            return html.split("</head>")[0]
-        head_index, head_demo = head_of(index), head_of(demo)
-        # both pages load the identical Google Fonts and Tailwind setup
+    def test_index_html_references_fonts_and_theme(self):
+        """The SPA shell keeps the exact cosmic design system fonts."""
+        html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
         for needle in ("Material+Symbols+Outlined", "Fredoka", "Nunito",
-                       "Quicksand", "cdn.tailwindcss.com", "tailwind-config"):
-            assert needle in head_index and needle in head_demo, needle
+                       "Quicksand", "theme.css"):
+            assert needle in html, needle
 
-    def test_app_js_served_and_guarded(self, client):
-        r = client.get("/static/app.js")
-        assert r.status_code == 200
-        assert "video_feed" in r.text
-        assert "speechSynthesis" in r.text
-        # the demo-page guard: no-op when the workspace markup is absent
-        assert 'getElementById("demoChatContainer")' in r.text
+    def test_theme_css_contains_design_tokens(self):
+        css = (ROOT / "frontend" / "src" / "styles" / "theme.css").read_text(encoding="utf-8")
+        for token in ("--primary: #22d3ee", "--tertiary: #facc15", "#080d24",
+                      "gentle-twinkle", "starry-glow-yellow", "hud-pill",
+                      "live-feed-img"):
+            assert token in css, token
+
+    def test_frontend_sources_exist(self):
+        """The React app source tree is complete (all 6 routed pages)."""
+        pages = ROOT / "frontend" / "src" / "pages"
+        for page in ("Home", "HowItWorks", "Features", "Community",
+                     "Mission", "Demo"):
+            assert (pages / f"{page}.jsx").is_file(), page
+        for comp in ("Navbar", "Footer", "LaunchButton", "WordHud"):
+            assert (ROOT / "frontend" / "src" / "components" / f"{comp}.jsx").is_file(), comp
+        assert (ROOT / "frontend" / "src" / "hooks" / "useLiveState.js").is_file()
+
+    def test_vite_proxy_config(self):
+        cfg = (ROOT / "frontend" / "vite.config.js").read_text(encoding="utf-8")
+        assert '"/api"' in cfg and '"/video_feed"' in cfg
+        assert "http://localhost:8000" in cfg
+
+    def test_demo_page_wires_camera_lifecycle(self):
+        """/demo source auto-starts the camera and stops it on unmount +
+        pagehide (sendBeacon), plus the word HUD overlay contract."""
+        demo = (ROOT / "frontend" / "src" / "pages" / "Demo.jsx").read_text(encoding="utf-8")
+        for needle in ('src={`/video_feed?t=${streamKey}`}', "api/camera/stop",
+                       "pagehide", "useLiveState", "api/mode", "api/translate",
+                       "api/clear", "ms-MY", "speechSynthesis"):
+            assert needle in demo, needle
+        hud = (ROOT / "frontend" / "src" / "components" / "WordHud.jsx").read_text(encoding="utf-8")
+        for needle in ("Listening for signs", "Reading:", "confidence", "mode"):
+            assert needle in hud, needle
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +208,7 @@ class TestState:
         assert s["malay_sentence"] == ""
         assert s["translation_source"] == ""
         assert s["sentence_id"] == 0
+        assert s["mode"] == "BIM"
 
     def test_state_reflects_locked_values(self, client):
         with STATE.lock:
@@ -177,6 +219,42 @@ class TestState:
         assert s["glosses"] == ["SAYA", "SAKIT", "KEPALA"]
         assert s["current_sign"] == {"gloss": "sakit", "confidence": 0.87}
         assert s["status"] == "detecting"
+
+    def test_state_carries_mode_for_hud(self, client):
+        """/api/state exposes the recognition mode used by the live HUD tag."""
+        with STATE.lock:
+            STATE.mode = "ASL"
+            STATE.current_sign = ("sakit", 0.94)
+        s = client.get("/api/state").json()
+        assert s["mode"] == "ASL"
+        assert s["current_sign"]["confidence"] == 0.94
+
+
+# ---------------------------------------------------------------------------
+# /api/mode
+# ---------------------------------------------------------------------------
+class TestMode:
+    def test_set_mode_bim_and_asl(self, client):
+        for m in ("BIM", "ASL"):
+            r = client.post("/api/mode", json={"mode": m})
+            assert r.status_code == 200 and r.json()["ok"] is True
+            assert r.json()["mode"] == m
+        s = client.get("/api/state").json()
+        assert s["mode"] == "ASL"
+
+    def test_set_mode_normalizes_case(self, client):
+        r = client.post("/api/mode", json={"mode": " bim "})
+        assert r.status_code == 200
+        assert client.get("/api/state").json()["mode"] == "BIM"
+
+    def test_set_mode_rejects_unknown(self, client):
+        r = client.post("/api/mode", json={"mode": "BSL"})
+        assert r.status_code == 400
+        assert r.json()["ok"] is False
+
+    def test_set_mode_malformed_body(self, client):
+        r = client.post("/api/mode", json={"wrong": "shape"})
+        assert r.status_code == 422
 
 
 # ---------------------------------------------------------------------------
@@ -314,6 +392,23 @@ class TestVideoFeed:
         r = server.video_feed()
         assert isinstance(r, StreamingResponse)
         assert r.media_type.startswith("multipart/x-mixed-replace")
+        assert r.media_type.endswith("boundary=frame")
+
+    def test_video_feed_http_headers(self, client):
+        """/video_feed responds with the multipart/x-mixed-replace content type
+        the browser <img> MJPEG decoder requires, and yields a valid JPEG
+        frame chunk (SOI/EOI markers) when a frame is available. Only the
+        first chunk is read - the stream itself is infinite by design."""
+        with STATE.lock:
+            STATE.frame_jpeg = b"\xff\xd8FAKEJPEG\xff\xd9"
+        with client.stream("GET", "/video_feed") as r:
+            assert r.status_code == 200
+            assert r.headers["content-type"].startswith("multipart/x-mixed-replace")
+            assert "boundary=frame" in r.headers["content-type"]
+            chunk = next(r.iter_bytes())    # first frame chunk, then stop
+        assert chunk.startswith(b"--frame\r\nContent-Type: image/jpeg\r\n")
+        assert b"\xff\xd8FAKEJPEG\xff\xd9" in chunk   # full JPEG frame bytes
+        assert f"Content-Length: {len(b'\xff\xd8FAKEJPEG\xff\xd9')}".encode() in chunk
 
 
 # ---------------------------------------------------------------------------

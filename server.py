@@ -1,12 +1,18 @@
 """
-FastAPI bridge between the Stitch "IsyaratKu" frontend and the BIM recognizer.
+FastAPI bridge between the React (Vite) "IsyaratKu" frontend and the BIM
+recognizer.
 
-Serves frontend/ statically and runs the webcam + MediaPipe + SignNet +
-SentenceBuilder pipeline in a background thread (all state behind a lock).
-The endpoints never touch the camera directly, so the frame loop never blocks.
+Serves the built React app (frontend/dist) as an SPA and runs the webcam +
+MediaPipe + SignNet + SentenceBuilder pipeline in a background thread (all
+state behind a lock). The endpoints never touch the camera directly, so the
+frame loop never blocks.
 
-Run:  venv/Scripts/python -m uvicorn server:app --host 0.0.0.0 --port 8000
+Run:  cd frontend && npm install && npm run build   (once)
+      venv/Scripts/python -m uvicorn server:app --host 0.0.0.0 --port 8000
 (keep demo.py closed - only one process can claim the webcam.)
+
+Development: `npm run dev` in frontend/ serves the app on :5173 with /api and
+/video_feed proxied to this server, so no rebuild is needed per change.
 """
 import asyncio
 import json
@@ -53,6 +59,7 @@ class AppState:
         self.sentence_id = 0         # increments on every new translated sentence
         self.frame_jpeg = None       # last annotated frame, as JPEG bytes
         self.translating = False     # a translation request is in flight
+        self.mode = "BIM"            # recognition language: BIM | ASL (UI toggle)
 
 
 STATE = AppState()
@@ -68,6 +75,7 @@ def _snapshot():
             "malay_sentence": STATE.malay_sentence,
             "translation_source": STATE.translation_source,
             "sentence_id": STATE.sentence_id,
+            "mode": STATE.mode,
         }
 
 
@@ -336,16 +344,48 @@ def _shutdown():
 # ----------------------------------------------------------------------------
 # Endpoints
 # ----------------------------------------------------------------------------
+# SPA routes served from frontend/dist (built via `npm run build` in frontend/).
+SPA_ROUTES = ("/", "/demo", "/how-it-works", "/features", "/community", "/mission")
+DIST = Path(__file__).parent / "frontend" / "dist"
+
+
+def _spa(route_path="/"):
+    """Serve a React Router page, falling back to dist/index.html when the
+    app has not been built yet (dev mode: vite serves on :5173 instead)."""
+    index = DIST / "index.html"
+    if not index.is_file():
+        return JSONResponse(
+            {"error": "frontend not built - run `npm install && npm run build` in frontend/, "
+                      "or use the Vite dev server (npm run dev) during development"},
+            status_code=503)
+    return FileResponse(index, headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/")
-def index():
-    """Static showcase landing page - zero demo functionality, no camera."""
-    return FileResponse(Path(__file__).parent / "frontend" / "index.html")
-
-
 @app.get("/demo")
-def demo_page():
-    """Live translator workspace - the only page that wires app.js."""
-    return FileResponse(Path(__file__).parent / "frontend" / "demo.html")
+@app.get("/how-it-works")
+@app.get("/features")
+@app.get("/community")
+@app.get("/mission")
+def spa_page():
+    """React Router pages share one index.html; the client router picks the view."""
+    return _spa()
+
+
+class ModeBody(BaseModel):
+    mode: str
+
+
+@app.post("/api/mode")
+def set_mode(body: ModeBody):
+    """Switch the recognition language tag shown by the live HUD (BIM | ASL)."""
+    mode = body.mode.strip().upper()
+    if mode not in ("BIM", "ASL"):
+        return JSONResponse({"ok": False, "error": "mode must be BIM or ASL"},
+                            status_code=400)
+    with STATE.lock:
+        STATE.mode = mode
+    return {"ok": True, "mode": mode}
 
 
 @app.get("/api/state")
@@ -461,6 +501,15 @@ def video_feed():
                              media_type="multipart/x-mixed-replace; boundary=frame")
 
 
-# static assets (DESIGN.md, screen.png, app.js...) - mounted last so / and
-# the API routes above take precedence.
-app.mount("/static", StaticFiles(directory=Path(__file__).parent / "frontend"), name="static")
+# Built SPA assets (JS/CSS bundles) - mounted last so the routes above
+# (/, /demo, /api/*, /video_feed) take precedence. 404s anywhere else fall
+# back to the SPA index so React Router handles client-side deep links.
+app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
+
+
+@app.exception_handler(404)
+async def _spa_fallback(request, exc):
+    """Unknown non-API paths return the SPA shell (client-side routing)."""
+    if request.url.path.startswith(("/api/", "/assets/", "/video_feed")):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    return _spa()
