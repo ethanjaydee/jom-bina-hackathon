@@ -462,7 +462,10 @@ class CameraWorker:
         builder = SentenceBuilder()    # no leftover glosses/timeouts
         ts_ms = 0                       # restart the VIDEO-mode clock
         with self.lock:
-            self.camera_state = "RUNNING"
+            if self.stop_event is stop_event:
+                self.camera_state = "RUNNING"
+            # else: a stop already landed during init - the loop below exits
+            # immediately via stop_event; never advertise RUNNING.
         try:
             while not stop_event.is_set():
                 if self.frame_source is not None:

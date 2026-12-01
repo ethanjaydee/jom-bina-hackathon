@@ -76,11 +76,12 @@ class TestCameraControl:
         assert r.json()["session_id"] == 1
         m_start.assert_called_once()
 
-    def test_start_camera_without_model_stays_idle(self, client):
+    def test_start_camera_without_model_stays_idle(self):
         """No model loaded (missing weights): the state machine's start()
-        reports not-ok and stays STOPPED (tested directly - the client
-        fixture stubs start at class level, and the endpoint's relay of this
-        result is covered by test_start_camera_invokes_worker)."""
+        reports not-ok and stays STOPPED. Deliberately NOT using the client
+        fixture - it stubs CameraWorker.start at class level, and the
+        endpoint's relay of this result is covered by
+        test_start_camera_invokes_worker."""
         w = server.CameraWorker()
         w.model = None
         r = w.start()
