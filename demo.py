@@ -11,11 +11,13 @@ How it works: while at least one hand is raised, frames are recorded. When hands
 with no signing (SENTENCE_PAUSE seconds) the sentence ends and a new one starts.
 Speech: plays pre-generated voice/<word>.mp3 clips (make them once with make_voice.py).
 """
+import asyncio
 import ctypes
 import json
 import queue
 import re
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -64,6 +66,8 @@ SPEAK_MODE = "word"    # "word": say each word right after it is recognized
                        # "off": no sound
 VOICE_DIR = "voice"    # folder of <word>.mp3 clips made by make_voice.py
 TASK_MODEL = "holistic_landmarker.task"   # MediaPipe Tasks model for the new API
+TRANSLATE_SENTENCES = True   # gloss sequence -> natural Malay sentence via ILMU
+                             # GLM 5.3 Flash (offline fallback if unreachable)
 
 mp_holistic = mp_vision.PoseLandmarksConnections     # POSE_LANDMARKS
 mp_hand_conn = mp_vision.HandLandmarksConnections.HAND_CONNECTIONS
@@ -197,6 +201,34 @@ class Speaker:
         else:
             print(f"(no audio file for '{word}')")
 
+    def say_file(self, path):
+        """Queue an arbitrary audio file (e.g. a synthesized sentence mp3)."""
+        if self.ok:
+            self.q.put(str(Path(path).resolve()))
+
+    def synthesize(self, sentence, cache_dir=Path(tempfile.gettempdir()) / "bim_tts"):
+        """Sentence -> spoken mp3 via edge-tts (ms-MY voice). Returns the file
+        path, or None if edge-tts is missing or offline (caller falls back)."""
+        if not sentence:
+            return None
+        try:
+            import edge_tts
+        except ImportError:
+            return None
+        key = re.sub(r"[^\w]+", "_", sentence.lower()).strip("_")[:80] or "sentence"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        path = cache_dir / f"{key}.mp3"
+        if path.exists():                    # repeated sentences are instant
+            return path
+        try:
+            asyncio.run(edge_tts.Communicate(
+                sentence, "ms-MY-YasminNeural", rate="-10%").save(str(path)))
+            return path
+        except Exception as e:
+            print(f"(sentence speech offline: {type(e).__name__}: {e})", file=sys.stderr)
+            path.unlink(missing_ok=True)
+            return None
+
     def _run(self):
         while True:
             path = self.q.get()
@@ -211,6 +243,66 @@ class Speaker:
         elif mci("play clip wait", None, 0, None) != 0:
             print(f"(could not play '{path}': MCI play failed)", file=sys.stderr)
         mci("close clip", None, 0, None)
+
+
+class SentenceTranslator:
+    """Turns a finished gloss sequence into a natural Malay sentence and speaks
+    it, entirely off the frame loop. The demo's main thread only ever calls
+    submit(); results appear via the .glosses/.sentence attributes it reads
+    when drawing the overlay (a torn read shows a stale line for one frame,
+    which is harmless)."""
+
+    def __init__(self, speaker=None, enabled=True):
+        self.speaker = speaker
+        self.enabled = enabled
+        self.glosses = ""        # last completed raw gloss line, e.g. "SAYA SAKIT KEPALA"
+        self.sentence = ""       # translated Malay sentence ("" until it arrives)
+        self._busy = False       # one in-flight request at a time
+        self._lock = threading.Lock()
+
+    def submit(self, words):
+        """Dispatch translation of the completed gloss list in a daemon thread.
+        Duplicate triggers for the same sequence while one is in flight are ignored."""
+        words = list(words or [])
+        if not words:
+            return
+        self.glosses = " ".join(words).upper()
+        self.sentence = "Menterjemah..."
+        if not self.enabled:
+            self.sentence = ""
+            return
+        with self._lock:
+            if self._busy:
+                print(f"(translation already running - skipping '{self.glosses}')")
+                return
+            self._busy = True
+        threading.Thread(target=self._translate, args=(words,), daemon=True).start()
+
+    def _translate(self, words):
+        try:
+            import translator
+            sentence = translator.translate(words)
+            with self._lock:
+                self.sentence = sentence
+            if self.speaker and sentence:
+                self._speak(words, sentence)
+        except Exception as e:              # never let the daemon die loudly
+            with self._lock:
+                self.sentence = ""
+            print(f"(translation thread error: {type(e).__name__}: {e})", file=sys.stderr)
+        finally:
+            with self._lock:
+                self._busy = False
+
+    def _speak(self, words, sentence):
+        """Full Malay sentence via edge-tts; if synthesis fails (offline),
+        fall back to the pre-made per-word clips."""
+        path = self.speaker.synthesize(sentence)
+        if path:
+            self.speaker.say_file(path)
+        else:
+            for w in words:
+                self.speaker.say(w)
 
 
 @torch.no_grad()
@@ -255,6 +347,7 @@ def main():
     seg = SignSegmenter()
     builder = SentenceBuilder()
     speaker = Speaker(VOICE_DIR) if SPEAK_MODE != "off" else None
+    translator_ui = SentenceTranslator(speaker, enabled=TRANSLATE_SENTENCES)
     previous, last_top, last_time = "", [], 0.0
     timestamp_ms = 0
 
@@ -293,9 +386,11 @@ def main():
             if done:
                 previous = " ".join(s[0][0] for s in done)
                 print("sentence:", previous)
-                if speaker and SPEAK_MODE == "sentence":
-                    for s in done:
-                        speaker.say(s[0][0])
+                words = [s[0][0] for s in done]
+                translator_ui.submit(words)    # background: translate + speak
+                if (not TRANSLATE_SENTENCES) and speaker and SPEAK_MODE == "sentence":
+                    for w in words:            # legacy word-by-word speech
+                        speaker.say(w)
 
             # Draw on the frame, then mirror it for display only.
             mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_holistic.POSE_LANDMARKS)
@@ -317,9 +412,17 @@ def main():
                     cv2.putText(disp, f"{i + 1}. {w} {c:.0%}", (10, 105 + 25 * i),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
             if previous:
-                cv2.putText(disp, previous, (10, disp.shape[0] - 50),
+                cv2.putText(disp, previous, (10, disp.shape[0] - 90),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (180, 180, 180), 2)
-            cv2.putText(disp, builder.text(), (10, disp.shape[0] - 15),
+            if translator_ui.glosses:
+                cv2.putText(disp, f"Gloss: {translator_ui.glosses}", (10, disp.shape[0] - 55),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 200, 200), 2)
+            if translator_ui.sentence:
+                pending = translator_ui.sentence == "Menterjemah..."
+                cv2.putText(disp, f"Ayat: {translator_ui.sentence}", (10, disp.shape[0] - 25),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.9,
+                            (0, 180, 255) if pending else (0, 255, 0), 2)
+            cv2.putText(disp, builder.text(), (10, disp.shape[0] - 120),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
 
             cv2.imshow("BIM sign recognizer", disp)
