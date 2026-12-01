@@ -2,7 +2,9 @@
 Live BIM sign recognizer: webcam -> MediaPipe Holistic -> SignNet -> word on screen.
 
 Put this file in the same folder as train.py and the out/ folder (best.pt, labels.json).
-Run:  py -3.11 demo.py        Keys: q = quit, c = clear sentences
+Run:  venv/Scripts/python demo.py     Keys: q = quit, c = clear sentence
+Uses the MediaPipe Tasks API (HolisticLandmarker, VIDEO mode) with the model file
+holistic_landmarker.task (downloaded once from the MediaPipe model storage).s
 
 How it works: while at least one hand is raised, frames are recorded. When hands drop
 (or the clip gets too long) the recorded clip is classified as one sign. After a pause
@@ -34,6 +36,8 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import torch
+from mediapipe.tasks.python import BaseOptions
+from mediapipe.tasks.python import vision as mp_vision
 
 from train import SignNet, predict_ready   # same preprocessing as training
 
@@ -59,35 +63,38 @@ SPEAK_MODE = "word"    # "word": say each word right after it is recognized
                        # "sentence": say all the words of the sentence when the pause ends
                        # "off": no sound
 VOICE_DIR = "voice"    # folder of <word>.mp3 clips made by make_voice.py
+TASK_MODEL = "holistic_landmarker.task"   # MediaPipe Tasks model for the new API
 
-mp_holistic = mp.solutions.holistic
-mp_draw = mp.solutions.drawing_utils
+mp_holistic = mp_vision.PoseLandmarksConnections     # POSE_LANDMARKS
+mp_hand_conn = mp_vision.HandLandmarksConnections.HAND_CONNECTIONS
+mp_draw = mp_vision.drawing_utils
 
 
 # ----------------------------------------------------------------------------
 # Landmarks -> the same 258 features as the dataset: pose(33x4) + left hand + right hand
 # ----------------------------------------------------------------------------
 def extract(res) -> np.ndarray:
+    # Tasks API: each field is a flat list of NormalizedLandmark (empty when absent).
     if res.pose_landmarks:
-        pose = np.array([[l.x, l.y, l.z, l.visibility] for l in res.pose_landmarks.landmark]).ravel()
+        pose = np.array([[l.x, l.y, l.z, l.visibility] for l in res.pose_landmarks]).ravel()
     else:
         pose = np.zeros(132)
 
     def hand(h):
         if h:
-            return np.array([[l.x, l.y, l.z] for l in h.landmark]).ravel()
+            return np.array([[l.x, l.y, l.z] for l in h]).ravel()
         return np.zeros(63)
 
     return np.concatenate([pose, hand(res.left_hand_landmarks), hand(res.right_hand_landmarks)])
 
 
 def hands_raised(res) -> bool:
-    wrists = [h.landmark[0].y for h in (res.left_hand_landmarks, res.right_hand_landmarks) if h]
+    wrists = [h[0].y for h in (res.left_hand_landmarks, res.right_hand_landmarks) if h]
     if not wrists:
         return False
     if not res.pose_landmarks:
         return True
-    p = res.pose_landmarks.landmark
+    p = res.pose_landmarks
     shoulder_y = (p[11].y + p[12].y) / 2
     width = abs(p[11].x - p[12].x)
     return min(wrists) < shoulder_y + RAISE_FACTOR * width
@@ -191,28 +198,54 @@ class Speaker:
             print(f"(no audio file for '{word}')")
 
     def _run(self):
-        mci = ctypes.windll.winmm.mciSendStringW
         while True:
             path = self.q.get()
-            if mci(f'open "{path}" type mpegvideo alias clip', None, 0, None) == 0:
-                mci("play clip wait", None, 0, None)
-                mci("close clip", None, 0, None)
+            self._play_one(path)
+
+    def _play_one(self, path):
+        """Play one file. Always closes the alias, and reports MCI failures instead
+        of silently dropping the clip (a leaked alias would wedge later playback)."""
+        mci = ctypes.windll.winmm.mciSendStringW
+        if mci(f'open "{path}" type mpegvideo alias clip', None, 0, None) != 0:
+            print(f"(could not play '{path}': MCI open failed)", file=sys.stderr)
+        elif mci("play clip wait", None, 0, None) != 0:
+            print(f"(could not play '{path}': MCI play failed)", file=sys.stderr)
+        mci("close clip", None, 0, None)
 
 
 @torch.no_grad()
 def classify(model, clip, classes):
     x = predict_ready(clip)                                   # (FIXED_LEN, 351)
     probs = torch.softmax(model(torch.from_numpy(x)[None]), 1)[0]
-    top = torch.topk(probs, 3)
+    top = torch.topk(probs, min(3, len(classes)))
     return [(classes[int(i)], float(v)) for v, i in zip(top.values, top.indices)]
 
 
 def main():
+    labels_file = Path(LABELS_PATH)
+    if not labels_file.is_file():
+        raise SystemExit(f"Labels file not found: {LABELS_PATH} - run train.py first.")
     meta = json.load(open(LABELS_PATH, encoding="utf-8"))
     classes = meta["classes"]
+
+    model_file = Path(MODEL_PATH)
+    if not model_file.is_file():
+        raise SystemExit(f"Model file not found: {MODEL_PATH} - run train.py first.")
     model = SignNet(n_classes=len(classes))
-    model.load_state_dict(torch.load(MODEL_PATH, map_location="cpu"))
+    try:
+        model.load_state_dict(torch.load(MODEL_PATH, map_location="cpu", weights_only=True))
+    except RuntimeError as e:
+        raise SystemExit(
+            f"{MODEL_PATH} does not match {LABELS_PATH} ({len(classes)} classes): {e}\n"
+            "Re-run train.py so best.pt and labels.json come from the same training run."
+        ) from e
     model.eval()
+
+    if not Path(TASK_MODEL).is_file():
+        raise SystemExit(
+            f"MediaPipe task model not found: {TASK_MODEL} - download "
+            "holistic_landmarker.task into this folder (see MediaPipe model storage)."
+        )
 
     cap = cv2.VideoCapture(CAMERA, cv2.CAP_DSHOW)   # CAP_DSHOW opens faster on Windows
     if not cap.isOpened():
@@ -223,18 +256,25 @@ def main():
     builder = SentenceBuilder()
     speaker = Speaker(VOICE_DIR) if SPEAK_MODE != "off" else None
     previous, last_top, last_time = "", [], 0.0
+    timestamp_ms = 0
 
     # Same confidence settings the dataset was extracted with.
-    with mp_holistic.Holistic(min_detection_confidence=0.5, min_tracking_confidence=0.5) as holistic:
+    landmarker = mp_vision.HolisticLandmarker.create_from_options(
+        mp_vision.HolisticLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=TASK_MODEL),
+            running_mode=mp_vision.RunningMode.VIDEO,
+        )
+    )
+    try:
         while cap.isOpened():
             ok, frame = cap.read()
             if not ok:
                 break
 
             # IMPORTANT: feed the UNFLIPPED frame to the model (left/right must not swap).
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            rgb.flags.writeable = False
-            res = holistic.process(rgb)
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            timestamp_ms += 33   # ~30 fps; must be strictly increasing
+            res = landmarker.detect_for_video(mp_img, timestamp_ms)
 
             now = time.time()
             raised = hands_raised(res)
@@ -258,9 +298,9 @@ def main():
                         speaker.say(s[0][0])
 
             # Draw on the frame, then mirror it for display only.
-            mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_holistic.POSE_CONNECTIONS)
-            mp_draw.draw_landmarks(frame, res.left_hand_landmarks, mp_holistic.HAND_CONNECTIONS)
-            mp_draw.draw_landmarks(frame, res.right_hand_landmarks, mp_holistic.HAND_CONNECTIONS)
+            mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_holistic.POSE_LANDMARKS)
+            mp_draw.draw_landmarks(frame, res.left_hand_landmarks, mp_hand_conn)
+            mp_draw.draw_landmarks(frame, res.right_hand_landmarks, mp_hand_conn)
             disp = cv2.flip(frame, 1)
 
             if seg.recording:
@@ -290,6 +330,8 @@ def main():
                 builder.signs.clear()
                 previous = ""
 
+    finally:
+        landmarker.close()
     cap.release()
     cv2.destroyAllWindows()
 

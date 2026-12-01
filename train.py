@@ -12,6 +12,7 @@ Run:  python train_bim.py
 """
 import json
 import random
+import time
 from pathlib import Path
 
 import numpy as np
@@ -35,20 +36,33 @@ LABEL_COL = "gloss"
 SPLIT_COL = "split"    # the manifest has no split column; if a split file turns up in
                        # metadata.zip, merge it in. Otherwise a stratified 80/10/10
                        # split (seed 42) is made instead.
+SPLIT_FILE = Path("Data/metadata/splits/split_assignment.csv")  # optional real split
 
 # ----------------------------------------------------------------------------
 # CONFIG
 # ----------------------------------------------------------------------------
 FIXED_LEN = 64         # every clip is resampled to this many frames (median clip = 66)
-BATCH_SIZE = 64
 EPOCHS = 60
 LR = 2e-3
 WEIGHT_DECAY = 1e-2
-PATIENCE = EPOCHS+1          # early stopping on val accuracy
+PATIENCE = 6           # early stopping on val accuracy (0 = disabled)
 SEED = 42
 OUT_DIR = Path("out")
+CACHE_DIR = OUT_DIR / "cache"   # preprocessed per-split tensors (fast reload)
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
+BATCH_SIZE = 256 if device == "cuda" else 128
+
+
+def _require_gpu():
+    """Hard requirement: training must run on the GPU, never silently on CPU."""
+    assert torch.cuda.is_available(), (
+        "CUDA GPU not detected—aborting instead of running on CPU. "
+        "Install a CUDA torch build (e.g. --index-url https://download.pytorch.org/whl/cu130)."
+    )
+    print(f"GPU: {torch.cuda.get_device_name(0)} (capability sm_"
+          f"{torch.cuda.get_device_capability(0)[0]}{torch.cuda.get_device_capability(0)[1]})",
+          flush=True)
 
 
 def seed_all(s):
@@ -116,7 +130,35 @@ class SignDataset(Dataset):
         self.train = train
         self.labels = labels
         # Normalize once up front (cheap) so epochs are fast.
-        self.clips = [normalize(np.load(f)) for f in files]
+        self.clips = []
+        for f, lab in zip(files, labels):
+            try:
+                self.clips.append(normalize(np.load(f)))
+            except Exception as e:
+                raise RuntimeError(
+                    f"Could not load {f} (shape/dtype error: {e}). Re-extract the "
+                    f"keypoints for this clip or delete the file and rebuild the manifest."
+                ) from e
+
+    @classmethod
+    def from_cache(cls, path: Path, train: bool):
+        """Load a preprocessed split saved by save_cache() (~1s instead of
+        thousands of .npy opens)."""
+        obj = torch.load(path, map_location="cpu", weights_only=True)
+        ds = cls.__new__(cls)
+        ds.train = train
+        ds.labels = obj["labels"]
+        ds.classes = obj["classes"]
+        ds.clips = [c.numpy() if isinstance(c, torch.Tensor) else c for c in obj["clips"]]
+        return ds
+
+    def save_cache(self, path: Path, classes):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({
+            "clips": [torch.from_numpy(c) for c in self.clips],
+            "labels": list(self.labels),
+            "classes": list(classes),
+        }, path)
 
     def __len__(self):
         return len(self.clips)
@@ -125,7 +167,7 @@ class SignDataset(Dataset):
         x = self.clips[i]
         if self.train:
             T = len(x)
-            keep = max(int(T * random.uniform(0.85, 1.0)), 2)   # random contiguous crop
+            keep = min(max(int(T * random.uniform(0.85, 1.0)), 2), T)   # random contiguous crop
             start = random.randint(0, T - keep)
             x = x[start:start + keep]
             x = resample(x, FIXED_LEN)
@@ -150,7 +192,37 @@ def stratified_split(y, val_frac=0.1, test_frac=0.1):
     return {"train": np.array(tr), "val": np.array(va), "test": np.array(te)}
 
 
-def load_data():
+def _cache_key():
+    """Identity of the current data layout: manifest path/mtime/size, so any
+    change (or a different test fixture) maps to its own cache files."""
+    if not MANIFEST_CSV.exists():
+        return "none"
+    st = MANIFEST_CSV.stat()
+    return f"{abs(hash(str(MANIFEST_CSV.resolve())))}_{st.st_mtime_ns}_{st.st_size}"
+
+
+def load_data(use_cache=True):
+    """Returns (train_ds, val_ds, test_ds, classes).
+
+    Splits are cached as compact float32 .pt files after the first build, so
+    later runs load in ~1s instead of opening 15k individual .npy files.
+    The cache is keyed by manifest identity: touch manifest.csv or delete
+    out/cache to force a rebuild. Splits are guaranteed clip-disjoint.
+    """
+    cache_key = _cache_key()
+    cache_paths = {name: CACHE_DIR / f"{name}_{cache_key}.pt"
+                   for name in ("train", "val", "test")}
+    if use_cache and all(p.exists() for p in cache_paths.values()):
+        t0 = time.time()
+        parts = {name: SignDataset.from_cache(cache_paths[name], name == "train")
+                 for name in ("train", "val", "test")}
+        classes = parts["train"].classes
+        if all(parts[n].classes == classes for n in ("val", "test")):
+            print(f"loaded split cache in {time.time() - t0:.1f}s "
+                  f"(train={len(parts['train'])} val={len(parts['val'])} test={len(parts['test'])})",
+                  flush=True)
+            return parts["train"], parts["val"], parts["test"], classes
+
     df = pd.read_csv(MANIFEST_CSV)
     df = df[df["has_keypoints_258"] == 1]
 
@@ -171,15 +243,41 @@ def load_data():
     if SPLIT_COL in df.columns:
         split = df[SPLIT_COL].to_numpy()
         parts = {s: np.where(split == s)[0] for s in ("train", "val", "test")}
+    elif SPLIT_FILE.exists():
+        split_df = pd.read_csv(SPLIT_FILE)[[ID_COL, SPLIT_COL]]
+        df = df.merge(split_df, on=ID_COL, how="left")
+        if df[SPLIT_COL].isna().any():
+            print(f"warning: {df[SPLIT_COL].isna().sum()} clips missing from "
+                  f"{SPLIT_FILE} - falling back to a stratified split")
+            parts = stratified_split(y)
+        else:
+            split = df[SPLIT_COL].to_numpy()
+            parts = {s: np.where(split == s)[0] for s in ("train", "val", "test")}
     else:
-        idx = np.arange(len(df))
         parts = stratified_split(y)
 
     def make(name, train):
         ids = parts[name]
         return SignDataset([files[i] for i in ids], [int(y[i]) for i in ids], train)
 
-    return make("train", True), make("val", False), make("test", False), classes
+    # Hard guarantee: the three splits must be clip-disjoint (and signer-
+    # disjoint whenever signer metadata exists, which this manifest lacks).
+    id_arr = df[ID_COL].to_numpy()
+    overlaps = {pair: set(id_arr[parts[a]]).intersection(id_arr[parts[b]])
+                for a, b in (("train", "val"), ("train", "test"), ("val", "test"))
+                for pair in [(a, b)]}
+    leaked = {k: v for k, v in overlaps.items() if v}
+    if leaked:
+        detail = "; ".join(f"{a}∩{b}={len(v)} e.g. {sorted(v)[:3]}" for (a, b), v in leaked.items())
+        raise SystemExit(f"split integrity violated - {detail}. Fix the split source before training.")
+
+    datasets = (make("train", True), make("val", False), make("test", False))
+    for ds in datasets:
+        ds.classes = classes
+    if use_cache:
+        for name, ds in zip(("train", "val", "test"), datasets):
+            ds.save_cache(cache_paths[name], classes)
+    return datasets + (classes,)
 
 
 # ----------------------------------------------------------------------------
@@ -222,23 +320,28 @@ def evaluate(model, loader):
 
 
 def main():
+    _require_gpu()
     seed_all(SEED)
     OUT_DIR.mkdir(exist_ok=True)
     train_ds, val_ds, test_ds, classes = load_data()
-    print(f"classes={len(classes)} train={len(train_ds)} val={len(val_ds)} test={len(test_ds)}")
+    print(f"classes={len(classes)} train={len(train_ds)} val={len(val_ds)} test={len(test_ds)} "
+          f"device={device} batch={BATCH_SIZE}", flush=True)
 
-    train_dl = DataLoader(train_ds, BATCH_SIZE, shuffle=True, num_workers=2, drop_last=True)
-    val_dl = DataLoader(val_ds, BATCH_SIZE)
-    test_dl = DataLoader(test_ds, BATCH_SIZE)
+    # num_workers=0: on Windows, DataLoader workers spawn a fresh interpreter per
+    # worker (data is already in RAM, so workers buy nothing and can deadlock).
+    train_dl = DataLoader(train_ds, BATCH_SIZE, shuffle=True, num_workers=0, drop_last=True)
+    val_dl = DataLoader(val_ds, BATCH_SIZE, num_workers=0)
+    test_dl = DataLoader(test_ds, BATCH_SIZE, num_workers=0)
 
     model = SignNet(n_classes=len(classes)).to(device)
-    print("params:", sum(p.numel() for p in model.parameters()))
+    print("params:", sum(p.numel() for p in model.parameters()), flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
     sched = torch.optim.lr_scheduler.OneCycleLR(
         opt, max_lr=LR, epochs=EPOCHS, steps_per_epoch=len(train_dl)
     )
 
     best, bad = 0.0, 0
+    t_start = time.time()
     for epoch in range(1, EPOCHS + 1):
         model.train()
         run = 0.0
@@ -252,18 +355,18 @@ def main():
             sched.step()
             run += loss.item()
         val_acc = evaluate(model, val_dl)
-        print(f"epoch {epoch:02d} loss {run / len(train_dl):.3f} val_acc {val_acc:.3f}")
+        elapsed = time.time() - t_start
+        print(f"epoch {epoch:02d} train_loss {run / len(train_dl):.3f} "
+              f"val_acc {val_acc:.3f} elapsed_sec {elapsed:.0f}", flush=True)
         if val_acc > best:
             best, bad = val_acc, 0
             torch.save(model.state_dict(), OUT_DIR / "best.pt")
-        else:
-            bad += 1
-            if bad >= PATIENCE:
-                print("early stop")
-                break
+        elif PATIENCE and (bad := bad + 1) >= PATIENCE:
+            print(f"early stop (no val improvement for {PATIENCE} epochs)", flush=True)
+            break
 
-    model.load_state_dict(torch.load(OUT_DIR / "best.pt", map_location=device))
-    print(f"best val {best:.3f} | test acc {evaluate(model, test_dl):.3f}")
+    model.load_state_dict(torch.load(OUT_DIR / "best.pt", map_location=device, weights_only=True))
+    print(f"best val {best:.3f} | test acc {evaluate(model, test_dl):.3f}", flush=True)
 
     # Everything the live demo needs to rebuild the same pipeline.
     (OUT_DIR / "labels.json").write_text(json.dumps({

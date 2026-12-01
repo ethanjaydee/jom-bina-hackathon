@@ -11,6 +11,7 @@ and rerun after deleting that word's mp3.
 import asyncio
 import json
 import re
+import sys
 from pathlib import Path
 
 import edge_tts
@@ -35,19 +36,25 @@ def spoken(gloss):
 
 async def make_one(gloss, sem):
     path = OUT / f"{clip_name(gloss)}.mp3"
-    async with sem:
-        for _ in range(3):
-            try:
+    err = None
+    for _ in range(3):
+        try:
+            if sem is not None:
+                async with sem:
+                    await edge_tts.Communicate(spoken(gloss), VOICE, rate=RATE).save(str(path))
+            else:
                 await edge_tts.Communicate(spoken(gloss), VOICE, rate=RATE).save(str(path))
-                return gloss, True
-            except Exception as e:  # network hiccup: wait and retry
-                err = e
-                await asyncio.sleep(1.5)
-    print(f"failed: {gloss}: {err}")
+            return gloss, True
+        except Exception as e:  # network hiccup: wait and retry
+            err = e
+            await asyncio.sleep(1.5)
+    print(f"failed: {gloss}: {err}", file=sys.stderr)
     return gloss, False
 
 
 async def main():
+    if not Path(LABELS_PATH).is_file():
+        raise SystemExit(f"Labels file not found: {LABELS_PATH} - run train.py first.")
     classes = json.load(open(LABELS_PATH, encoding="utf-8"))["classes"]
     OUT.mkdir(exist_ok=True)
     todo = [g for g in classes if not (OUT / f"{clip_name(g)}.mp3").exists()]

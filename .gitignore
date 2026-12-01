@@ -1,3 +1,29 @@
+# Virtual environments
 venv/
 .venv/
+.venv-gpu/
+env/
 
+# Secrets / local config
+.env
+.env.local
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.cache/
+
+# Raw dataset (1.7 GB - obtain separately, see README)
+Data/
+
+# Preprocessed tensor caches and stale checkpoints
+out/cache/
+out/best_legacy.pt
+out/test_conf.npy
+out/test_correct.npy
+
+# OS / editor noise
+Thumbs.db
+.DS_Store
+*.log
