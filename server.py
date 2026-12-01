@@ -224,6 +224,19 @@ class CameraWorker:
     over a WebSocket instead of the server's local camera - the recognition
     pipeline itself is identical either way.
 
+    Lifecycle is a strict single-session state machine so rapid camera
+    toggles can never overlap worker threads:
+
+        STOPPED -> STARTING -> RUNNING -> STOPPING -> STOPPED -> ...
+
+    * `self.lock` guards camera_state / session_id / stop_event / thread.
+      Every start/stop transition happens under that lock; the worker thread
+      itself only READS its own session's stop_event (handed to it at spawn
+      time, so a stop of session N can never signal the thread of session
+      N+1).
+    * session_id increments on every start; requests and /video_feed carry
+      it so stale clients can be detected.
+
     Threading layout (all Windows-native-crash avoidances):
     * The torch model is LOADED on the main thread (load()) - constructing
       torch modules on a worker thread segfaults when MediaPipe native code
@@ -237,8 +250,12 @@ class CameraWorker:
     def __init__(self, camera_index=0, frame_source=None):
         self.camera_index = camera_index
         self.frame_source = frame_source     # None = local webcam
+        self.lock = threading.RLock()        # guards everything below
+        self.camera_state = "STOPPED"        # STOPPED|STARTING|RUNNING|STOPPING
+        self.session_id = 0                  # increments per start
+        self.stop_event = None               # per-session Event, set on stop
         self.thread = None
-        self.stop_flag = threading.Event()
+        self.inference_active = False        # worker loop reached live frames
         self.model = None
         self.classes = None
         self.device = torch.device("cpu")
@@ -246,6 +263,8 @@ class CameraWorker:
     def load(self):
         """Main-thread setup: model weights only. Safe to call before
         start(); start() refuses to run without it."""
+        if self.model is not None:
+            return True
         labels_file = Path(LABELS_PATH)
         model_file = Path(MODEL_PATH)
         if not labels_file.is_file() or not model_file.is_file():
@@ -264,40 +283,138 @@ class CameraWorker:
         classify(self.model, np.zeros((16, 258), dtype=np.float32), self.classes)
         return True
 
+    # -- state-machine transitions (all under self.lock) -------------------
+
+    def snapshot(self):
+        """Thread-safe view of the state machine for /api/state etc."""
+        with self.lock:
+            return {
+                "camera_state": self.camera_state,
+                "session_id": self.session_id,
+                "inference_active": self.inference_active,
+            }
+
+    def request_stop(self, timeout=2.0):
+        """POST /api/camera/stop path. Idempotent and never deadlocks:
+        signals the active session's stop_event, waits (bounded) for the
+        worker to exit and release the cv2 capture, then lands in STOPPED.
+        Always returns 200-level info: a stuck worker is reported as
+        STOPPING but never blocks the HTTP response."""
+        with self.lock:
+            state = self.camera_state
+            if state == "STOPPED":
+                return {"ok": True, "camera_state": "STOPPED",
+                        "session_id": self.session_id}
+            thread = self.thread
+            stop_event = self.stop_event
+            self.camera_state = "STOPPING"
+            if stop_event is not None:
+                stop_event.set()
+        if thread is not None:
+            thread.join(timeout=timeout)
+        with self.lock:
+            if self.thread is thread and thread.is_alive():
+                # worker overstayed the join: report honestly, do not block
+                print(f"camera worker: session join timed out - still STOPPING",
+                      file=sys.stderr, flush=True)
+                return {"ok": True, "camera_state": "STOPPING",
+                        "session_id": self.session_id}
+            self.thread = None
+            self.stop_event = None
+            self.inference_active = False
+            self.camera_state = "STOPPED"
+            return {"ok": True, "camera_state": "STOPPED",
+                    "session_id": self.session_id}
+
     def start(self):
-        if self.thread and self.thread.is_alive():
-            return
+        """POST /api/camera/start path. Idempotent: STARTING/RUNNING returns
+        immediately without spawning a second thread; STOPPING waits (up to
+        2s) for the old thread to finish releasing the camera before
+        launching a fresh single worker for a new session_id."""
         if self.model is None:
-            return          # load() failed earlier (missing weights) - stay idle
-        self.stop_flag.clear()
-        self.thread = threading.Thread(target=self._run_safe, daemon=True,
-                                       name="camera-worker")
+            return {"ok": False, "error": "model not loaded",
+                    "camera_state": "STOPPED", "session_id": self.session_id}
+        with self.lock:
+            if self.camera_state in ("STARTING", "RUNNING"):
+                return {"ok": True, "camera_state": self.camera_state,
+                        "session_id": self.session_id}
+            if self.camera_state == "STOPPING":
+                pass    # handled below, outside the lock
+            else:
+                self._spawn_locked()
+                return {"ok": True, "camera_state": self.camera_state,
+                        "session_id": self.session_id}
+        # STOPPING: wait (bounded) for the old thread to release the camera,
+        # then spawn a fresh session
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with self.lock:
+                if self.camera_state != "STOPPING":
+                    break
+            time.sleep(0.01)
+        with self.lock:
+            # join() on the old thread if it finished but STOPPING wasn't
+            # finalized yet (worker sets STOPPED itself on clean exit)
+            if self.camera_state == "STOPPING":
+                old = self.thread
+                if old is not None:
+                    old.join(timeout=0.1)
+                self.thread = None
+                self.stop_event = None
+                self.inference_active = False
+                self.camera_state = "STOPPED"
+            self._spawn_locked()
+            return {"ok": True, "camera_state": self.camera_state,
+                    "session_id": self.session_id}
+
+    def _spawn_locked(self):
+        """Launch exactly one worker thread for a NEW session. Lock held."""
+        self.session_id += 1
+        self.camera_state = "STARTING"
+        self.inference_active = False
+        self.stop_event = threading.Event()   # owned by THIS session only
+        self.thread = threading.Thread(
+            target=self._run_safe, args=(self.session_id, self.stop_event),
+            daemon=True, name=f"camera-worker-{self.session_id}")
         self.thread.start()
 
+    # -- backwards-compatible surface ---------------------------------------
+
     def stop(self):
-        self.stop_flag.set()
-        t = self.thread
-        if t and t.is_alive():
-            t.join(timeout=5)
-        self.thread = None
+        """Old sync stop() surface: same as request_stop()."""
+        return self.request_stop()
 
     def is_running(self):
-        t = self.thread
-        return bool(t and t.is_alive())
+        with self.lock:
+            return self.camera_state in ("STARTING", "RUNNING")
 
-    def _run_safe(self):
+    def _run_safe(self, session_id, stop_event):
         """_run with a crash-proof shell: a native or Python failure in the
-        camera loop logs a full traceback and returns the webcam instead of
-        taking the whole server down."""
+        camera loop logs a full traceback and releases the webcam instead of
+        taking the whole server down. Marks the session STOPPED on exit so a
+        cleanly ended worker can never resurrect via a stale stop_event."""
         try:
-            self._run()
+            self._run(session_id, stop_event)
         except Exception:
-            print("camera worker: FATAL\n" + traceback.format_exc(),
-                  file=sys.stderr, flush=True)
+            print(f"camera worker: FATAL (session {session_id})\n"
+                  + traceback.format_exc(), file=sys.stderr, flush=True)
         finally:
-            with STATE.lock:
-                STATE.status = "idle"
-                _clear_frame()
+            cap_released = self._run_teardown(session_id)
+
+    def _run_teardown(self, session_id):
+        """Shared teardown for the worker thread: clears frame + status,
+        finalizes the state machine to STOPPED (unless a stop() is mid-join,
+        which finalizes it itself). Only finalizes if this session is still
+        the CURRENT one - a stale session must not clobber a newer one."""
+        with self.lock:
+            if self.session_id == session_id:
+                self.inference_active = False
+                self.camera_state = "STOPPED"
+                self.thread = None
+                self.stop_event = None
+        with STATE.lock:
+            STATE.status = "idle"
+            _clear_frame()
 
     @staticmethod
     def _open_camera(index):
@@ -312,22 +429,27 @@ class CameraWorker:
         cap.release()
         return cv2.VideoCapture(index)      # default backend, last resort
 
-    def _run(self):
+    def _run(self, session_id, stop_event):
+        """Worker body for one session. stop_event is this session's OWN
+        event: an old shutting-down thread checks only its own event, so a
+        newly started session's thread is never signalled by a stale stop."""
         if self.frame_source is not None:
             # browser mode: frames arrive via WebSocket (no local camera)
             cap = None
-            print("camera worker: browser frame mode (WebSocket stream)", flush=True)
+            print(f"camera worker: session {session_id} browser frame mode "
+                  "(WebSocket stream)", flush=True)
         else:
             cap = self._open_camera(self.camera_index)
             if not cap.isOpened():
-                print(f"camera worker: cannot open camera {self.camera_index} - idle", flush=True)
-                self.thread = None
+                print(f"camera worker: cannot open camera {self.camera_index} "
+                      f"- session {session_id} idle", flush=True)
                 return
             cap.set(cv2.CAP_PROP_FPS, 30)
 
-        # Landmarker lives on THIS thread and is closed by THIS thread -
-        # sharing it across threads (or across a stop/start cycle) trips
-        # MediaPipe's native runtime on Windows.
+        # FRESH inference pipeline per session: a new landmarker instance,
+        # an empty keypoint buffer, and a reset SentenceBuilder so stale
+        # timestamps or leftover sequences from the previous session can
+        # never stall sign detection on relaunch.
         landmarker = mp_vision.HolisticLandmarker.create_from_options(
             mp_vision.HolisticLandmarkerOptions(
                 base_options=BaseOptions(model_asset_path=TASK_MODEL),
@@ -336,11 +458,13 @@ class CameraWorker:
         )
 
         model, classes = self.model, self.classes
-        seg = SignSegmenter()
-        builder = SentenceBuilder()
-        ts_ms = 0
+        seg = SignSegmenter()          # clears the 30-frame sliding buffer
+        builder = SentenceBuilder()    # no leftover glosses/timeouts
+        ts_ms = 0                       # restart the VIDEO-mode clock
+        with self.lock:
+            self.camera_state = "RUNNING"
         try:
-            while not self.stop_flag.is_set():
+            while not stop_event.is_set():
                 if self.frame_source is not None:
                     ok, frame = self.frame_source.read(timeout=0.5)
                 else:
@@ -353,6 +477,8 @@ class CameraWorker:
                 mp_img = mp.Image(image_format=mp.ImageFormat.SRGB,
                                   data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
                 res = landmarker.detect_for_video(mp_img, ts_ms)
+                with self.lock:
+                    self.inference_active = True
 
                 now = time.time()
                 raised = hands_raised(res)
@@ -390,13 +516,18 @@ class CameraWorker:
                 if ok2:
                     with STATE.lock:
                         _publish_frame(buf.tobytes())   # guard: buf is a real frame
+                else:
+                    print(f"camera worker: session {session_id} JPEG encode "
+                          f"failed", file=sys.stderr, flush=True)
         finally:
             landmarker.close()
             if cap is not None:
                 cap.release()
-                print("camera worker: released camera", flush=True)
+                print(f"camera worker: session {session_id} released camera",
+                      flush=True)
             else:
-                print("camera worker: browser stream stopped", flush=True)
+                print(f"camera worker: session {session_id} browser stream "
+                      f"stopped", flush=True)
 
 
 WORKER = None
@@ -524,34 +655,36 @@ def frame_source():
 
 @app.get("/api/state")
 def state():
-    return JSONResponse(_snapshot())
+    snap = _snapshot()
+    if WORKER is not None:
+        snap.update(WORKER.snapshot())
+    else:
+        snap.update({"camera_state": "STOPPED", "session_id": 0,
+                     "inference_active": False})
+    return JSONResponse(snap)
 
 
 # camera control: start/stop the webcam on user request ("Launch Live Demo").
+# Both are idempotent and never spawn overlapping worker threads - the state
+# machine in CameraWorker serializes rapid toggle sequences.
 @app.post("/api/start")
 def start_camera():
     if WORKER is None:
         return JSONResponse({"ok": False, "error": "worker not initialized"},
                             status_code=500)
-    if not WORKER.is_running():
-        WORKER.start()
-    with STATE.lock:
-        started = WORKER.is_running()
-        if started and STATE.status in ("idle", "ready"):
-            STATE.status = "detecting"
-    return {"ok": started}
+    result = WORKER.start()
+    if result.get("ok"):
+        with STATE.lock:
+            if WORKER.is_running() and STATE.status in ("idle", "ready"):
+                STATE.status = "detecting"
+    return result
 
 
 @app.post("/api/stop")
 def stop_camera():
-    if WORKER is None or not WORKER.is_running():
-        return {"ok": True}
-    WORKER.stop()
-    with STATE.lock:
-        _clear_frame()
-        if STATE.status != "ready":
-            STATE.status = "idle"
-    return {"ok": True}
+    if WORKER is None:
+        return {"ok": True, "camera_state": "STOPPED", "session_id": 0}
+    return WORKER.request_stop()
 
 
 @app.post("/api/camera/stop")
@@ -600,30 +733,35 @@ def inject(body: InjectBody):
     return {"ok": True, "sentence": _snapshot()["malay_sentence"]}
 
 
-async def mjpeg_frames():
+async def mjpeg_frames(session_id=None):
     """Yield multipart/x-mixed-replace chunks from the latest annotated frame.
 
     Async so the event loop stays responsive while streaming (a sync generator
-    would pin a threadpool thread for the connection's lifetime). If no frame
-    is available yet (camera warming up), first waits briefly for a real frame
-    to land, then falls back to a valid placeholder JPEG keepalive so clients
-    (and tests) never block forever and never see an empty multipart part.
+    would pin a threadpool thread for the connection's lifetime). Streams
+    ONLY while the camera is STARTING/RUNNING for the given session; as soon
+    as the camera stops (state STOPPING/STOPPED, or the session superseded),
+    the loop breaks and the HTTP stream closes - so /video_feed never blocks
+    server shutdown and can never resurrect a stopped camera.
+
+    If no frame is available yet (camera warming up), waits briefly for a
+    real frame, then falls back to a valid placeholder JPEG keepalive so
+    clients (and tests) never see an empty multipart part.
     """
     # Wait up to ~2s for the camera's first real frame instead of streaming
     # placeholder-only chunks the instant the connection opens - but only
-    # while a worker is actually running (idle server: yield at once).
+    # while the camera is actually on its way up for this session.
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
         with STATE.lock:
             if STATE.frame_jpeg is not None:
                 break
-        if WORKER is None or not (WORKER and WORKER.is_running()):
+        if not _camera_stream_live(session_id):
             break
         await asyncio.sleep(0.02)
 
     boundary = b"--frame\r\n"
     last_sent_id = -1
-    while True:
+    while _camera_stream_live(session_id):
         with STATE.lock:
             jpeg = STATE.frame_jpeg
             frame_id = STATE.frame_id
@@ -646,17 +784,26 @@ async def mjpeg_frames():
         await asyncio.sleep(1 / 30)
 
 
+def _camera_stream_live(session_id=None):
+    """/video_feed may keep streaming only while the camera is STARTING or
+    RUNNING for the given session (any session if session_id is None)."""
+    if WORKER is None:
+        return False
+    with WORKER.lock:
+        if WORKER.camera_state not in ("STARTING", "RUNNING"):
+            return False
+        if session_id is not None and WORKER.session_id != session_id:
+            return False        # a newer session superseded this stream
+        return True
+
+
 @app.get("/video_feed")
-def video_feed():
-    # Opening the stream is a camera request too: acquire the worker if the
-    # demo page (or a bookmarked feed URL) is opened without /api/start.
-    if WORKER is not None and not WORKER.is_running():
-        WORKER.start()
-        with STATE.lock:
-            if STATE.status in ("idle", "ready"):
-                STATE.status = "detecting"
+def video_feed(session_id: int = None):
+    """MJPEG stream of the annotated camera frames. Does NOT start the
+    camera - it only streams while the camera is on for the given session,
+    and closes as soon as a stop is requested."""
     return StreamingResponse(
-        mjpeg_frames(),
+        mjpeg_frames(session_id),
         media_type="multipart/x-mixed-replace; boundary=frame",
         headers={
             "Cache-Control": "no-cache, no-store, must-revalidate",

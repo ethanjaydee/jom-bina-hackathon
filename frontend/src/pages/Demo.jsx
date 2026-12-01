@@ -35,7 +35,9 @@ function speak(text) {
 }
 
 export default function Demo() {
-  const [camActive, setCamActive] = useState(false);
+  const [camActive, setCamActive] = useState(false);   // <img> mounted?
+  const [isToggling, setIsToggling] = useState(false); // start/stop in flight
+  const [sessionId, setSessionId] = useState(0);       // server camera session
   const [streamKey, setStreamKey] = useState(0);
   const [mode, setMode] = useState("BIM");
   const [flash, setFlash] = useState("");
@@ -44,6 +46,9 @@ export default function Demo() {
   const [frameSource, setFrameSource] = useState("local");   // local | browser
   const lastSpokenId = useRef(0);
   const lastSentence = useRef("");
+  const stopRequested = useRef(false);            // user asked for OFF: no retries
+  const toggleCooldown = useRef(null);            // 400ms post-transition timer
+  const toggleInFlight = useRef(false);           // true only while a call runs
 
   const live = useLiveState(true);
   const flashTimer = useRef(null);
@@ -65,33 +70,57 @@ export default function Demo() {
   }, []);
 
   // ---- camera lifecycle -------------------------------------------------
+  // Ordering contract that fixes the rapid-toggle race:
+  //   OFF: unmount <img> FIRST (closes the MJPEG connection cleanly), then
+  //        POST /api/camera/stop.
+  //   ON:  await POST /api/start first (read its session_id), THEN mount
+  //        <img src="/video_feed?session=...">.
+  // isToggling + a 400ms cooldown make overlapping requests impossible.
   const startCamera = useCallback(async () => {
-    if (frameSource === "browser") {
-      // cloud mode: the browser captures its own webcam and streams frames
-      await post("/api/start");          // worker must run to consume frames
-      browserCam.start();
-      setStreamKey(Date.now());
-      flashStatus("Kamera dimulakan 🎥");
-    } else {
+    if (toggleInFlight.current) return;           // overlap guard (precise)
+    toggleInFlight.current = true;
+    setIsToggling(true);
+    stopRequested.current = false;
+    try {
       const r = await post("/api/start");
       if (r && r.ok) {
-        setCamActive(true);
-        setStreamKey(Date.now());       // cache-bust: remount the <img>
+        if (r.session_id) setSessionId(r.session_id);
+        if (frameSource === "browser") {
+          // cloud mode: the browser captures its own webcam and streams frames
+          browserCam.start();
+        }
+        setCamActive(true);                 // mount <img> only after the OK
+        setStreamKey(Date.now());           // cache-bust: remount the <img>
         flashStatus("Kamera dimulakan 🎥");
       } else {
         flashStatus("Kamera tidak tersedia");
       }
+    } finally {
+      toggleInFlight.current = false;
+      // brief cooldown so a rapid stop->start (or double click) can't race
+      clearTimeout(toggleCooldown.current);
+      toggleCooldown.current = setTimeout(() => setIsToggling(false), 400);
     }
   }, [frameSource, browserCam, flashStatus]);
 
   const stopCamera = useCallback(async () => {
-    await post("/api/camera/stop");
-    if (frameSource === "browser") browserCam.stop();
-    setCamActive(false);
+    if (toggleInFlight.current && !stopRequested.current) return;
+    toggleInFlight.current = true;
+    setIsToggling(true);
+    stopRequested.current = true;           // gate onError retries: we WANT off
+    try {
+      setCamActive(false);                  // unmount <img> FIRST (closes stream)
+      if (frameSource === "browser") browserCam.stop();
+      await post("/api/camera/stop");
+    } finally {
+      toggleInFlight.current = false;
+      clearTimeout(toggleCooldown.current);
+      toggleCooldown.current = setTimeout(() => setIsToggling(false), 400);
+    }
   }, [frameSource, browserCam]);
 
   const effectiveActive = frameSource === "browser"
-    ? browserCam.status === "live"
+    ? camActive && browserCam.status === "live"
     : camActive;
 
   // auto-start when entering /demo; stop when navigating away (cleanup +
@@ -106,6 +135,8 @@ export default function Demo() {
     return () => {
       window.removeEventListener("pagehide", onLeave);
       window.removeEventListener("beforeunload", onLeave);
+      clearTimeout(toggleCooldown.current);
+      toggleCooldown.current = null;
       stopCamera();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -199,16 +230,17 @@ export default function Demo() {
   // A connection opened before the webcam finished warming up (or dropped
   // mid-stream) leaves a dead <img> that MJPEG decoders never retry on their
   // own. Bump streamKey after 500ms to remount the <img> with a fresh
-  // cache-busted /video_feed URL while the camera is enabled.
+  // cache-busted /video_feed URL while the camera is enabled - but never
+  // when the user has asked to stop (that close is intentional).
   const retryTimer = useRef(null);
   useEffect(() => {
     return () => clearTimeout(retryTimer.current);
   }, []);
   const handleStreamError = useCallback(() => {
-    if (!effectiveActive) return;
+    if (!effectiveActive || stopRequested.current) return;
     clearTimeout(retryTimer.current);
     retryTimer.current = setTimeout(() => {
-      if (effectiveActive) setStreamKey(Date.now());
+      if (effectiveActive && !stopRequested.current) setStreamKey(Date.now());
     }, 500);
   }, [effectiveActive]);
 
@@ -287,11 +319,17 @@ export default function Demo() {
               <button
                 type="button"
                 onClick={() => (effectiveActive ? stopCamera() : startCamera())}
+                disabled={isToggling}
                 className="ik-chip-btn"
-                style={{ padding: "0.375rem 0.875rem", color: effectiveActive ? "#2dd4bf" : "#fbbf24" }}
+                style={{
+                  padding: "0.375rem 0.875rem",
+                  color: effectiveActive ? "#2dd4bf" : "#fbbf24",
+                  opacity: isToggling ? 0.6 : 1,
+                  cursor: isToggling ? "not-allowed" : "pointer",
+                }}
               >
                 <span className="material-symbols-outlined" style={{ fontSize: 16 }}>{effectiveActive ? "videocam" : "videocam_off"}</span>
-                {effectiveActive ? "Camera ON" : "Camera OFF"}
+                {isToggling ? "..." : effectiveActive ? "Camera ON" : "Camera OFF"}
               </button>
             </div>
 
@@ -309,13 +347,14 @@ export default function Demo() {
                 <video ref={browserCam.videoRef} playsInline muted style={{ display: "none" }} />
                 <canvas ref={browserCam.canvasRef} style={{ display: "none" }} />
 
-                {/* Live MJPEG stream (annotated output, both modes):
-                    cache-busting key remounts on camera start; onError
-                    retries after 500ms while the camera is enabled. */}
+                {/* Live MJPEG stream (annotated output, both modes): mounted
+                    only AFTER /api/start OK, with the server session_id so
+                    the stream ends the moment its camera session ends.
+                    onError retries after 500ms unless a stop was requested. */}
                 {effectiveActive ? (
                   <img
                     key={streamKey}
-                    src={`/video_feed?t=${streamKey}`}
+                    src={`/video_feed?session=${sessionId || streamKey}&t=${streamKey}`}
                     alt="Live webcam feed"
                     onError={handleStreamError}
                     className="live-feed-img absolute inset-0"
@@ -348,8 +387,19 @@ export default function Demo() {
 
             {/* Launch / camera actions */}
             <div className="flex flex-wrap items-center gap-3">
-              <button type="button" onClick={() => (effectiveActive ? stopCamera() : startCamera())} className="ik-launch-btn ik-launch-btn--hero" style={{ fontSize: "1.0625rem", padding: "0.875rem 1.75rem" }}>
-                <span>{effectiveActive ? "Hentikan Kamera ✦" : "Launch Kamera ✦"}</span>
+              <button
+                type="button"
+                onClick={() => (effectiveActive ? stopCamera() : startCamera())}
+                disabled={isToggling}
+                className="ik-launch-btn ik-launch-btn--hero"
+                style={{
+                  fontSize: "1.0625rem",
+                  padding: "0.875rem 1.75rem",
+                  opacity: isToggling ? 0.6 : 1,
+                  cursor: isToggling ? "not-allowed" : "pointer",
+                }}
+              >
+                <span>{isToggling ? "Sebentar..." : effectiveActive ? "Hentikan Kamera ✦" : "Launch Kamera ✦"}</span>
                 <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24">
                   <path d="M5 12h14M12 5l7 7-7 7" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" />
                 </svg>

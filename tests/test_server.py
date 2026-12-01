@@ -4,6 +4,7 @@ The camera worker and translator are mocked so the tests exercise the HTTP
 contract without a webcam or network.
 """
 import threading
+import time
 import unittest.mock as mock
 from pathlib import Path
 
@@ -18,9 +19,16 @@ from server import STATE, _run_translation  # noqa: E402
 
 @pytest.fixture
 def client():
-    """TestClient with the camera worker stubbed out (no webcam in CI)."""
-    with mock.patch.object(server.CameraWorker, "start"), \
-         mock.patch.object(server.CameraWorker, "stop"), \
+    """TestClient with the camera worker stubbed out (no webcam in CI). The
+    worker methods are patched with realistic return payloads so endpoint
+    JSON contracts are exercised without any real camera thread."""
+    _stopped = {"ok": True, "camera_state": "STOPPED", "session_id": 0}
+    with mock.patch.object(server.CameraWorker, "start",
+                           return_value=_stopped), \
+         mock.patch.object(server.CameraWorker, "stop",
+                           return_value=_stopped), \
+         mock.patch.object(server.CameraWorker, "request_stop",
+                           return_value=_stopped), \
          mock.patch.object(server.CameraWorker, "load"):
         with TestClient(server.app) as c:
             yield c
@@ -48,7 +56,8 @@ class TestCameraControl:
         startup event must leave the camera alone)."""
         server.WORKER.thread = None
         server.WORKER.model = object()      # model "loaded"
-        with mock.patch.object(server.WORKER, "start") as m_start, \
+        with mock.patch.object(server.WORKER, "start",
+                               return_value={"ok": False}) as m_start, \
              mock.patch.object(server.WORKER, "is_running", return_value=False):
             r = client.post("/api/start")
         assert r.status_code == 200 and r.json()["ok"] is False
@@ -56,42 +65,221 @@ class TestCameraControl:
 
     def test_start_camera_when_already_running(self, client):
         """A second /api/start while live reports ok without re-spawning."""
-        with mock.patch.object(server.WORKER, "start") as m_start, \
+        server.WORKER.model = object()
+        with mock.patch.object(
+                server.WORKER, "start",
+                return_value={"ok": True, "camera_state": "RUNNING",
+                              "session_id": 1}) as m_start, \
              mock.patch.object(server.WORKER, "is_running", return_value=True):
             r = client.post("/api/start")
         assert r.status_code == 200 and r.json()["ok"] is True
-        m_start.assert_not_called()
-
-    def test_start_camera_without_model_stays_idle(self, client):
-        """No model loaded (missing weights): /api/start reports not-ok."""
-        server.WORKER.thread = None
-        server.WORKER.model = None
-        with mock.patch.object(server.WORKER, "start") as m_start:
-            r = client.post("/api/start")
-        assert r.status_code == 200
-        assert r.json() == {"ok": False}
+        assert r.json()["session_id"] == 1
         m_start.assert_called_once()
 
+    def test_start_camera_without_model_stays_idle(self, client):
+        """No model loaded (missing weights): the state machine's start()
+        reports not-ok and stays STOPPED (tested directly - the client
+        fixture stubs start at class level, and the endpoint's relay of this
+        result is covered by test_start_camera_invokes_worker)."""
+        w = server.CameraWorker()
+        w.model = None
+        r = w.start()
+        assert r["ok"] is False
+        assert r["camera_state"] == "STOPPED"
+        assert w.camera_state == "STOPPED" and w.thread is None
+
     def test_stop_camera_when_not_running(self, client):
-        server.WORKER.thread = None
         r = client.post("/api/stop")
         assert r.status_code == 200 and r.json()["ok"] is True
+        assert r.json()["camera_state"] == "STOPPED"
         assert STATE.frame_jpeg is None
 
     def test_camera_stop_beacon_releases_webcam(self, client):
         """/api/camera/stop (sendBeacon target, no body) stops a live worker."""
         with mock.patch.object(server.WORKER, "is_running", return_value=True), \
-             mock.patch.object(server.WORKER, "stop") as m_stop:
+             mock.patch.object(
+                 server.WORKER, "request_stop",
+                 return_value={"ok": True, "camera_state": "STOPPED",
+                               "session_id": 2}) as m_stop:
             r = client.post("/api/camera/stop")     # no JSON body, like sendBeacon
         assert r.status_code == 200 and r.json()["ok"] is True
         m_stop.assert_called_once()
 
-    def test_video_feed_acquires_camera_lazily(self, client):
-        """Opening /video_feed with the camera off starts the worker."""
-        with mock.patch.object(server.WORKER, "is_running", return_value=False), \
-             mock.patch.object(server.WORKER, "start") as m_start:
+    def test_api_state_exposes_camera_state_machine(self, client):
+        """/api/state carries camera_state + inference_active for the UI."""
+        server.WORKER.camera_state = "RUNNING"
+        server.WORKER.inference_active = True
+        server.WORKER.session_id = 3
+        s = client.get("/api/state").json()
+        assert s["camera_state"] == "RUNNING"
+        assert s["inference_active"] is True
+        assert s["session_id"] == 3
+        server.WORKER.camera_state = "STOPPED"
+        server.WORKER.inference_active = False
+
+
+# ---------------------------------------------------------------------------
+# rapid-toggle state-machine regression (no webcam: worker loop is faked via
+# a stub thread object, the real _run is never invoked)
+# ---------------------------------------------------------------------------
+class FakeThread:
+    """Duck-typed stand-in for the worker thread: exits when stop is set."""
+    def __init__(self):
+        self._started = threading.Event()
+        self._alive = threading.Event()
+        self.exit_calls = threading.Event()
+        self.lock = threading.Lock()
+        self.actions = []
+
+    def start(self):
+        self._started.set()
+        self._alive.set()
+
+    def is_alive(self):
+        return self._alive.is_set()
+
+    def join(self, timeout=None):
+        if self._alive.is_set():
+            self._alive.wait(timeout)   # exits promptly in the happy path
+        return None
+
+    def force_alive(self):
+        self._alive.set()
+
+
+class TestRapidToggleStateMachine:
+    def _make_worker(self):
+        w = server.CameraWorker()
+        w.model = object()               # pretend weights are loaded
+        return w
+
+    def test_start_increments_session_id_monotonically(self):
+        w = self._make_worker()
+        with mock.patch.object(server.CameraWorker, "_run_safe", lambda *a: None):
+            r1 = w.start()
+            assert r1["ok"] and r1["session_id"] == 1
+            r2 = w.start()               # already STARTING/RUNNING: same session
+            assert r2["ok"] and r2["session_id"] == 1
+            w.camera_state = "STOPPED"   # simulate clean worker exit
+            w.thread = None
+            w.stop_event = None
+            r3 = w.start()
+            assert r3["ok"] and r3["session_id"] == 2
+
+    def test_stop_from_running_lands_in_stopped(self):
+        w = self._make_worker()
+        with mock.patch.object(server.CameraWorker, "_run_safe", lambda *a: None):
+            w.start()
+            w.camera_state = "RUNNING"
+        r = w.request_stop()
+        assert r["ok"] is True and r["camera_state"] == "STOPPED"
+        assert w.camera_state == "STOPPED"
+        assert w.thread is None and w.stop_event is None
+
+    def test_stop_is_idempotent(self):
+        w = self._make_worker()
+        assert w.request_stop()["camera_state"] == "STOPPED"   # from STOPPED
+        assert w.request_stop()["camera_state"] == "STOPPED"   # still STOPPED
+
+    def test_rapid_start_stop_start_stop(self):
+        """THE race condition: session_id increments cleanly through a rapid
+        toggle sequence, each stop fully lands in STOPPED, and the second
+        start spawns exactly one fresh worker thread."""
+        w = self._make_worker()
+        with mock.patch.object(server.CameraWorker, "_run_safe", lambda *a: None):
+            r1 = w.start()
+            assert r1["session_id"] == 1
+            w.camera_state = "RUNNING"
+            s1 = w.request_stop()
+            assert s1["camera_state"] == "STOPPED" and s1["session_id"] == 1
+
+            r2 = w.start()               # immediate restart
+            assert r2["ok"] and r2["session_id"] == 2
+            w.camera_state = "RUNNING"
+            s2 = w.request_stop()
+            assert s2["camera_state"] == "STOPPED" and s2["session_id"] == 2
+
+    def test_start_while_stopping_waits_then_spawns(self):
+        """start() during STOPPING waits (<=2s) for the old thread to release
+        the camera, then increments session_id and spawns one fresh thread.
+        (The old session never transitions out of STOPPING on its own here -
+        that path is covered by the worker-teardown test.)"""
+        w = self._make_worker()
+        with mock.patch.object(server.CameraWorker, "_run_safe", lambda *a: None):
+            w.start()
+            w.camera_state = "RUNNING"
+        # simulate a worker mid-teardown: STOPPING with a live (slow) thread
+        w.stop_event = threading.Event()
+        w.camera_state = "STOPPING"
+        slow = FakeThread()
+        slow.start()
+        w.thread = slow
+        t0 = time.monotonic()
+        result = w.start()               # must not deadlock
+        elapsed = time.monotonic() - t0
+        assert result["ok"] is True
+        assert result["session_id"] == 2  # fresh session after the wait
+        assert elapsed <= 3.0
+        # old thread no longer tracked
+        assert w.thread is not slow
+
+    def test_stop_reports_200_even_if_worker_overstays(self):
+        """/api/stop must ALWAYS return 200: a wedged worker is reported as
+        STOPPING (honestly) rather than blocking the Stop button forever."""
+        w = self._make_worker()
+        with mock.patch.object(server.CameraWorker, "_run_safe", lambda *a: None):
+            w.start()
+            w.camera_state = "RUNNING"
+        stuck = FakeThread()
+        stuck.start()
+        w.thread = stuck
+        w.stop_event = threading.Event()
+        w.camera_state = "RUNNING"
+        r = w.request_stop(timeout=0.2)
+        assert r["ok"] is True and r["camera_state"] == "STOPPING"
+        # not finalized to STOPPED while the thread is genuinely stuck
+        assert w.camera_state == "STOPPING"
+        stuck._alive.clear()              # thread finally dies
+        r2 = w.request_stop()
+        assert r2["ok"] is True and r2["camera_state"] == "STOPPED"
+
+    def test_old_session_stop_event_cannot_touch_new_session(self):
+        """The per-session stop_event is passed INTO the thread: setting an
+        old session's event can never signal the new session's worker."""
+        w = self._make_worker()
+        with mock.patch.object(server.CameraWorker, "_run_safe", lambda *a: None):
+            w.start()
+            old_event = w.stop_event
+            w.camera_state = "STOPPED"   # clean exit of session 1
+            w.thread = None
+            w.start()                    # session 2, new event
+            new_event = w.stop_event
+        assert old_event is not new_event
+        old_event.set()                  # stale stop from session 1
+        assert new_event.is_set() is False
+
+    def test_run_teardown_marks_session_stopped(self):
+        """A worker that exits on its own finalizes STOPPED itself, so a
+        later stop()/start() sees a consistent machine."""
+        w = self._make_worker()
+        with mock.patch.object(server.CameraWorker, "_run_safe", lambda *a: None):
+            w.start()
+            assert w.camera_state == "STARTING"
+            w._run_teardown(1)
+            assert w.camera_state == "STOPPED"
+            assert w.thread is None and w.inference_active is False
+
+    def test_video_feed_never_auto_starts_camera(self, client):
+        """/video_feed streams only: with the camera off it must NOT spawn a
+        worker (auto-start resurrected stopped cameras and raced stop())."""
+        server.WORKER.camera_state = "STOPPED"
+        server.WORKER.thread = None
+        server.WORKER.stop_event = None
+        with mock.patch.object(server.WORKER, "start") as m_start, \
+             mock.patch.object(server.WORKER, "is_running", return_value=False):
             server.video_feed()
-        m_start.assert_called_once()
+        m_start.assert_not_called()
+        assert server.WORKER.camera_state == "STOPPED"
 
 
 
@@ -186,15 +374,20 @@ class TestSpaRoutes:
         """/demo source auto-starts the camera and stops it on unmount +
         pagehide (sendBeacon), plus the word HUD overlay contract."""
         demo = (ROOT / "frontend" / "src" / "pages" / "Demo.jsx").read_text(encoding="utf-8")
-        for needle in ('src={`/video_feed?t=${streamKey}`}', "api/camera/stop",
+        for needle in ('src={`/video_feed?session=${sessionId || streamKey}&t=${streamKey}`}',
+                       "api/camera/stop", "api/start",
                        "pagehide", "useLiveState", "api/mode", "api/translate",
                        "api/clear", "ms-MY", "speechSynthesis",
                        "useBrowserCamera", "api/source", "onError",
-                       "live-feed-img"):
+                       "live-feed-img", "isToggling", "stopRequested",
+                       "setCamActive(false)", "setSessionId"):
             assert needle in demo, needle
         # stream retry: /video_feed failures remount the <img> after 500ms
-        # while the camera is enabled
+        # while the camera is enabled, but never after a user stop
         assert "500" in demo and "setStreamKey" in demo
+        # debounce contract: 400ms cooldown + overlap guard + disabled buttons
+        assert "400" in demo and "toggleInFlight" in demo
+        assert demo.count("disabled={isToggling}") >= 2
         hud = (ROOT / "frontend" / "src" / "components" / "WordHud.jsx").read_text(encoding="utf-8")
         for needle in ("Listening for signs", "Reading:", "confidence", "mode"):
             assert needle in hud, needle
@@ -218,6 +411,10 @@ class TestState:
         assert s["translation_source"] == ""
         assert s["sentence_id"] == 0
         assert s["mode"] == "BIM"
+        # camera state machine fields (rapid-toggle fix)
+        assert s["camera_state"] == "STOPPED"
+        assert s["inference_active"] is False
+        assert s["session_id"] == 0
 
     def test_state_reflects_locked_values(self, client):
         with STATE.lock:
@@ -429,10 +626,15 @@ class TestVideoFeed:
         import asyncio
 
         async def pull():
-            gen = server.mjpeg_frames()
-            chunk = await gen.__anext__()
-            await gen.aclose()
-            return chunk
+            # streams only exist while the camera is STARTING/RUNNING
+            server.WORKER.camera_state = "RUNNING"
+            try:
+                gen = server.mjpeg_frames()
+                chunk = await gen.__anext__()
+                await gen.aclose()
+                return chunk
+            finally:
+                server.WORKER.camera_state = "STOPPED"
 
         return asyncio.run(pull())
 
@@ -492,24 +694,87 @@ class TestVideoFeed:
         the browser <img> MJPEG decoder requires (plus no-cache headers so
         proxies/browsers never serve a stale stream), and yields a valid JPEG
         frame chunk (SOI/EOI markers) when a frame is available. Only the
-        first chunk is read - the stream itself is infinite by design."""
+        first chunk is read - the stream itself runs while the camera does."""
         jpeg = _real_jpeg()
         with STATE.lock:
             server._publish_frame(jpeg)
-        with client.stream("GET", "/video_feed") as r:
-            assert r.status_code == 200
-            assert r.headers["content-type"].startswith("multipart/x-mixed-replace")
-            assert "boundary=frame" in r.headers["content-type"]
-            assert r.headers["cache-control"] == "no-cache, no-store, must-revalidate"
-            assert r.headers["pragma"] == "no-cache"
-            chunk = next(r.iter_bytes())    # first frame chunk, then stop
-        assert chunk.startswith(b"--frame\r\nContent-Type: image/jpeg\r\n")
-        # payload is a real JPEG: opens with the SOI header, ends with EOI
-        payload_start = chunk.index(jpeg)
-        assert chunk[payload_start:payload_start + 2] == b"\xff\xd8"     # SOI
-        assert chunk[payload_start + len(jpeg) - 2:
-                    payload_start + len(jpeg)] == b"\xff\xd9"            # EOI
-        assert f"Content-Length: {len(jpeg)}".encode() in chunk
+        server.WORKER.camera_state = "RUNNING"   # feed allowed to stream
+        try:
+            with client.stream("GET", "/video_feed") as r:
+                assert r.status_code == 200
+                assert r.headers["content-type"].startswith("multipart/x-mixed-replace")
+                assert "boundary=frame" in r.headers["content-type"]
+                assert r.headers["cache-control"] == "no-cache, no-store, must-revalidate"
+                assert r.headers["pragma"] == "no-cache"
+                chunk = next(r.iter_bytes())    # first frame chunk, then stop
+            assert chunk.startswith(b"--frame\r\nContent-Type: image/jpeg\r\n")
+            # payload is a real JPEG: opens with the SOI header, ends with EOI
+            payload_start = chunk.index(jpeg)
+            assert chunk[payload_start:payload_start + 2] == b"\xff\xd8"     # SOI
+            assert chunk[payload_start + len(jpeg) - 2:
+                        payload_start + len(jpeg)] == b"\xff\xd9"            # EOI
+            assert f"Content-Length: {len(jpeg)}".encode() in chunk
+        finally:
+            server.WORKER.camera_state = "STOPPED"
+
+    def test_video_feed_terminates_when_camera_stops(self, client):
+        """The core /video_feed fix: when a stop is requested (state leaves
+        STARTING/RUNNING), the generator breaks immediately instead of
+        looping forever - so the HTTP stream closes and never resurrects the
+        camera or blocks server shutdown."""
+        import asyncio
+
+        async def scenario():
+            gen = server.mjpeg_frames()
+            # first chunk: camera RUNNING, frames published
+            with STATE.lock:
+                server._publish_frame(_real_jpeg())
+            server.WORKER.camera_state = "RUNNING"
+            chunk1 = await gen.__anext__()
+            assert chunk1.startswith(b"--frame")
+            # stop requested: state -> STOPPING
+            server.WORKER.camera_state = "STOPPING"
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+            await gen.aclose()
+
+        asyncio.run(scenario())
+        server.WORKER.camera_state = "STOPPED"
+
+    def test_video_feed_ends_for_superseded_session(self, client):
+        """A stream bound to session N closes when session N+1 starts (the
+        old <img> never keeps a dead session's stream open)."""
+        import asyncio
+
+        async def scenario():
+            server.WORKER.camera_state = "RUNNING"
+            server.WORKER.session_id = 2        # current session is 2
+            with STATE.lock:
+                server._publish_frame(_real_jpeg())
+            gen = server.mjpeg_frames(session_id=1)   # stale client session
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+            await gen.aclose()
+
+        asyncio.run(scenario())
+        server.WORKER.camera_state = "STOPPED"
+
+    def test_video_feed_streams_for_matching_session(self, client):
+        """A stream for the CURRENT session yields frames normally."""
+        import asyncio
+
+        async def scenario():
+            server.WORKER.camera_state = "RUNNING"
+            server.WORKER.session_id = 5
+            with STATE.lock:
+                server._publish_frame(_real_jpeg())
+            gen = server.mjpeg_frames(session_id=5)
+            chunk = await gen.__anext__()
+            assert chunk.startswith(b"--frame")
+            await gen.aclose()
+
+        asyncio.run(scenario())
+        server.WORKER.camera_state = "STOPPED"
 
     def test_placeholder_jpeg_is_decodable(self, client):
         """The warm-up placeholder must itself be a valid JPEG (SOI/EOI), so
