@@ -16,10 +16,10 @@ RUN npm run build
 FROM python:3.13-slim
 WORKDIR /app
 
-# System libraries MediaPipe/OpenCV link against on a headless server:
-# libgl1 + libgles2 (MediaPipe's libGLESv2), libglib2.0-0 (OpenCV).
+# System libraries MediaPipe/OpenCV link against on a headless server.
+# MediaPipe's native lib pulls the full GL stack: libGLESv2, libEGL, libGL.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      libgl1 libgles2 libglib2.0-0 \
+      libgl1 libegl1 libgles2 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements-deploy.txt ./
