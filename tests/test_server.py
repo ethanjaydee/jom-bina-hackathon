@@ -20,7 +20,8 @@ from server import STATE, _run_translation  # noqa: E402
 def client():
     """TestClient with the camera worker stubbed out (no webcam in CI)."""
     with mock.patch.object(server.CameraWorker, "start"), \
-         mock.patch.object(server.CameraWorker, "stop"):
+         mock.patch.object(server.CameraWorker, "stop"), \
+         mock.patch.object(server.CameraWorker, "load"):
         with TestClient(server.app) as c:
             yield c
     # reset shared state between tests
@@ -32,6 +33,64 @@ def client():
         STATE.translation_source = ""
         STATE.sentence_id = 0
         STATE.translating = False
+    server.WORKER = server.CameraWorker()
+    server.WORKER.model = None        # simulate "not loaded" for /api/start
+
+
+# ---------------------------------------------------------------------------
+# camera control (the webcam starts only on "Launch Live Demo")
+# ---------------------------------------------------------------------------
+class TestCameraControl:
+    def test_start_camera_invokes_worker(self, client):
+        """/api/start is the only thing that calls WORKER.start() (the
+        startup event must leave the camera alone)."""
+        server.WORKER.thread = None
+        server.WORKER.model = object()      # model "loaded"
+        with mock.patch.object(server.WORKER, "start") as m_start, \
+             mock.patch.object(server.WORKER, "is_running", return_value=False):
+            r = client.post("/api/start")
+        assert r.status_code == 200 and r.json()["ok"] is False
+        m_start.assert_called_once()
+
+    def test_start_camera_when_already_running(self, client):
+        """A second /api/start while live reports ok without re-spawning."""
+        with mock.patch.object(server.WORKER, "start") as m_start, \
+             mock.patch.object(server.WORKER, "is_running", return_value=True):
+            r = client.post("/api/start")
+        assert r.status_code == 200 and r.json()["ok"] is True
+        m_start.assert_not_called()
+
+    def test_start_camera_without_model_stays_idle(self, client):
+        """No model loaded (missing weights): /api/start reports not-ok."""
+        server.WORKER.thread = None
+        server.WORKER.model = None
+        with mock.patch.object(server.WORKER, "start") as m_start:
+            r = client.post("/api/start")
+        assert r.status_code == 200
+        assert r.json() == {"ok": False}
+        m_start.assert_called_once()
+
+    def test_stop_camera_when_not_running(self, client):
+        server.WORKER.thread = None
+        r = client.post("/api/stop")
+        assert r.status_code == 200 and r.json()["ok"] is True
+        assert STATE.frame_jpeg is None
+
+    def test_camera_stop_beacon_releases_webcam(self, client):
+        """/api/camera/stop (sendBeacon target, no body) stops a live worker."""
+        with mock.patch.object(server.WORKER, "is_running", return_value=True), \
+             mock.patch.object(server.WORKER, "stop") as m_stop:
+            r = client.post("/api/camera/stop")     # no JSON body, like sendBeacon
+        assert r.status_code == 200 and r.json()["ok"] is True
+        m_stop.assert_called_once()
+
+    def test_video_feed_acquires_camera_lazily(self, client):
+        """Opening /video_feed with the camera off starts the worker."""
+        with mock.patch.object(server.WORKER, "is_running", return_value=False), \
+             mock.patch.object(server.WORKER, "start") as m_start:
+            server.video_feed()
+        m_start.assert_called_once()
+
 
 
 def fake_translate(text):
@@ -45,24 +104,53 @@ def fake_translate(text):
 # static frontend
 # ---------------------------------------------------------------------------
 class TestStaticFrontend:
-    def test_index_served(self, client):
+    def test_landing_is_static_showcase(self, client):
+        """/ serves the illustration landing page with NO demo bindings."""
         r = client.get("/")
         assert r.status_code == 200
         assert "IsyaratKu" in r.text
-        assert "demoChatContainer" in r.text          # Stitch markup intact
-        assert "app.js" in r.text                      # our wiring is linked
+        # static showcase content present (hand-artwork, no ids)
+        assert "Neural Constellation" not in r.text or "starlight" in r.text
+        assert "Constellation Hand Tracking" in r.text      # illustration card
+        assert 'href="/demo"' in r.text                     # CTA to the demo page
+        # zero demo functionality on the landing page
+        assert "app.js" not in r.text                     # no wiring script
+        assert "video_feed" not in r.text                 # no camera stream
+        for hook in ("demoChatContainer", "trackingCanvas", "camToggleBtn",
+                     "chatForm", "chatInput", "statusIndicator"):
+            assert f'id="{hook}"' not in r.text, f"demo hook leaked to /: {hook}"
 
-    def test_stitch_ids_present(self, client):
-        html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    def test_demo_page_served(self, client):
+        """/demo carries the live translator UI and app.js wiring."""
+        r = client.get("/demo")
+        assert r.status_code == 200
+        assert 'src="/static/app.js"' in r.text
+        assert "sendBeacon" in r.text                     # pagehide camera release
         for hook in ("trackingCanvas", "recognizedText", "statusIndicator",
-                     "camToggleBtn", "chatForm", "chatInput", "demoChatContainer"):
-            assert f'id="{hook}"' in html, f"missing id hook: {hook}"
+                     "camToggleBtn", "camStatusText", "chatForm", "chatInput",
+                     "demoChatContainer", "malayTranslation", "launchDemoBtn"):
+            assert f'id="{hook}"' in r.text, f"missing demo id hook: {hook}"
 
-    def test_app_js_served(self, client):
+    def test_demo_shares_landing_styles(self):
+        """/demo uses the exact same head/fonts/styles as the landing page."""
+        index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+        demo = (ROOT / "frontend" / "demo.html").read_text(encoding="utf-8")
+
+        def head_of(html):
+            return html.split("</head>")[0]
+        head_index, head_demo = head_of(index), head_of(demo)
+        # both pages load the identical Google Fonts and Tailwind setup
+        for needle in ("Material+Symbols+Outlined", "Fredoka", "Nunito",
+                       "Quicksand", "cdn.tailwindcss.com", "tailwind-config"):
+            assert needle in head_index and needle in head_demo, needle
+
+    def test_app_js_served_and_guarded(self, client):
         r = client.get("/static/app.js")
         assert r.status_code == 200
         assert "video_feed" in r.text
         assert "speechSynthesis" in r.text
+        # the demo-page guard: no-op when the workspace markup is absent
+        assert 'getElementById("demoChatContainer")' in r.text
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 ---
-name: Signa Cosmic Storybook
+name: IsyaratKu Cosmic Storybook
 colors:
   surface: '#0c112b'
   surface-dim: '#0c112b'

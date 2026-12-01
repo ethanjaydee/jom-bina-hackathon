@@ -13,6 +13,7 @@ import json
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import cv2
@@ -107,15 +108,48 @@ def _run_translation(glosses):
 # ----------------------------------------------------------------------------
 # Background camera + inference worker
 # ----------------------------------------------------------------------------
+# torch 2.14/cu130 + Python 3.15 on Windows segfaults (native access violation
+# in ATen) whenever model() inference runs on a NON-MAIN thread - with or
+# without MediaPipe in play. Inference is therefore funneled to the main
+# thread (uvicorn's event loop) via run_coroutine_threadsafe; the camera
+# loop only feeds it clips.
+MAIN_LOOP = None            # the running asyncio loop, set at startup
+
+
+def _classify_on_main(model, clip, classes, timeout=5.0):
+    """Run classify() on the main thread and block for the result.
+
+    Falls back to direct (camera-thread) inference if the loop is gone, so a
+    dead loop degrades latency instead of killing recognition entirely."""
+    loop = MAIN_LOOP
+    if loop is None or loop.is_closed():
+        return classify(model, clip, classes)
+    fut = asyncio.run_coroutine_threadsafe(
+        _classify_task(model, clip, classes), loop)
+    return fut.result(timeout)
+
+
+async def _classify_task(model, clip, classes):
+    # run_in_executor(None) schedules onto the loop's default ThreadPool...
+    # which is a non-main thread. Call it INLINE on the loop thread instead.
+    return classify(model, clip, classes)
+
+
 class CameraWorker:
     """Webcam -> MediaPipe Holistic overlay -> SignNet -> SentenceBuilder.
 
     Reuses demo.py's exact extraction/segmentation/classification code so the
     web pipeline matches the desktop demo frame-for-frame.
 
-    The model and landmarker are built on the MAIN thread (passing them in via
-    load()): constructing torch modules on a worker thread segfaults on
-    Windows when MediaPipe native code is also in play."""
+    Threading layout (all Windows-native-crash avoidances):
+    * The torch model is LOADED on the main thread (load()) - constructing
+      torch modules on a worker thread segfaults when MediaPipe native code
+      is in play.
+    * The MediaPipe landmarker is created INSIDE the camera thread, the only
+      thread that ever calls it.
+    * SignNet inference runs on the MAIN thread (see _classify_on_main) -
+      torch on this setup crashes on any non-main thread.
+    """
 
     def __init__(self, camera_index=0):
         self.camera_index = camera_index
@@ -123,32 +157,37 @@ class CameraWorker:
         self.stop_flag = threading.Event()
         self.model = None
         self.classes = None
-        self.landmarker = None
+        self.device = torch.device("cpu")
 
     def load(self):
-        """Main-thread setup: model weights + MediaPipe landmarker. Safe to call
-        before start(); start() refuses to run without it."""
+        """Main-thread setup: model weights only. Safe to call before
+        start(); start() refuses to run without it."""
         labels_file = Path(LABELS_PATH)
         model_file = Path(MODEL_PATH)
         if not labels_file.is_file() or not model_file.is_file():
             print("camera worker: missing out/best.pt or out/labels.json - idle", flush=True)
             return False
         self.classes = json.loads(labels_file.read_text(encoding="utf-8"))["classes"]
+        self.device = torch.device("cpu")   # best.pt is trained/saved on CPU
         self.model = SignNet(n_classes=len(self.classes))
-        self.model.load_state_dict(torch.load(model_file, map_location="cpu", weights_only=True))
+        self.model.load_state_dict(
+            torch.load(model_file, map_location=self.device, weights_only=True))
         self.model.eval()
-        self.landmarker = mp_vision.HolisticLandmarker.create_from_options(
-            mp_vision.HolisticLandmarkerOptions(
-                base_options=BaseOptions(model_asset_path=TASK_MODEL),
-                running_mode=mp_vision.RunningMode.VIDEO,
-            )
-        )
+        self.model.to(self.device)
+        # warm-up inference ON THE MAIN THREAD: the first call lazily
+        # initializes ATen's thread pools; doing that while the camera
+        # thread runs MediaPipe is what historically crashed the process.
+        classify(self.model, np.zeros((16, 258), dtype=np.float32), self.classes)
         return True
 
     def start(self):
-        if self.model is None and not self.load():
+        if self.thread and self.thread.is_alive():
             return
-        self.thread = threading.Thread(target=self._run, daemon=True)
+        if self.model is None:
+            return          # load() failed earlier (missing weights) - stay idle
+        self.stop_flag.clear()
+        self.thread = threading.Thread(target=self._run_safe, daemon=True,
+                                       name="camera-worker")
         self.thread.start()
 
     def stop(self):
@@ -156,29 +195,72 @@ class CameraWorker:
         t = self.thread
         if t and t.is_alive():
             t.join(timeout=5)
+        self.thread = None
+
+    def is_running(self):
+        t = self.thread
+        return bool(t and t.is_alive())
+
+    def _run_safe(self):
+        """_run with a crash-proof shell: a native or Python failure in the
+        camera loop logs a full traceback and returns the webcam instead of
+        taking the whole server down."""
+        try:
+            self._run()
+        except Exception:
+            print("camera worker: FATAL\n" + traceback.format_exc(),
+                  file=sys.stderr, flush=True)
+        finally:
+            with STATE.lock:
+                STATE.status = "idle"
+                STATE.frame_jpeg = None
+
+    @staticmethod
+    def _open_camera(index):
+        """Open via DirectShow first (fast on Windows), fall back to MSMF."""
+        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+        if cap.isOpened():
+            return cap
+        cap.release()
+        cap = cv2.VideoCapture(index, cv2.CAP_MSMF)
+        if cap.isOpened():
+            return cap
+        cap.release()
+        return cv2.VideoCapture(index)      # default backend, last resort
 
     def _run(self):
-        cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
+        cap = self._open_camera(self.camera_index)
         if not cap.isOpened():
             print(f"camera worker: cannot open camera {self.camera_index} - idle", flush=True)
+            self.thread = None
             return
         cap.set(cv2.CAP_PROP_FPS, 30)
 
-        model, classes, landmarker = self.model, self.classes, self.landmarker
+        # Landmarker lives on THIS thread and is closed by THIS thread -
+        # sharing it across threads (or across a stop/start cycle) trips
+        # MediaPipe's native runtime on Windows.
+        landmarker = mp_vision.HolisticLandmarker.create_from_options(
+            mp_vision.HolisticLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=TASK_MODEL),
+                running_mode=mp_vision.RunningMode.VIDEO,
+            )
+        )
+
+        model, classes = self.model, self.classes
         seg = SignSegmenter()
         builder = SentenceBuilder()
-        timestamp_ms = 0
+        ts_ms = 0
         try:
             while not self.stop_flag.is_set():
                 ok, frame = cap.read()
-                if not ok:
-                    time.sleep(0.05)
+                if not ok or frame is None or frame.size == 0:
+                    time.sleep(0.02)        # empty frame - never feed MediaPipe
                     continue
 
+                ts_ms += 33                 # monotonic VIDEO-mode clock
                 mp_img = mp.Image(image_format=mp.ImageFormat.SRGB,
                                   data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                timestamp_ms += 33
-                res = landmarker.detect_for_video(mp_img, timestamp_ms)
+                res = landmarker.detect_for_video(mp_img, ts_ms)
 
                 now = time.time()
                 raised = hands_raised(res)
@@ -187,7 +269,7 @@ class CameraWorker:
                         STATE.status = "detecting" if raised else "idle"
                 clip = seg.update(extract(res), raised)
                 if clip is not None:
-                    top = classify(model, clip, classes)
+                    top = _classify_on_main(model, clip, classes)
                     word, conf = top[0]
                     with STATE.lock:
                         STATE.current_sign = (word, round(float(conf), 4))
@@ -224,9 +306,17 @@ WORKER = None
 
 @app.on_event("startup")
 def _startup():
-    global WORKER
+    global WORKER, MAIN_LOOP
+    MAIN_LOOP = asyncio.get_running_loop()      # inference target (main thread)
     WORKER = CameraWorker()
-    WORKER.start()
+    # Preload model weights so the first "Launch Live Demo" click starts the
+    # camera instantly - but ONLY on the real main thread. Under TestClient
+    # the lifespan runs on a portal thread where constructing torch modules
+    # segfaults on Windows, and the tests stub the worker anyway.
+    if threading.current_thread() is threading.main_thread():
+        WORKER.load()
+    # Camera itself starts only on POST /api/start ("Launch Live Demo"),
+    # so merely opening the page never claims the webcam.
     # Warm up the JSON/pydantic request machinery on the main thread before
     # uvicorn serves: the first validated POST otherwise lazily loads native
     # modules on a request thread while the camera thread runs MediaPipe,
@@ -248,12 +338,55 @@ def _shutdown():
 # ----------------------------------------------------------------------------
 @app.get("/")
 def index():
+    """Static showcase landing page - zero demo functionality, no camera."""
     return FileResponse(Path(__file__).parent / "frontend" / "index.html")
+
+
+@app.get("/demo")
+def demo_page():
+    """Live translator workspace - the only page that wires app.js."""
+    return FileResponse(Path(__file__).parent / "frontend" / "demo.html")
 
 
 @app.get("/api/state")
 def state():
     return JSONResponse(_snapshot())
+
+
+# camera control: start/stop the webcam on user request ("Launch Live Demo").
+@app.post("/api/start")
+def start_camera():
+    if WORKER is None:
+        return JSONResponse({"ok": False, "error": "worker not initialized"},
+                            status_code=500)
+    if not WORKER.is_running():
+        WORKER.start()
+    with STATE.lock:
+        started = WORKER.is_running()
+        if started and STATE.status in ("idle", "ready"):
+            STATE.status = "detecting"
+    return {"ok": started}
+
+
+@app.post("/api/stop")
+def stop_camera():
+    if WORKER is None or not WORKER.is_running():
+        return {"ok": True}
+    WORKER.stop()
+    with STATE.lock:
+        STATE.frame_jpeg = None
+        if STATE.status != "ready":
+            STATE.status = "idle"
+    return {"ok": True}
+
+
+@app.post("/api/camera/stop")
+def camera_stop_beacon():
+    """sendBeacon target: releases the webcam when the demo page is left.
+
+    navigator.sendBeacon POSTs with no body/JSON, so this endpoint must not
+    require a request body. Same behavior as /api/stop."""
+    return stop_camera()
 
 
 @app.post("/api/clear")
@@ -317,6 +450,13 @@ async def mjpeg_frames():
 
 @app.get("/video_feed")
 def video_feed():
+    # Opening the stream is a camera request too: acquire the worker if the
+    # demo page (or a bookmarked feed URL) is opened without /api/start.
+    if WORKER is not None and not WORKER.is_running():
+        WORKER.start()
+        with STATE.lock:
+            if STATE.status in ("idle", "ready"):
+                STATE.status = "detecting"
     return StreamingResponse(mjpeg_frames(),
                              media_type="multipart/x-mixed-replace; boundary=frame")
 

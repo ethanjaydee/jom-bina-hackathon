@@ -3,22 +3,34 @@
  * Vanilla JS, no frameworks. All Stitch styling/classes stay untouched;
  * we only fill in text and add elements that reuse the existing classes.
  *
+ * Loaded ONLY by /demo (frontend/demo.html). The landing page (/) is a
+ * static showcase with no script wiring at all.
+ *
  * Backend contract (server.py):
- *   GET  /video_feed   - annotated MJPEG stream
- *   GET  /api/state    - {glosses, current_sign, status, malay_sentence,
- *                         translation_source, sentence_id}
- *   POST /api/clear    - reset glosses + sentence
- *   POST /api/translate- translate the current gloss buffer now
+ *   GET  /video_feed        - annotated MJPEG stream
+ *   GET  /api/state         - {glosses, current_sign, status, malay_sentence,
+ *                              translation_source, sentence_id}
+ *   POST /api/start         - acquire the webcam and begin recognition
+ *   POST /api/camera/stop   - release the webcam (sendBeacon on pagehide)
+ *   POST /api/clear         - reset glosses + sentence
+ *   POST /api/translate     - translate the current gloss buffer now
  */
 (function initIsyaratKu() {
   "use strict";
+
+  // -------------------------------------------------------- demo page guard
+  // Initialize only when the live translator workspace is on this page.
+  // The landing page (/) includes no app.js at all, but this guard also
+  // protects against accidental inclusion and any non-demo route.
+  const ROOT = document.getElementById("demoChatContainer");
+  if (!ROOT || !document.getElementById("trackingCanvas")) return;
 
   // ------------------------------------------------------------------ utils
   const $ = (id) => document.getElementById(id);
   const POLL_MS = 250;
 
   const STATUS_TEXT = {
-    idle: "Live ASL Stream Active",
+    idle: "Kamera sedia — tekan Launch Kamera",
     detecting: "Mengesan isyarat...",
     translating: "Menterjemah dengan ILMU...",
     ready: "Ayat sedia ✦",
@@ -45,7 +57,17 @@
   }
 
   // ---------------------------------------------------------- camera feed
+  // The camera stays off until the user launches the live demo; nothing
+  // requests /video_feed (and so no webcam light) before that.
+  let feedImg = null;
+  let camActive = false;
+
+  function setFeedVisible(visible) {
+    if (feedImg) feedImg.style.display = visible ? "" : "none";
+  }
+
   function connectVideoFeed() {
+    if (feedImg) return;          // already connected
     const holder = $("trackingCanvas");
     if (!holder) return;
     const img = document.createElement("img");
@@ -53,13 +75,57 @@
     // match the Stitch tracking box's look: fill the rounded container
     img.className = "absolute inset-0 w-full h-full object-cover z-20 rounded-xl";
     img.src = "/video_feed";
-    let loaded = false;
-    img.addEventListener("load", () => { loaded = true; });
-    // if the webcam is busy/absent, the stream stays empty - remove the img
-    // so the original decorative constellation SVG stays visible instead.
-    img.addEventListener("error", () => img.remove());
-    setTimeout(() => { if (!loaded) img.remove(); }, 5000);
+    img.style.display = "none";   // hidden until the camera actually starts
+    img.addEventListener("error", () => { img.remove(); feedImg = null; });
     holder.appendChild(img);
+    feedImg = img;
+  }
+
+  async function startCamera() {
+    connectVideoFeed();           // create the (hidden) stream element now
+    const r = await post("/api/start");
+    if (r && r.ok) {
+      camActive = true;
+      setFeedVisible(true);
+      updateCamToggle();
+      flashStatus("Kamera dimulakan 🎥");
+    } else {
+      flashStatus("Kamera tidak tersedia");
+    }
+  }
+
+  async function stopCamera() {
+    const r = await post("/api/camera/stop");
+    if (r && r.ok) {
+      camActive = false;
+      setFeedVisible(false);
+      updateCamToggle();
+      flashStatus("Kamera dihentikan");
+    }
+  }
+
+  function updateCamToggle() {
+    const text = $("camStatusText");
+    const btn = $("camToggleBtn");
+    if (text) text.textContent = camActive ? "Camera ON" : "Camera OFF";
+    if (btn) {
+      btn.classList.toggle("text-secondary", camActive);
+      btn.classList.toggle("text-amber-300", !camActive);
+    }
+  }
+
+  function wireCamToggle() {
+    // The Stitch camToggleBtn only relabeled itself; now it actually
+    // starts/stops the server-side webcam. When off, the decorative
+    // constellation SVG shows again instead of a frozen last frame.
+    const btn = $("camToggleBtn");
+    if (!btn) return;
+    // replace the Stitch label-only handler with the real one
+    const clone = btn.cloneNode(true);
+    btn.replaceWith(clone);
+    clone.addEventListener("click", () => {
+      if (camActive) stopCamera(); else startCamera();
+    });
   }
 
   // --------------------------------------------------------------- chat view
@@ -112,7 +178,13 @@
     const status = $("statusIndicator");
     if (status && STATUS_TEXT[s.status]) status.textContent = STATUS_TEXT[s.status];
 
-    // auto-speak each new sentence, and show it as an ASL bubble
+    // show the translated sentence in the ILMU card
+    const translation = $("malayTranslation");
+    if (translation && s.malay_sentence) {
+      translation.textContent = s.malay_sentence;
+    }
+
+    // auto-speak each new sentence, and show it as a sign-language bubble
     if (s.sentence_id > lastSpokenId && s.malay_sentence) {
       lastSpokenId = s.sentence_id;
       lastSentence = s.malay_sentence;
@@ -136,16 +208,22 @@
     } catch { return null; }
   }
 
+  // Launch Kamera button: kick off the webcam + live recognition.
+  function wireDemoLaunchers() {
+    const launch = $("launchDemoBtn");
+    if (launch) {
+      launch.addEventListener("click", (e) => {
+        e.preventDefault();
+        startCamera();
+      });
+    }
+  }
+
   let lastSentence = "";
 
   function wireButtons() {
-    // camera toggle already toggles its own label (Stitch script) - nothing to do.
-
-    // Translate Now: the "Quick Signs" composer chip becomes the manual trigger
-    let translateBtn = null;
-    document.querySelectorAll("button").forEach((b) => {
-      if (b.textContent.includes("Quick Signs")) translateBtn = b;
-    });
+    // Translate Now: "Quick Signs" chip triggers a manual translation.
+    const translateBtn = $("translateBtn");
     if (translateBtn) {
       translateBtn.addEventListener("click", async () => {
         flashStatus("Menterjemah dengan ILMU...");
@@ -153,38 +231,32 @@
       });
     }
 
-    // Replay: append a small replay control under the chat, styled like the
-    // composer chips, so the demo can re-speak the last sentence.
-    const composer = document.querySelector(".mt-4.pt-2\\.5");
-    if (composer) {
-      const row = composer.querySelector(".flex");
-      const replayBtn = document.createElement("button");
-      replayBtn.className = "px-2.5 py-1 rounded-full bg-surface-container-high text-on-surface-variant hover:text-on-surface text-label-sm font-semibold flex items-center gap-1 transition-colors border border-outline-variant/40";
-      replayBtn.innerHTML = '<span class="material-symbols-outlined text-[14px] text-tertiary">replay</span> Ulang Ayat';
+    // Replay: re-speak the last sentence (TTS).
+    const replayBtn = $("replayBtn");
+    if (replayBtn) {
       replayBtn.addEventListener("click", () => {
         const text = lastSentence;
         if (text) speak(text, { replay: true });
         else flashStatus("Tiada ayat untuk dimainkan");
       });
-      if (row) row.appendChild(replayBtn);
     }
 
-    // Clear: the camera header button doubles as reset when camera is OFF is
-    // ambiguous - instead bind Clear to the "Sign Video" composer chip.
-    let clearBtn = null;
-    document.querySelectorAll("button").forEach((b) => {
-      if (b.textContent.includes("Sign Video")) clearBtn = b;
-    });
+    // Clear: "Sign Video" chip resets the recognition buffer.
+    const clearBtn = $("clearBtn");
     if (clearBtn) {
       clearBtn.addEventListener("click", async () => {
         await post("/api/clear");
         lastSentence = "";
+        const translation = $("malayTranslation");
+        if (translation) {
+          translation.innerHTML =
+            '<em class="text-on-surface-variant">Ayat akan muncul di sini selepas isyarat dikenali...</em>';
+        }
         flashStatus("Dibersihkan ✨");
       });
     }
 
-    // typed messages still render locally (Stitch behavior), but also show
-    // the hearing-user side properly via the real reply bubble style.
+    // typed messages render locally via the real reply bubble style.
     const form = $("chatForm");
     if (form) {
       form.addEventListener("submit", (e) => {
@@ -236,10 +308,7 @@
     recognition.addEventListener("end", () => { listening = false; });
     recognition.addEventListener("error", () => { listening = false; });
 
-    let voiceChip = null;
-    document.querySelectorAll("button").forEach((b) => {
-      if (b.textContent.includes("Voice-to-Text")) voiceChip = b;
-    });
+    let voiceChip = $("voiceChip");
     if (voiceChip) {
       voiceChip.addEventListener("click", () => {
         if (listening) { recognition.stop(); listening = false; }
@@ -249,9 +318,11 @@
   }
 
   // ------------------------------------------------------------------ start
-  connectVideoFeed();
+  wireCamToggle();
+  wireDemoLaunchers();
   wireButtons();
   wireMicReply();
+  updateCamToggle();   // page loads with the camera off
   setInterval(pollState, POLL_MS);
   pollState();
 })();
