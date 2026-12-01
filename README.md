@@ -124,6 +124,28 @@ venv/Scripts/python -m pytest tests/
 - Only one process can claim the webcam: close the desktop demo (or another
   browser tab on `/demo`) before starting the camera.
 
+## Cloud deployment (Railway)
+
+The live app is deployed at
+**https://isyaratku-production.up.railway.app** — the visitor's own webcam
+does the recognition: the browser captures frames with `getUserMedia`,
+streams them over a WebSocket (`/ws/frames`), and the server runs the same
+MediaPipe + SignNet + ILMU pipeline on them.
+
+- `Dockerfile` builds the whole stack (node stage compiles the React
+  frontend; python stage serves FastAPI with `libgl1`/`libegl1`/`libgles2`
+  for MediaPipe's native GL dependencies and CPU-only torch).
+- `ISYARATKU_FRAME_SOURCE=browser` switches the server from its local webcam
+  to the WebSocket frame stream; `/api/source` tells the frontend which mode
+  to use. Unset (or `local`) keeps the desktop-webcam behavior.
+- Service variables on Railway: `ISYARATKU_FRAME_SOURCE=browser`,
+  `ILMU_API_KEY`, `ILMU_MODEL`. **Set them with the Railway dashboard or
+  `railway variable set KEY=value`** — when setting from a Windows CRLF
+  `.env` via bash, strip the trailing `\r` or the API key will fail
+  authentication with a 404.
+- Domain target port must be 8000: `railway domain update <domain> --port 8000`.
+- Redeploy after changes: `railway up` (builds the Dockerfile in the cloud).
+
 ## Demo tuning
 
 All knobs are constants at the top of `demo.py`. The confidence threshold
