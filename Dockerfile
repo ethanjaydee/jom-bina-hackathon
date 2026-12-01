@@ -29,7 +29,7 @@ RUN pip install --no-cache-dir --upgrade pip \
 # app code + model artifacts (voice/ clips are desktop-demo only - excluded)
 COPY server.py translator.py train.py demo.py ./
 COPY out/ out/
-COPY holistic_landmarker.task ./
+COPY holistic_landmarker.task hand_landmarker.task ./
 
 # built SPA from stage 1
 COPY --from=frontend /build/dist frontend/dist

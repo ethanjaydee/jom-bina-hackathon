@@ -25,6 +25,7 @@ import threading
 import time
 import traceback
 from collections import OrderedDict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import cv2
@@ -53,6 +54,25 @@ ASL_LABELS_PATH = "out/asl_labels.json"
 SPELL_MODEL_PATH = "out/spell_best.pt"
 SPELL_LABELS_PATH = "out/spell_labels.json"
 HAND_TASK_MODEL = "hand_landmarker.task"   # MediaPipe Hands model for Spell mode
+
+# Minimum live confidence for a word/letter to be committed into the gloss
+# strip. Calibrated against the trained models' validation confidence
+# distributions (BIM val mean ~0.86, ASL val mean ~0.52, Spell val mean
+# ~0.97); out/labels.json / asl_labels.json / spell_labels.json may override
+# with their own calibrated "conf_min" value.
+CONF_MIN_BIM = 0.50
+CONF_MIN_ASL = 0.50
+CONF_MIN_SPELL = 0.60
+
+
+def _labels_conf_min(labels_path, default):
+    """Read a calibrated conf_min override from a labels.json, if present.
+    Returns the default when the file or key is missing or malformed."""
+    try:
+        meta = json.loads(Path(labels_path).read_text(encoding="utf-8"))
+        return float(meta.get("conf_min", default))
+    except Exception:
+        return default
 
 # "browser" = frames come from the visitor's webcam via WebSocket (cloud
 # deployment); default (unset/anything else) = server-local webcam.
@@ -142,6 +162,29 @@ def _landmarks_json(res, frame):
         "left_hand": _pack_landmarks(res.left_hand_landmarks),
         "right_hand": _pack_landmarks(res.right_hand_landmarks),
         "width": frame.shape[1], "height": frame.shape[0],
+    }
+
+
+def _landmarks_from_keypoints(kp):
+    """Browser-side 258-float keypoint vector -> overlay JSON, the inverse of
+    demo.py extract(): pose 33x(x,y,z,vis) + left hand 21x(x,y,z) + right hand
+    21x(x,y,z). Missing hands (all zeros) map to empty lists so the overlay
+    draws nothing for them, exactly like the server-side detector's output."""
+    kp = np.asarray(kp, dtype=np.float32).ravel()
+    pose = kp[:132].reshape(-1, 4)
+    pose_present = bool(np.abs(pose).sum() > 1e-6)
+    lh = kp[132:195].reshape(-1, 3)
+    rh = kp[195:258].reshape(-1, 3)
+
+    def _hand(h):
+        return [[round(float(x), 4), round(float(y), 4)]
+                for x, y, _z in h] if float(np.abs(h).sum()) > 1e-6 else []
+
+    return {
+        "pose": [[round(float(x), 4), round(float(y), 4)]
+                 for x, y, _, _ in pose] if pose_present else [],
+        "left_hand": _hand(lh),
+        "right_hand": _hand(rh),
     }
 
 
@@ -352,6 +395,199 @@ class SpellTracker:
         return "".join(self.word)
 
 
+# ----------------------------------------------------------------------------
+# Browser-keypoint recognition (POST /api/predict_keypoints)
+# ----------------------------------------------------------------------------
+# The browser runs MediaPipe (HandLandmarker + PoseLandmarker) on the
+# visitor's webcam and POSTs the raw 258-float keypoint vector (the exact
+# demo.py extract() layout: pose 33x4 + left hand 21x3 + right hand 21x3,
+# normalized coords, unmirrored, handedness already anatomical). This class
+# buffers those vectors and runs the SAME models with the SAME
+# preprocessing as the server-side pipeline.
+class KeypointPredictor:
+    """Sliding-window recognizer over streamed browser keypoints.
+
+    Why inference every 3 frames: the buffer fills at the browser's
+    detection rate (~20-25 FPS); classifying on every incoming frame would
+    pin the main loop. Frames with NO hands still land in the buffer (hands
+    dropping is the end-of-sign signal), but only frames WITH hands count
+    toward the minimum-buffer gate.
+
+    Starvation fix: inference fires once at least MIN_ACTIVE_FRAMES
+    hand-active frames are buffered - the active span is linearly
+    resampled to the model's fixed length (30 for ASL, train.py's
+    resample() handles 64 for BIM via classify()) - so a slow FPS dip
+    never makes the user wait for 30 raw frames.
+
+    Coordinate/normalization parity: the browser sends RAW normalized
+    coordinates (same space the BIM/ASL training clips were extracted in,
+    including the anatomical left/right hand slots); normalize_258() here
+    applies the exact training-time shoulder-centering + shoulder-width
+    scale, and normalize_hand63() the exact spell-training wrist/palm
+    normalization, before any tensor reaches the model.
+    """
+
+    MIN_ACTIVE_FRAMES = 12     # hand frames before first inference
+    INFER_EVERY = 3            # run the model every N incoming frames
+    BUFFER_MAXLEN = 90         # ~4s at 22 FPS; the active span decides length
+    FIXED_LEN = 30             # (30, 258) resample target (ASL contract;
+                               # classify() resamples BIM to 64 internally)
+    CONSISTENT_NEEDED = 2      # consecutive consistent predictions that
+                               # commit a word into the gloss strip
+    PAUSE_S = 1.6              # hands-away pause that ends the sentence
+
+    def __init__(self, worker):
+        self.worker = worker
+        self.buffer = deque(maxlen=self.BUFFER_MAXLEN)
+        self.active = 0        # frames with a visible hand, since last reset
+        self.frame_count = 0   # frames since the last inference
+        self.last_top = None   # (sign, conf) of the last model output
+        self.pending = []      # recent qualifying predictions [(sign, conf)]
+        self.committed = []    # words committed to the current sentence
+        self.last_hands_at = None   # wall time of the last hand-present frame
+        self.spell = SpellTracker()  # dwell/commit tracker for Spell mode
+
+    def reset(self):
+        self.buffer.clear()
+        self.active = 0
+        self.frame_count = 0
+        self.last_top = None
+        self.pending = []
+        self.committed = []
+        self.last_hands_at = None
+        self.spell.reset()
+
+    @staticmethod
+    def _hands_present(kp: np.ndarray) -> bool:
+        lh = kp[132:195]
+        rh = kp[195:258]
+        return bool(np.abs(lh).sum() > 1e-6 or np.abs(rh).sum() > 1e-6)
+
+    def feed(self, keypoints, now=None):
+        """One incoming browser frame. Returns a dict with the raw Top-1
+        (pre-threshold), the commit state, and buffer statistics - the
+        endpoint forwards them to the HUD. Never raises on model failure:
+        inference errors degrade to a no-op frame."""
+        now = time.time() if now is None else now
+        kp = np.asarray(keypoints, dtype=np.float32).ravel()
+        if kp.shape[0] != 258:
+            return self._status(now, ok=False)
+        hands = self._hands_present(kp)
+        self.buffer.append(kp)
+        if hands:
+            self.active += 1
+            self.last_hands_at = now
+        self.frame_count += 1
+
+        # end-of-sign pause: advances ONLY while hands are away - a large
+        # dt between two frames (network jitter) must never end a sentence
+        done = None
+        if self.committed and not hands and self.last_hands_at is not None \
+                and now - self.last_hands_at >= self.PAUSE_S:
+            done = list(self.committed)
+            self.committed = []
+            self.pending = []
+            self.buffer.clear()
+            self.active = 0
+            self.frame_count = 0
+
+        # inference cadence: every INFER_EVERY frames while hands are (or
+        # were recently) visible, gated by the minimum active-frame count
+        infer = self.frame_count >= self.INFER_EVERY and self.active >= self.MIN_ACTIVE_FRAMES
+        if infer:
+            self.frame_count = 0
+            clip = self._active_clip()
+            if clip is not None:
+                self._infer(clip)
+
+        return self._status(now, ok=True, done=done)
+
+    def _active_clip(self):
+        """The contiguous hand-present span of the buffer, as (T,258)
+        float32. Frames without hands are dropped so resting frames never
+        dilute the sign motion, matching SignSegmenter's trim behavior."""
+        frames = [f for f in self.buffer if self._hands_present(f)]
+        if len(frames) < 2:
+            return None
+        return np.stack(frames).astype(np.float32)
+
+    def _infer(self, clip):
+        mode = self._mode()
+        try:
+            if mode == "ASL" and self.worker.asl_model is not None:
+                top = classify_asl(self.worker.asl_model, clip, self.worker.asl_classes)
+                conf_min = self.worker.asl_conf_min
+            else:
+                top = classify(self.worker.model, clip, self.worker.classes)
+                conf_min = self.worker.bim_conf_min
+            sign, conf = top[0]
+            self.last_top = (sign, round(float(conf), 4))
+            if conf >= conf_min:
+                # consistency gate: the same gloss twice in a row commits,
+                # so a single noisy spike cannot emit a word
+                if self.pending and self.pending[-1][0] == sign:
+                    if sign not in self.committed or self.committed[-1] != sign:
+                        self.committed.append(sign)
+                    self.pending = []
+                else:
+                    self.pending = [(sign, round(float(conf), 4))]
+        except Exception as e:
+            print(f"keypoint predictor: inference failed ({type(e).__name__}: {e})",
+                  file=sys.stderr, flush=True)
+
+    def _mode(self):
+        with STATE.lock:
+            return STATE.mode
+
+    def _status(self, now, ok=True, done=None):
+        with STATE.lock:
+            mode = STATE.mode
+        return {
+            "ok": ok,
+            "mode": mode,
+            "raw_top_sign": self.last_top[0] if self.last_top else None,
+            "raw_confidence": self.last_top[1] if self.last_top else 0.0,
+            "buffer_fill": f"{min(self.active, 30)}/30",
+            "glosses": list(self.committed),
+            "sentence_done": done,
+            "hands_present": bool(self.buffer) and self._hands_present(self.buffer[-1]),
+        }
+
+
+# shared keypoint predictor for /api/predict_keypoints (browser mode)
+KEYPOINT_PREDICTOR = None
+
+
+def _keypoint_predictor():
+    """Lazily build the global KeypointPredictor once models are loadable.
+    Returns None when the BIM model is unavailable (nothing trained yet)."""
+    global KEYPOINT_PREDICTOR
+    if KEYPOINT_PREDICTOR is not None:
+        return KEYPOINT_PREDICTOR
+    if WORKER is None or WORKER.model is None:
+        return None
+    KEYPOINT_PREDICTOR = KeypointPredictor(WORKER)
+    return KEYPOINT_PREDICTOR
+
+
+def _force_keypoint_predictor():
+    """Like _keypoint_predictor() but loads weights on demand (the lifespan
+    preload is skipped when the server was not started on the main thread,
+    e.g. some test setups). Inference itself still only ever runs on the
+    calling (event-loop) thread."""
+    global WORKER
+    if WORKER is None:
+        return None
+    if WORKER.model is None:
+        try:
+            WORKER.load()
+        except Exception as e:
+            print(f"keypoint predictor: model load failed "
+                  f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+            return None
+    return _keypoint_predictor()
+
+
 class BrowserFrameSource:
     """Frame source fed by the browser: /demo's getUserMedia() stream sends
     JPEG frames over a WebSocket, which land in a small drop-oldest queue.
@@ -457,11 +693,13 @@ class CameraWorker:
         self.inference_active = False        # worker loop reached live frames
         self.model = None                    # BIM SignNet (out/best.pt)
         self.classes = None                  # BIM classes
+        self.bim_conf_min = _labels_conf_min(LABELS_PATH, CONF_MIN_BIM)
         self.asl_model = None                # ASL SignNet (out/asl_best.pt)
         self.asl_classes = None
-        self.asl_conf_min = CONF_MIN         # calibrated per-model threshold
+        self.asl_conf_min = CONF_MIN_ASL     # calibrated per-model threshold
         self.spell_model = None              # Spell MLP (out/spell_best.pt)
         self.spell_letters = None
+        self.spell_conf_min = CONF_MIN_SPELL
         self.device = torch.device("cpu")
 
     def load(self):
@@ -502,7 +740,7 @@ class CameraWorker:
             return False
         meta = json.loads(labels_file.read_text(encoding="utf-8"))
         self.asl_classes = meta["classes"]
-        self.asl_conf_min = float(meta.get("conf_min", CONF_MIN))
+        self.asl_conf_min = float(meta.get("conf_min", CONF_MIN_ASL))
         self.asl_model = SignNet(n_classes=len(self.asl_classes))
         self.asl_model.load_state_dict(
             torch.load(model_file, map_location=self.device, weights_only=True))
@@ -523,6 +761,7 @@ class CameraWorker:
             return False
         meta = json.loads(labels_file.read_text(encoding="utf-8"))
         self.spell_letters = meta["letters"]
+        self.spell_conf_min = float(meta.get("conf_min", CONF_MIN_SPELL))
         self.spell_model = SpellMLP(n_classes=len(self.spell_letters))
         self.spell_model.load_state_dict(
             torch.load(model_file, map_location=self.device, weights_only=True))
@@ -778,7 +1017,7 @@ class CameraWorker:
                     with STATE.lock:
                         STATE.spell_letter = (letter, round(conf, 3)) if letter else None
                     event = spell.update(letter, conf, letter is not None, now,
-                                         conf_min=0.6)
+                                         conf_min=self.spell_conf_min)
                     if event == "appended":
                         with STATE.lock:
                             STATE.spelled_word = spell.text
@@ -835,7 +1074,7 @@ class CameraWorker:
                     else:
                         top = _classify_on_main(model, clip, classes)
                         word, conf = top[0]
-                        conf_min = CONF_MIN
+                        conf_min = self.bim_conf_min
                     with STATE.lock:
                         STATE.current_sign = (word, round(float(conf), 4))
                     if conf >= conf_min:
@@ -884,8 +1123,11 @@ class CameraWorker:
 WORKER = None
 
 
-@app.on_event("startup")
-def _startup():
+@asynccontextmanager
+async def lifespan(_app):
+    """Modern replacement for the @app.on_event("startup"/"shutdown") pair
+    (FastAPI deprecated the decorator form). Same behavior: models preload
+    on startup, the camera worker stops on shutdown."""
     global WORKER, MAIN_LOOP
     MAIN_LOOP = asyncio.get_running_loop()      # inference target (main thread)
     if FRAME_SOURCE == "browser":
@@ -908,12 +1150,16 @@ def _startup():
         InjectBody.model_validate({"glosses": ["WARMUP"]})
     except Exception as e:
         print(f"warm-up skipped: {type(e).__name__}: {e}", file=sys.stderr)
-
-
-@app.on_event("shutdown")
-def _shutdown():
+    yield
+    # shutdown
     if WORKER:
         WORKER.stop()
+
+
+# Route registration happens on `app` below this point; the lifespan hooks
+# (defined just above, after their dependencies) are attached to the router
+# that FastAPI runs at startup.
+app.router.lifespan_context = lifespan
 
 
 # ----------------------------------------------------------------------------
@@ -1097,10 +1343,19 @@ def tts(body: TTSBody):
 class PredictBody(BaseModel):
     """One webcam frame from the browser, tagged with the client's monotonic
     seq. seq gates application order: a stale packet (seq below the newest
-    already seen) is dropped so late responses can never rewind the HUD."""
+    already seen) is dropped so late responses can never rewind the HUD.
+
+    frame: base64 JPEG for the server-side MediaPipe pipeline (browser mode).
+    keypoints: optional 258-float vector (pose 33x4 + left hand 21x3 + right
+    hand 21x3) from the BROWSER-SIDE MediaPipe HandLandmarker + PoseLandmarker
+    pair - stored for the overlay so landmarks render even while the server's
+    own detector is busy. hand63: optional (63,) wrist-relative hand vector
+    for Spell mode."""
     seq: int = 0
     frame: str | None = None      # base64-encoded JPEG (optional: keypoint
                                    # only clients may omit it)
+    keypoints: list | None = None  # 258 floats (optional, browser MediaPipe)
+    hand63: list | None = None     # 63 floats (optional, Spell mode)
 
 
 @app.post("/api/predict")
@@ -1130,9 +1385,165 @@ def predict(body: PredictBody):
                                  "seq": seq}, status_code=400)
         # single HTTP feeder id: coexists with (and supersedes) any WebSocket
         BROWSER_FRAMES.submit("http", jpeg, seq)
+    # browser-side MediaPipe keypoints (258-float): publish as the live
+    # overlay landmarks so the /demo canvas draws them immediately, even
+    # while the server-side detector has not produced a snapshot yet
+    if body.keypoints and len(body.keypoints) == 258:
+        _publish_landmarks(_landmarks_from_keypoints(body.keypoints))
     snap = _snapshot()
     snap.update({"ok": True, "seq": seq})
     return JSONResponse(snap)
+
+
+# ----------------------------------------------------------------------------
+# POST /api/predict_keypoints: browser-side MediaPipe -> server-side models
+# ----------------------------------------------------------------------------
+class KeypointBody(PredictBody):
+    """One browser frame's MediaPipe keypoints for direct model inference.
+
+    Same fields as PredictBody (seq / frame / keypoints / hand63): the
+    browser tracker extracts the 258-float vector locally and POSTs it here;
+    the server buffers it and runs SignNet/SpellMLP inference itself. In
+    browser mode the JPEG frame still feeds the legacy camera-worker
+    pipeline (overlay + /video_feed), exactly like /api/predict."""
+
+    mode: str = ""       # optional explicit mode override ("BIM"|"ASL"|"SPELL")
+
+
+@app.post("/api/predict_keypoints")
+async def predict_keypoints(body: KeypointBody):
+    """Stream-based keypoint inference endpoint for the /demo live loop.
+
+    ASYNC ON PURPOSE: torch on this Windows/Python 3.15 build segfaults on
+    any non-main thread (an access violation inside ATen), so model
+    inference must run on the event-loop thread - which under uvicorn IS
+    the process main thread. A sync (def) endpoint would land on a
+    threadpool thread and crash the server.
+
+    Sequence contract per request:
+      1. stale-seq gate (identical to /api/predict),
+      2. optional JPEG frame -> BROWSER_FRAMES (legacy overlay pipeline),
+      3. 258-float keypoints -> KeypointPredictor buffer; inference runs
+         every 3 frames once 12 hand-active frames are buffered, with the
+         exact training normalization applied before the model,
+      4. hand63 (Spell mode) -> dwell/commit logic + per-letter Top-1,
+      5. response: snapshot + raw_top_sign / raw_confidence / buffer_fill
+         so the HUD shows the live Top-1 prediction in real time.
+
+    Spell-mode letters: the browser's wrist-relative (63,) vector is the
+    SAME normalization prepare_spell.py trained on (wrist origin + palm
+    scale), so it is classified as-is; dwell/commit is driven by hand
+    presence, mirroring the camera-worker SpellTracker behavior with the
+    calibrated spell_conf_min threshold.
+    """
+    seq = int(body.seq or 0)
+    with STATE.lock:
+        if seq < STATE.latest_pred_seq:
+            return JSONResponse({"ok": False, "stale": True, "seq": seq,
+                                 "applied": STATE.latest_pred_seq})
+        STATE.latest_pred_seq = seq
+        mode = STATE.mode
+    if body.mode:
+        requested = body.mode.strip().upper()
+        if requested in ("BIM", "ASL", "SPELL") and requested != mode:
+            with STATE.lock:
+                STATE.mode = requested
+                if requested != "SPELL":
+                    STATE.spelled_word = ""
+                    STATE.spell_letter = None
+            mode = requested
+
+    # legacy path: feed the JPEG to the camera worker's overlay pipeline
+    if body.frame:
+        try:
+            jpeg = base64.b64decode(body.frame, validate=False)
+            if not jpeg:
+                raise ValueError("empty frame")
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid base64 frame",
+                                 "seq": seq}, status_code=400)
+        BROWSER_FRAMES.submit("http", jpeg, seq)
+
+    predictor = _keypoint_predictor()
+    result = None
+    if body.keypoints and len(body.keypoints) == 258:
+        _publish_landmarks(_landmarks_from_keypoints(body.keypoints))
+        if predictor is not None:
+            if mode == "SPELL":
+                result = _spell_from_hand63(body, predictor)
+            else:
+                result = predictor.feed(body.keypoints)
+    elif mode == "SPELL" and body.hand63 and len(body.hand63) == 63:
+        # keypoint-only spell clients (hand63 without a 258 vector)
+        if predictor is None:
+            predictor = _force_keypoint_predictor()
+        if predictor is not None:
+            result = _spell_from_hand63(body, predictor)
+
+    snap = _snapshot()
+    if result:
+        # live Top-1 + buffer stats for the HUD, before any threshold
+        with STATE.lock:
+            STATE.current_sign = (result["raw_top_sign"], result["raw_confidence"])
+        snap.update(result)
+        if mode != "SPELL" and result.get("glosses"):
+            with STATE.lock:
+                STATE.glosses = list(result["glosses"])
+        done = result.get("sentence_done")
+        if done:
+            lang = "asl" if (mode == "ASL" and WORKER is not None
+                             and WORKER.asl_model is not None) else "bim"
+            threading.Thread(target=_run_translation, args=(done,),
+                             kwargs={"source_lang": lang}, daemon=True).start()
+    snap.update({"ok": True, "seq": seq})
+    return JSONResponse(snap)
+
+
+def _spell_from_hand63(body, predictor):
+    """Spell mode: classify the browser's (63,) wrist-relative vector with
+    the dwell/commit tracker, returning the same status dict shape as
+    KeypointPredictor.feed() (letter as raw_top_sign, spelled word in
+    glosses, committed word as sentence_done)."""
+    vec = np.asarray(body.hand63, dtype=np.float32).ravel() \
+        if body.hand63 and len(body.hand63) == 63 else None
+    letter, conf = None, 0.0
+    worker = predictor.worker
+    if vec is not None and worker.spell_model is not None:
+        try:
+            letter, conf = classify_spell(
+                worker.spell_model, worker.spell_letters, vec)
+        except Exception as e:
+            print(f"keypoint predictor: spell inference failed "
+                  f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+    now = time.time()
+    spell = predictor.spell
+    with STATE.lock:
+        STATE.spell_letter = (letter, round(conf, 3)) if letter else None
+    event = spell.update(letter, conf, letter is not None, now,
+                         conf_min=worker.spell_conf_min)
+    done = None
+    if event == "appended":
+        with STATE.lock:
+            STATE.spelled_word = spell.text
+    elif isinstance(event, tuple) and event[0] == "committed":
+        word = event[1]
+        with STATE.lock:
+            STATE.spelled_word = ""
+            if word:
+                STATE.glosses = STATE.glosses + [word]
+        if word:
+            predictor.committed.append(word)
+            done = [word]
+    return {
+        "ok": True,
+        "mode": "SPELL",
+        "raw_top_sign": letter,
+        "raw_confidence": round(float(conf), 4),
+        "buffer_fill": "1/30" if letter else "0/30",
+        "glosses": _snapshot()["glosses"],
+        "sentence_done": done,
+        "hands_present": letter is not None,
+    }
 
 
 @app.websocket("/ws/frames")
@@ -1354,10 +1765,43 @@ _PLACEHOLDER_JPEG = _make_placeholder_jpeg()
 # back to the SPA index so React Router handles client-side deep links.
 app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
 
+# MediaPipe runtime assets (.wasm glue + .task models) served from
+# frontend/dist/mediapipe. html=True would 404 on directory requests only;
+# missing files still raise 404 via the exception handler below (which
+# returns JSON, never the SPA shell, for static asset extensions).
+_MEDIAPIPE_DIR = DIST / "mediapipe"
+if _MEDIAPIPE_DIR.is_dir():
+    app.mount("/mediapipe", StaticFiles(directory=_MEDIAPIPE_DIR, html=False),
+              name="mediapipe")
+
+
+# Static asset extensions that must NEVER fall back to the SPA shell: a
+# missing model/wasm/bundle request returning index.html makes the browser
+# parse HTML as binary - MediaPipe then fails to initialize with a cryptic
+# "failed to execute 'compile' on WebAssembly.Module" style error.
+_STATIC_ASSET_EXTS = (".wasm", ".task", ".js", ".css", ".json", ".png",
+                      ".jpg", ".jpeg", ".svg", ".webp", ".ico", ".woff",
+                      ".woff2", ".ttf", ".map")
+
 
 @app.exception_handler(404)
 async def _spa_fallback(request, exc):
-    """Unknown non-API paths return the SPA shell (client-side routing)."""
-    if request.url.path.startswith(("/api/", "/assets/", "/video_feed")):
+    """Unknown non-API paths return the SPA shell (client-side routing) -
+    EXCEPT static asset extensions (missing .wasm/.task/.js/...), which get
+    a plain 404 so clients see a real miss instead of HTML-as-binary."""
+    path = request.url.path
+    if path.startswith(("/api/", "/assets/", "/mediapipe/", "/video_feed")):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    if any(path.endswith(ext) for ext in _STATIC_ASSET_EXTS):
         return JSONResponse({"detail": "Not Found"}, status_code=404)
     return _spa()
+
+
+# ----------------------------------------------------------------------------
+# Direct launch: `python server.py` (same behavior as the uvicorn CLI in the
+# docstring / Procfile - ONE worker, because all live state is in-process).
+# ----------------------------------------------------------------------------
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")),
+                workers=1, log_level="info")

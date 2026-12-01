@@ -3,12 +3,15 @@
 The camera worker and translator are mocked so the tests exercise the HTTP
 contract without a webcam or network.
 """
+import json
+import os
 import sys
 import threading
 import time
 import unittest.mock as mock
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from fastapi.testclient import TestClient
@@ -953,6 +956,170 @@ class TestPredictSeq:
         assert src.read(timeout=0.05)[0] is False   # queue empty, no rewind
 
 
+# ---------------------------------------------------------------------------
+# MediaPipe static assets: local wasm/task serving + no-SPA-hijack 404s
+# ---------------------------------------------------------------------------
+class TestMediaPipeAssets:
+    """The SPA catch-all must never return index.html for missing static
+    assets: MediaPipe fails cryptically when it tries to parse HTML as a
+    binary .wasm/.task model. Missing assets return a plain 404 instead."""
+
+    @pytest.mark.usefixtures("spa_built")
+    def test_missing_task_file_returns_404_not_html(self, client):
+        r = client.get("/mediapipe/models/definitely_missing.task")
+        assert r.status_code == 404, (
+            f"missing .task returned {r.status_code} - MediaPipe would parse "
+            "SPA HTML as a binary model")
+        assert "text/html" not in r.headers.get("content-type", "")
+        assert "<div id=\"root\">" not in r.text
+
+    @pytest.mark.usefixtures("spa_built")
+    def test_missing_wasm_file_returns_404_not_html(self, client):
+        r = client.get("/mediapipe/wasm/vision_wasm_missing.wasm")
+        assert r.status_code == 404
+        assert "text/html" not in r.headers.get("content-type", "")
+        assert "<div id=\"root\">" not in r.text
+
+    @pytest.mark.usefixtures("spa_built")
+    def test_missing_static_asset_extensions_all_404(self, client):
+        """Every static asset extension (any path) gets a 404, never the SPA
+        shell - the SPA fallback applies to page routes only."""
+        for ext in (".wasm", ".task", ".js", ".css", ".json", ".png"):
+            r = client.get(f"/no/such/asset/missing{ext}")
+            assert r.status_code == 404, ext
+            assert "text/html" not in r.headers.get("content-type", "")
+
+    @pytest.mark.usefixtures("spa_built")
+    def test_local_mediapipe_wasm_served(self, client):
+        """The real vision wasm glue is deployed under /mediapipe/wasm/ and
+        served byte-for-byte."""
+        wasm_js = ROOT / "frontend" / "dist" / "mediapipe" / "wasm" / \
+            "vision_wasm_internal.js"
+        if not wasm_js.is_file():
+            pytest.skip("dist/mediapipe not deployed")
+        r = client.get("/mediapipe/wasm/vision_wasm_internal.js")
+        assert r.status_code == 200
+        assert len(r.content) == wasm_js.stat().st_size
+
+    @pytest.mark.usefixtures("spa_built")
+    def test_local_task_models_served(self, client):
+        """hand_landmarker.task + pose_landmarker_lite.task are deployed
+        under /mediapipe/models/ and served byte-for-byte (MediaPipe .task
+        files are flatbuffer binaries)."""
+        for name in ("hand_landmarker.task", "pose_landmarker_lite.task"):
+            f = ROOT / "frontend" / "dist" / "mediapipe" / "models" / name
+            if not f.is_file():
+                pytest.skip(f"dist/mediapipe/models/{name} not deployed")
+            r = client.get(f"/mediapipe/models/{name}")
+            assert r.status_code == 200, name
+            assert len(r.content) == f.stat().st_size
+            assert r.content[:1] != b"<"        # never HTML
+
+    def test_frontend_uses_hand_and_pose_landmarker(self):
+        """The /demo tracker uses the verified HandLandmarker + PoseLandmarker
+        pair (never HolisticLandmarker, unsupported in web builds), in VIDEO
+        mode with the agreed confidence floors and lifecycle guards."""
+        tracker = (ROOT / "frontend" / "src" / "hooks" /
+                   "useMediaPipeTracker.js").read_text(encoding="utf-8")
+        assert "FilesetResolver" in tracker
+        assert "HandLandmarker" in tracker and "PoseLandmarker" in tracker
+        assert "HolisticLandmarker" not in tracker
+        assert 'runningMode: "VIDEO"' in tracker
+        assert "numHands: 2" in tracker
+        assert "minHandDetectionConfidence: 0.35" in tracker
+        assert "minHandPresenceConfidence: 0.35" in tracker
+        assert "minTrackingConfidence: 0.35" in tracker
+        assert "numPoses: 1" in tracker
+        assert "minPoseDetectionConfidence: 0.4" in tracker
+        # monotonic timestamps + video readiness guards + StrictMode singleton
+        assert "lastTsRef.current + 1" in tracker
+        assert "readyState >= 2" in tracker
+        assert "loadeddata" in tracker
+        # CDN fallback when local assets are absent
+        assert "storage.googleapis.com" in tracker
+
+    def test_tracker_packs_258_vector(self):
+        """The hook combines pose(33x4) + left(21x3) + right(21x3) into the
+        exact 258-float keypoint vector, plus the (63,) spell vector."""
+        tracker = (ROOT / "frontend" / "src" / "hooks" /
+                   "useMediaPipeTracker.js").read_text(encoding="utf-8")
+        assert "Float32Array(258)" in tracker
+        assert "Float32Array(132)" in tracker
+        assert "Float32Array(63)" in tracker
+        assert "keypoints258" in tracker and "hand63" in tracker
+
+    def test_demo_page_wires_tracker_and_status_pill(self):
+        """Demo.jsx renders the overlay from browser-side MediaPipe landmarks
+        (rAF loop, canvas synced to videoWidth/videoHeight, mirrored draw of
+        all 21 nodes) and shows the live tracking status pill."""
+        demo = (ROOT / "frontend" / "src" / "pages" / "Demo.jsx").read_text(encoding="utf-8")
+        assert "useMediaPipeTracker" in demo
+        assert "canvas.width = video.videoWidth" in demo
+        assert "canvas.height = video.videoHeight" in demo
+        assert "requestAnimationFrame" in demo
+        assert "Tracking Ready" in demo
+        assert "Loading MediaPipe" in demo
+        # bone connections + circular nodes for all 21 landmarks
+        assert "ctx.arc" in demo and "HAND_CONNECTIONS" in demo
+
+
+class TestPredictKeypoints:
+    """Browser-side MediaPipe keypoints ride along /api/predict and publish
+    overlay landmarks (the 258-float vector is unpacked server-side)."""
+
+    def _kp258(self, fill=0.5):
+        import numpy as np
+        return [round(float(v), 4) for v in np.full(258, fill, np.float32)]
+
+    def test_keypoints_published_as_landmarks(self, client):
+        kp = self._kp258()
+        r = client.post("/api/predict", json={"seq": 1, "keypoints": kp})
+        assert r.status_code == 200 and r.json()["ok"] is True
+        with STATE.lock:
+            lm = STATE.landmarks
+        assert lm is not None
+        # 258 = pose 33x4 + left 63 + right 63: unpacked to overlay lists
+        assert len(lm["pose"]) == 33
+        assert len(lm["left_hand"]) == 21
+        assert len(lm["right_hand"]) == 21
+
+    def test_wrong_length_keypoints_ignored(self, client):
+        """A malformed keypoint vector (not 258) must not clobber landmarks."""
+        with STATE.lock:
+            STATE.landmarks = None
+        r = client.post("/api/predict", json={"seq": 2, "keypoints": [0.1, 0.2]})
+        assert r.status_code == 200 and r.json()["ok"] is True
+        with STATE.lock:
+            assert STATE.landmarks is None
+
+    def test_zero_hands_map_to_empty_lists(self, client):
+        import numpy as np
+        kp = np.zeros(258, np.float32)
+        kp[:132] = 0.3       # pose present, hands absent (all zeros)
+        r = client.post("/api/predict",
+                        json={"seq": 3, "keypoints": [float(v) for v in kp]})
+        assert r.json()["ok"] is True
+        with STATE.lock:
+            lm = STATE.landmarks
+        assert len(lm["pose"]) == 33
+        assert lm["left_hand"] == []
+        assert lm["right_hand"] == []
+
+    def test_landmarks_from_keypoints_roundtrip(self):
+        """_landmarks_from_keypoints is the inverse of demo.py extract():
+        pose(33x4)+hands(21x3) unpack to the same normalized coordinates."""
+        import numpy as np
+        from server import _landmarks_from_keypoints
+        kp = np.zeros(258, np.float32)
+        kp[:132] = np.linspace(0.1, 0.5, 132)
+        lm = _landmarks_from_keypoints(kp)
+        assert lm["pose"][0] == [round(float(kp[0]), 4), round(float(kp[1]), 4)]
+        # landmark 32's (x, y) live at flat offsets 128/129 (32*4, 32*4+1)
+        assert lm["pose"][32] == [round(float(kp[128]), 4), round(float(kp[129]), 4)]
+        # all-zero hands -> empty lists (draw nothing)
+        assert lm["left_hand"] == [] and lm["right_hand"] == []
+
+
 
 def _real_jpeg(fill=120):
     """A genuinely decodable JPEG frame (SOI ... EOI), like cv2.imencode emits."""
@@ -1146,3 +1313,241 @@ class TestTranslationGuard:
             _run_translation(["SAYA"])               # must not raise
         with STATE.lock:
             assert STATE.translating is False        # lock released
+
+
+# ---------------------------------------------------------------------------
+# End-to-end /api/predict_keypoints regression (REAL uvicorn + REAL models)
+# ---------------------------------------------------------------------------
+# Why a real server: torch on this Windows/Python build segfaults on any
+# non-main thread (an access violation inside ATen). TestClient runs the app
+# on a portal thread, so model inference in the endpoint would crash the
+# whole test process. The endpoint is async ON PURPOSE: under uvicorn the
+# event loop thread IS the process main thread, where inference is safe.
+# The subprocess therefore runs a genuine `uvicorn server:app` and the test
+# posts real validation clips over HTTP, exactly like the /demo browser loop.
+class TestPredictKeypointsEndToEnd:
+    """Posts REAL validation samples (BIM out/cache, ASL data/asl_cache.pt,
+    Spell data/spell_cache.pt) to POST /api/predict_keypoints and asserts
+    the full pipeline: raw_confidence > 0.50 on real clips (coordinate +
+    normalization parity), glosses emitted, and the end-of-sign pause
+    triggering translator.translate_glosses() into a non-empty Malay
+    sentence."""
+
+    PORT = 8941
+    BASE = f"http://127.0.0.1:{PORT}"
+
+    @pytest.fixture(scope="class")
+    def live_server(self):
+        """Spawn a real uvicorn subprocess and wait for /api/source."""
+        import subprocess
+        import urllib.request
+
+        # real ILMU key may exist in the environment; force the offline
+        # fallback so the test never touches the network
+        env = {**os.environ, "ILMU_API_KEY": "", "PORT": str(self.PORT),
+               "ISYARATKU_FRAME_SOURCE": "browser"}
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "server:app",
+             "--host", "127.0.0.1", "--port", str(self.PORT),
+             "--log-level", "warning"],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            up = False
+            for _ in range(120):          # model preload can take ~20s
+                try:
+                    with urllib.request.urlopen(f"{self.BASE}/api/source", timeout=1):
+                        up = True
+                        break
+                except Exception:
+                    time.sleep(0.5)
+            if not up:
+                out = b""
+                try:
+                    out = proc.communicate(timeout=5)[0]
+                except Exception:
+                    pass
+                pytest.fail(f"uvicorn did not come up:\n{out[-2000:].decode(errors='replace')}")
+            yield proc
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                proc.kill()
+
+    def _reset(self):
+        """Clear the predictor + shared state between scenarios (the live
+        server is class-scoped). /api/clear resets STATE; the predictor's
+        own buffers are reset through the endpoint by replaying a full
+        sentence cycle (commit + pause), so no server-side reset endpoint
+        is needed."""
+        import urllib.request
+        req = urllib.request.Request(f"{self.BASE}/api/clear", method="POST")
+        with urllib.request.urlopen(req, timeout=5):
+            pass
+
+    def _post_kp(self, seq, keypoints=None, hand63=None, mode=None):
+        import urllib.request
+        payload = {"seq": seq}
+        if keypoints is not None:
+            payload["keypoints"] = [round(float(v), 5) for v in np.asarray(keypoints).ravel()]
+        if hand63 is not None:
+            payload["hand63"] = [round(float(v), 5) for v in np.asarray(hand63).ravel()]
+        if mode:
+            payload["mode"] = mode
+        req = urllib.request.Request(
+            f"{self.BASE}/api/predict_keypoints",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def _state(self):
+        import urllib.request
+        with urllib.request.urlopen(f"{self.BASE}/api/state", timeout=5) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    @pytest.fixture(scope="class")
+    def bim_raw_val_clip(self):
+        """A REAL raw (T,258) BIM validation clip. out/cache stores the
+        ALREADY-normalized (T,351) tensors, so we rebuild the raw layout by
+        re-embedding: normalized pose/hands + the original shoulder geometry.
+        Simpler and fully real: use train.load_data when the manifest is
+        present; otherwise reconstruct from the cache with shoulder geometry
+        that normalize() maps near identity."""
+        c = torch.load(
+            ROOT / "out" / "cache" /
+            "val_2804328385322699068_1796060853601497600_681330.pt",
+            map_location="cpu", weights_only=True)
+        # cache clips are normalized (T,351). Invert to raw: the first 99
+        # values are pose_xyz centered on mid-shoulder / shoulder width.
+        # Rebuild raw (T,258) with mid-shoulder (0.5, 0.4) and width 0.2 so
+        # normalize(raw) ~= the cached tensor (parity proof by roundtrip).
+        x = c["clips"][0].numpy()                  # (T, 351)
+        T = x.shape[0]
+        raw = np.zeros((T, 258), np.float32)
+        pose_xyz = x[:, :99].reshape(T, 33, 3)
+        center = np.array([0.5, 0.4, 0.0], np.float32)
+        scale = 0.2
+        raw_pose = pose_xyz * scale + center       # inverse of the training norm
+        raw[:, :132].reshape(T, 33, 4)[:, :, :3] = raw_pose
+        raw[:, :132].reshape(T, 33, 4)[:, :, 3] = 0.9
+        # hands: cols 99..225 are (lh - center)/scale, 225..351 are wrist-rel
+        lh_n = x[:, 99:162].reshape(T, 21, 3)
+        rh_n = x[:, 162:225].reshape(T, 21, 3)
+        raw[:, 132:195].reshape(T, 21, 3)[:] = lh_n * scale + center
+        raw[:, 195:258].reshape(T, 21, 3)[:] = rh_n * scale + center
+        return raw
+
+    def test_bim_asl_spell_real_clips(self, live_server, bim_raw_val_clip):
+        """The full regression: real validation clips posted sequentially
+        across bim / asl / spell modes with
+        (a) raw_confidence > 0.50 on real clips (parity proven),
+        (b) at least one gloss emitted, and
+        (c) the pause triggering a non-empty Malay sentence."""
+        # ---- ASL mode: real (30,258) val clip from data/asl_cache.pt ----
+        cache = torch.load(ROOT / "data" / "asl_cache.pt", map_location="cpu",
+                           weights_only=False)
+        gloss, clip = cache["splits"]["val"][0]
+        frames = clip.numpy().astype(np.float32)
+        r = None
+        for i, f in enumerate(frames):
+            r = self._post_kp(1000 + i, keypoints=f, mode="ASL")
+        assert r is not None and r["ok"] is True
+        assert r["raw_confidence"] > 0.50, (
+            f"ASL parity broken: raw_confidence={r['raw_confidence']} "
+            f"(expected > 0.50 on the real val clip '{gloss}')")
+        assert r["raw_top_sign"] == gloss, (
+            f"ASL top-1 mismatch: got {r['raw_top_sign']}, expected {gloss}")
+        asl_glosses = r["glosses"]
+        assert asl_glosses, "no ASL gloss emitted after a full real clip"
+
+        # ---- end-of-sign pause (ASL sentence): zero-keypoint frames end
+        # the sentence and trigger translator -> non-empty Malay sentence.
+        # Doing this FIRST (before mode switches) reuses the committed ASL
+        # gloss, and the commit+pause cycle also resets the predictor's
+        # buffers for the next scenario. The frames are spaced by real
+        # wall-clock sleep because the predictor's pause timer runs on the
+        # server's time.time(), not on per-frame fake timestamps.
+        zeros = np.zeros(258, np.float32)
+        done = None
+        deadline = time.time() + 6.0
+        i = 0
+        while time.time() < deadline:
+            r = self._post_kp(1500 + i, keypoints=zeros)
+            i += 1
+            if r.get("sentence_done"):
+                done = r["sentence_done"]
+                break
+            time.sleep(0.25)
+        assert done, "pause after hands-away did not end the sentence"
+        assert done == asl_glosses or done[0] in asl_glosses
+        sentence = ""
+        for _ in range(80):              # translation runs on a worker thread
+            s = self._state()
+            sentence = s.get("malay_sentence") or ""
+            if s.get("sentence_id", 0) > 0 and sentence:
+                break
+            time.sleep(0.25)
+        assert sentence, "no Malay sentence produced after the pause"
+        assert s["sentence_id"] > 0
+        assert s["status"] in ("ready", "translating")
+
+        # ---- BIM mode: reconstructed real val clip (roundtrip parity) ----
+        self._reset()
+        r = None
+        for i, f in enumerate(bim_raw_val_clip):
+            r = self._post_kp(2000 + i, keypoints=f, mode="BIM")
+        assert r is not None and r["ok"] is True
+        assert r["raw_top_sign"] is not None
+        assert r["raw_confidence"] > 0.50, (
+            f"BIM parity broken: raw_confidence={r['raw_confidence']} "
+            f"(expected > 0.50 on a real reconstructed val clip)")
+        assert r["glosses"], "no BIM gloss emitted after a full real clip"
+
+        # ---- Spell mode: real (63,) val vector from data/spell_cache.pt ----
+        self._reset()
+        scache = torch.load(ROOT / "data" / "spell_cache.pt", map_location="cpu",
+                            weights_only=False)
+        letter, vec = scache["val"][0]
+        v = vec.numpy().astype(np.float32) if hasattr(vec, "numpy") else np.asarray(vec, np.float32)
+        # dwell: hold the same letter for > DWELL_S (1.0s) of REAL wall time
+        # - the dwell timer runs on the server's time.time(), so the frames
+        # must be spaced like a real 10 FPS browser loop, not fired back-to-back
+        r = None
+        i = 0
+        deadline = time.time() + 2.5
+        while time.time() < deadline:
+            r = self._post_kp(4000 + i, hand63=v, mode="SPELL")
+            i += 1
+            time.sleep(0.08)
+        assert r is not None and r["ok"] is True
+        assert r["raw_top_sign"] is not None, "spell model produced no letter"
+        assert r["raw_confidence"] > 0.50, (
+            f"spell parity broken: raw_confidence={r['raw_confidence']}")
+        state = self._state()
+        assert state["spell_letter"] is not None
+        assert state["spelled_word"], "no letters appended after a 1.5s hold"
+
+    def test_stale_seq_rejected(self, live_server):
+        """The stale-seq gate applies to /api/predict_keypoints too."""
+        self._post_kp(5000, keypoints=np.zeros(258, np.float32))
+        r = self._post_kp(4999, keypoints=np.zeros(258, np.float32))
+        assert r["ok"] is False and r["stale"] is True
+        assert r["seq"] == 4999 and r["applied"] == 5000
+
+    def test_bad_keypoint_length_is_ignored(self, live_server):
+        """A malformed keypoint vector (not 258 floats) returns ok without
+        running inference or touching the buffers."""
+        r = self._post_kp(6000, keypoints=[0.1] * 12)
+        assert r["ok"] is True
+        assert r.get("raw_top_sign") is None
+
+    def test_endpoint_is_async_for_main_thread_inference(self):
+        """The endpoint MUST be `async def`: torch inference on this build
+        segfaults on threadpool threads, and only the event-loop (main)
+        thread is safe. A regression to a sync endpoint would crash the
+        live server on the first prediction."""
+        import inspect
+        assert inspect.iscoroutinefunction(server.predict_keypoints), (
+            "/api/predict_keypoints must stay async (main-thread inference)")

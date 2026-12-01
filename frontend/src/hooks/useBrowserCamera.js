@@ -1,18 +1,23 @@
 /**
- * Cloud-mode camera capture: getUserMedia() + canvas -> JPEG -> /api/predict.
+ * Cloud-mode camera capture: getUserMedia() + canvas -> JSON /api/predict_keypoints.
  *
- * The server (deployed with ISYARATKU_FRAME_SOURCE=browser) feeds these
- * browser frames into the same MediaPipe/SignNet pipeline, so the VISITOR's
- * webcam does the recognition. The VISUAL feed is the local <video> element
- * itself (zero round-trip, never flickers); only the lightweight JSON
- * prediction (current sign / glosses / landmarks) comes back from the server
- * and is drawn on the transparent canvas overlay + HUD.
+ * The browser-side MediaPipe tracker (useMediaPipeTracker) extracts the
+ * 258-float keypoint vector locally; this hook streams those keypoints to
+ * the server, which runs the SignNet / ASL / Spell inference on its main
+ * thread and returns the live prediction snapshot (current sign, glosses,
+ * landmarks for the overlay). The VISUAL feed stays the local <video>
+ * element (zero round-trip, never flickers).
+ *
+ * getUserMedia requests lightweight 640x480@30 dimensions: MediaPipe and the
+ * capture JPEG both process 4x fewer pixels than a 720p/1080p track, which
+ * keeps the tracker at its steady 20-25 FPS cadence.
  *
  * Out-of-order response protection: every request carries a monotonic `seq`,
  * a response with seq older than the newest one already applied is discarded
  * (a late packet can never overwrite newer HUD predictions or glosses), and
- * at most one request is in flight at a time so the setInterval loop never
- * queues overlapping requests.
+ * at most one request is in flight at a time so the interval loop never
+ * queues overlapping requests. The in-flight flag is released in a finally
+ * block so a network failure can never stall the loop.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -26,8 +31,16 @@ export default function useBrowserCamera(active) {
   const seqRef = useRef(0);           // monotonic request counter
   const inFlightRef = useRef(false);  // one request at a time, never queue
   const lastAppliedSeqRef = useRef(0); // discard responses older than this
+  const keypointsRef = useRef(null);  // latest MediaPipe keypoint payloads
   const [status, setStatus] = useState("idle"); // idle|requesting|live|error
   const [prediction, setPrediction] = useState(null); // latest applied response
+
+  // setKeypoints: the MediaPipe tracker (useMediaPipeTracker) publishes its
+  // latest 258-float vector / (63,) spell vector here so every
+  // /api/predict_keypoints request carries live keypoints.
+  const setKeypoints = useCallback((kp) => {
+    keypointsRef.current = kp;
+  }, []);
 
   const stop = useCallback(() => {
     if (timerRef.current) {
@@ -50,8 +63,15 @@ export default function useBrowserCamera(active) {
       return;
     }
     try {
+      // lightweight track: 640x480@30 is plenty for landmark detection and
+      // keeps both the browser tracker and the server JPEG path fast
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: FRAME_WIDTH }, facingMode: "user" },
+        video: {
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 30 },
+          facingMode: "user",
+        },
         audio: false,
       });
       const v = videoRef.current;
@@ -79,10 +99,18 @@ export default function useBrowserCamera(active) {
           const blob = await new Promise((resolve) =>
             canvas.toBlob(resolve, "image/jpeg", 0.8));
           if (!blob) return;
-          const r = await fetch("/api/predict", {
+          const payload = { seq, frame: await _blobToBase64(blob) };
+          // attach the latest browser-side MediaPipe keypoints (258-vector
+          // for BIM/ASL + 63-vector for Spell) to every prediction request
+          const kp = keypointsRef.current;
+          if (kp) {
+            if (kp.keypoints258) payload.keypoints = Array.from(kp.keypoints258);
+            if (kp.hand63) payload.hand63 = Array.from(kp.hand63);
+          }
+          const r = await fetch("/api/predict_keypoints", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ seq, frame: await _blobToBase64(blob) }),
+            body: JSON.stringify(payload),
           });
           if (!r.ok) return;
           const body = await r.json();
@@ -94,6 +122,8 @@ export default function useBrowserCamera(active) {
         } catch {
           /* server briefly unreachable - the next tick retries */
         } finally {
+          // ALWAYS release the gate: a thrown fetch/toBlob error must never
+          // stall the prediction loop permanently.
           inFlightRef.current = false;
         }
       };
@@ -110,7 +140,7 @@ export default function useBrowserCamera(active) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 
-  return { videoRef, status, prediction, start, stop };
+  return { videoRef, status, prediction, start, stop, setKeypoints };
 }
 
 async function _blobToBase64(blob) {

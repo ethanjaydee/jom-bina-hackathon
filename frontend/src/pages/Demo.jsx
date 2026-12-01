@@ -4,6 +4,7 @@ import WordHud from "../components/WordHud";
 import HandIllustration from "../components/HandIllustration";
 import useLiveState from "../hooks/useLiveState";
 import useBrowserCamera from "../hooks/useBrowserCamera";
+import useMediaPipeTracker from "../hooks/useMediaPipeTracker";
 
 const STATUS_TEXT = {
   idle: "Kamera sedia — tekan Launch Kamera",
@@ -71,41 +72,10 @@ async function speak(text) {
   }
 }
 
-// ---- local (desktop) mode video -------------------------------------------
-// Local mode reads the server's OWN webcam; the visible feed is that local
-// camera rendered directly (mirrored), never a delayed MJPEG echo.
-function LocalCameraVideo({ className = "", style }) {
-  const ref = useRef(null);
-  useEffect(() => {
-    let stream = null;
-    const on = async () => {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 640 }, facingMode: "user" },
-          audio: false,
-        });
-        if (ref.current) {
-          ref.current.srcObject = stream;
-          ref.current.play().catch(() => {});
-        }
-      } catch { /* camera unavailable - the illustration stays visible */ }
-    };
-    on();
-    return () => {
-      if (stream) stream.getTracks().forEach((t) => t.stop());
-    };
-  }, []);
-  return (
-    <video
-      ref={ref}
-      autoPlay
-      playsInline
-      muted
-      className={className}
-      style={{ ...style, transform: "scaleX(-1)" }}
-    />
-  );
-}
+// ---- local (desktop) mode preview -----------------------------------------
+// Local mode: the server's OWN webcam runs the recognition pipeline, and the
+// page renders a browser preview of the same camera directly (mirrored) on
+// the shared videoRef so the MediaPipe tracker + overlay work identically.
 
 export default function Demo() {
   const [camActive, setCamActive] = useState(false);   // <video> mounted?
@@ -125,6 +95,7 @@ export default function Demo() {
   const flashTimer = useRef(null);
   const browserCam = useBrowserCamera(false);     // local webcam + /api/predict loop
   const overlayCanvasRef = useRef(null);          // transparent landmark overlay
+  const rafOverlayRef = useRef(null);             // overlay rAF handle
 
   const flashStatus = useCallback((text) => {
     setFlash(text);
@@ -195,6 +166,53 @@ export default function Demo() {
   const effectiveActive = frameSource === "browser"
     ? camActive && browserCam.status === "live"
     : camActive;
+
+  // Browser-side MediaPipe HandLandmarker + PoseLandmarker: 21 nodes per
+  // hand + pose, drawn on the overlay in real time (and fed to
+  // /api/predict_keypoints as the 258-float keypoint vector in browser
+  // mode). Tracks in BOTH modes so the local-mode preview also shows the
+  // skeleton overlay. Spell mode skips the pose landmarker entirely.
+  const tracker = useMediaPipeTracker(browserCam.videoRef, effectiveActive, mode);
+  // publish the tracker's latest keypoints to the prediction request loop
+  useEffect(() => {
+    browserCam.setKeypoints(tracker.status === "ready" ? tracker.latest : null);
+  }, [tracker.status, tracker.latest, browserCam]);
+
+  // local-mode preview: while the camera is active, mirror the machine's own
+  // webcam onto the shared <video> (browser mode gets its stream from
+  // browserCam.start() instead - this effect must not fight it).
+  const previewStreamRef = useRef(null);
+  useEffect(() => {
+    if (frameSource === "browser" || !effectiveActive) return undefined;
+    let cancelled = false;
+    (async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 }, facingMode: "user" },
+          audio: false,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        previewStreamRef.current = stream;
+        const v = browserCam.videoRef.current;
+        if (v) {
+          v.srcObject = stream;
+          v.play().catch(() => {});
+        }
+      } catch { /* camera unavailable - the illustration stays visible */ }
+    })();
+    return () => {
+      cancelled = true;
+      const stream = previewStreamRef.current;
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+        previewStreamRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [frameSource, effectiveActive, browserCam.videoRef]);
 
   // auto-start when entering /demo; stop when navigating away (cleanup +
   // pagehide beacon for hard navigation/close).
@@ -307,75 +325,92 @@ export default function Demo() {
   const statusLabel = flash || STATUS_TEXT[live.status] || STATUS_TEXT.idle;
   const currentSign = live.current_sign;
 
+  // live Top-1 + buffer fill from the keypoint prediction loop (raw model
+  // output BEFORE thresholds): shows the recognition working in real time
+  const pred = browserCam.prediction;
+  const rawTop = pred && pred.raw_top_sign ? {
+    sign: pred.raw_top_sign,
+    conf: pred.raw_confidence,
+    fill: pred.buffer_fill,
+  } : null;
+
   // ---- skeleton overlay canvas -------------------------------------------
-  // Draws the landmarks from the latest /api/predict response onto a
-  // transparent canvas aligned over the local <video>. Landmarks are in
-  // normalized coords of the CAPTURED frame; the <video> is mirrored
-  // (scaleX(-1)) so x is mirrored here to stay aligned.
-  const prediction = browserCam.prediction;
+  // Every animation frame, the overlay canvas bitmap is synced to the
+  // <video>'s intrinsic size (canvas.width = video.videoWidth) and the
+  // browser-side MediaPipe landmarks (normalized coords) are drawn mirrored
+  // (scaleX(-1), i.e. x -> 1-x) so nodes sit 1:1 on the user's fingers in
+  // the mirrored preview.
   useEffect(() => {
-    if (frameSource !== "browser" || !effectiveActive) return undefined;
+    if (!effectiveActive) return undefined;
     const canvas = overlayCanvasRef.current;
     const video = browserCam.videoRef.current;
     if (!canvas || !video) return undefined;
     const ctx = canvas.getContext("2d");
 
+    // MediaPipe hand skeleton topology (21 landmarks)
+    const HAND_CONNECTIONS = [
+      [0, 1], [1, 2], [2, 3], [3, 4],
+      [0, 5], [5, 6], [6, 7], [7, 8],
+      [5, 9], [9, 10], [10, 11], [11, 12],
+      [9, 13], [13, 14], [14, 15], [15, 16],
+      [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
+    ];
+    const handColor = "rgba(250, 204, 21, 0.95)";
+
+    const drawHand = (pts) => {
+      if (!pts || pts.length < 21) return;
+      ctx.strokeStyle = handColor;
+      ctx.lineWidth = 2;
+      for (const [a, b] of HAND_CONNECTIONS) {
+        const pa = pts[a];
+        const pb = pts[b];
+        if (!pa || !pb) continue;
+        ctx.beginPath();
+        ctx.moveTo((1 - pa.x) * canvas.width, pa.y * canvas.height);
+        ctx.lineTo((1 - pb.x) * canvas.width, pb.y * canvas.height);
+        ctx.stroke();
+      }
+      // bright circular node for EVERY landmark (all 21)
+      ctx.fillStyle = handColor;
+      for (const p of pts) {
+        ctx.beginPath();
+        ctx.arc((1 - p.x) * canvas.width, p.y * canvas.height, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    };
+
     const draw = () => {
-      const lm = prediction && prediction.landmarks;
-      // match the canvas bitmap size to the displayed video box
-      if (canvas.width !== video.videoWidth && video.videoWidth) {
+      rafOverlayRef.current = requestAnimationFrame(draw);
+      // sync the pixel buffer to the video's intrinsic size EVERY frame:
+      // a stale 300x150 default buffer stretches/misplaces landmarks
+      if (video.videoWidth && (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight)) {
         canvas.width = video.videoWidth;
         canvas.height = video.videoHeight;
       }
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+      // read the tracker's LATEST landmarks from its ref (no re-render churn)
+      const lm = tracker.latest.current.landmarks;
       if (!lm) return;
-      const { pose = [], left_hand = [], right_hand = [], hands = [] } = lm;
-      // pose: faint constellation dots
+      // pose: faint constellation dots (teal)
       ctx.fillStyle = "rgba(45, 212, 191, 0.85)";
-      for (const [x, y] of pose) {
-        ctx.beginPath();
-        ctx.arc((1 - x) * canvas.width, y * canvas.height, 2.5, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      // hands: connected star limbs
-      const handColor = "rgba(250, 204, 21, 0.95)";
-      const HAND_CONNECTIONS = [
-        [0, 1], [1, 2], [2, 3], [3, 4],
-        [0, 5], [5, 6], [6, 7], [7, 8],
-        [5, 9], [9, 10], [10, 11], [11, 12],
-        [9, 13], [13, 14], [14, 15], [15, 16],
-        [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
-      ];
-      const drawHand = (pts) => {
-        if (!pts || pts.length < 21) return;
-        ctx.strokeStyle = handColor;
-        ctx.lineWidth = 2;
-        for (const [a, b] of HAND_CONNECTIONS) {
-          const pa = pts[a];
-          const pb = pts[b];
-          if (!pa || !pb) continue;
+      if (lm.pose) {
+        for (const p of lm.pose) {
           ctx.beginPath();
-          ctx.moveTo((1 - pa[0]) * canvas.width, pa[1] * canvas.height);
-          ctx.lineTo((1 - pb[0]) * canvas.width, pb[1] * canvas.height);
-          ctx.stroke();
-        }
-        ctx.fillStyle = handColor;
-        for (const p of pts) {
-          ctx.beginPath();
-          ctx.arc((1 - p[0]) * canvas.width, p[1] * canvas.height, 3, 0, Math.PI * 2);
+          ctx.arc((1 - p.x) * canvas.width, p.y * canvas.height, 2.5, 0, Math.PI * 2);
           ctx.fill();
         }
-      };
-      drawHand(left_hand);
-      drawHand(right_hand);
-      for (const h of hands || []) drawHand(h);
+      }
+      drawHand(lm.leftHand);
+      drawHand(lm.rightHand);
     };
-
     draw();
     return () => {
-      ctx && ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (rafOverlayRef.current) cancelAnimationFrame(rafOverlayRef.current);
+      rafOverlayRef.current = null;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
     };
-  }, [prediction, frameSource, effectiveActive, browserCam.videoRef]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [frameSource, effectiveActive, browserCam.videoRef, tracker.latest]);
 
   return (
     <section className="w-full py-6 lg:py-10 relative">
@@ -470,41 +505,34 @@ export default function Demo() {
                 {/* Local webcam rendered DIRECTLY (single element, mirrored):
                     zero server round-trip for video pixels, so the picture
                     can never flicker against a delayed cloud MJPEG echo.
-                    The transparent canvas overlay on top draws the skeleton
-                    landmarks from /api/predict. The <video> stays mounted
-                    (hidden) so the capture ref is always available. */}
-                {frameSource === "browser" ? (
-                  <>
-                    <video
-                      ref={browserCam.videoRef}
-                      autoPlay
-                      playsInline
-                      muted
-                      className="live-feed-img absolute inset-0"
-                      style={{
-                        zIndex: 1,
-                        transform: "scaleX(-1)",
-                        visibility: effectiveActive ? "visible" : "hidden",
-                      }}
-                    />
-                    <canvas
-                      ref={overlayCanvasRef}
-                      style={{
-                        position: "absolute",
-                        inset: 0,
-                        width: "100%",
-                        height: "100%",
-                        pointerEvents: "none",
-                        zIndex: 2,
-                      }}
-                    />
-                    {!effectiveActive && <HandIllustration className="opacity-60" />}
-                  </>
-                ) : camActive ? (
-                  <LocalCameraVideo className="live-feed-img absolute inset-0" style={{ zIndex: 1 }} />
-                ) : (
-                  <HandIllustration className="opacity-60" />
-                )}
+                    The transparent canvas overlay on top draws the browser-
+                    side MediaPipe skeleton landmarks. Both frame-source
+                    modes drive the SAME video element so the tracker +
+                    overlay always follow the visible feed. */}
+                <video
+                  ref={browserCam.videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="live-feed-img absolute inset-0"
+                  style={{
+                    zIndex: 1,
+                    transform: "scaleX(-1)",
+                    visibility: effectiveActive ? "visible" : "hidden",
+                  }}
+                />
+                <canvas
+                  ref={overlayCanvasRef}
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    width: "100%",
+                    height: "100%",
+                    pointerEvents: "none",
+                    zIndex: 2,
+                  }}
+                />
+                {!effectiveActive && <HandIllustration className="opacity-60" />}
 
                 {/* Word HUD overlay — always present over feed or artwork */}
                 <WordHud
@@ -514,6 +542,54 @@ export default function Demo() {
                   spellLetter={mode === "Spell" ? live.spell_letter : null}
                   spelledWord={mode === "Spell" ? live.spelled_word : ""}
                 />
+
+                {/* MediaPipe tracker status pill — transparent tracking state */}
+                {effectiveActive && (
+                  <div
+                    className="absolute top-3 left-3 z-30 px-3 py-1.5 rounded-full font-label-sm font-bold pointer-events-none flex items-center gap-1.5"
+                    style={{
+                      background: "rgba(5,8,24,0.85)",
+                      border: `1px solid ${tracker.status === "error" ? "rgba(248,113,113,0.7)" : "rgba(34,211,238,0.5)"}`,
+                      color: tracker.status === "error" ? "#f87171" : "#2dd4bf",
+                    }}
+                  >
+                    <span
+                      className="inline-block w-2 h-2 rounded-full"
+                      style={{
+                        background: tracker.status === "ready" ? "#2dd4bf"
+                          : tracker.status === "error" ? "#f87171" : "#facc15",
+                        boxShadow: tracker.status === "ready" ? "0 0 6px rgba(45,212,191,0.9)" : "none",
+                      }}
+                    />
+                    {tracker.status === "loading" && "Loading MediaPipe..."}
+                    {tracker.status === "ready" && `Tracking Ready • Hands: ${tracker.handCount}`}
+                    {tracker.status === "error" && (tracker.error || "MediaPipe failed to load")}
+                    {tracker.status === "idle" && "Camera idle"}
+                  </div>
+                )}
+
+                {/* Live Top-1 prediction HUD — raw model output + buffer
+                    fill, rendered live so recognition is verifiable
+                    end-to-end even before a word commits into glosses. */}
+                {effectiveActive && rawTop && (
+                  <div
+                    className="absolute bottom-3 left-3 z-30 px-3 py-1.5 rounded-full font-label-sm font-bold pointer-events-none flex items-center gap-2"
+                    style={{
+                      background: "rgba(5,8,24,0.85)",
+                      border: "1px solid rgba(250,204,21,0.5)",
+                      color: "#facc15",
+                    }}
+                  >
+                    <span className="material-symbols-outlined" style={{ fontSize: 14 }}>visibility</span>
+                    Reading: {rawTop.sign} ({Math.round((rawTop.conf || 0) * 100)}%)
+                    <span
+                      className="px-2 py-0.5 rounded-full font-label-sm font-bold"
+                      style={{ background: "rgba(45,212,191,0.2)", border: "1px solid rgba(45,212,191,0.45)", color: "#2dd4bf" }}
+                    >
+                      {rawTop.fill}
+                    </span>
+                  </div>
+                )}
 
                 {frameSource === "browser" && browserCam.status === "error" && (
                   <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-2 px-6 text-center" style={{ background: "rgba(5,8,24,0.85)" }}>
