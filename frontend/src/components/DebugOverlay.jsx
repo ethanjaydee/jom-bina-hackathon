@@ -19,6 +19,7 @@ export default function DebugOverlay() {
   const [ep, setEp] = useState(null);
   const [chosen, setChosen] = useState(null);
   const [delegate, setDelegate] = useState(null);
+  const [lmReport, setLmReport] = useState(null);
   const [rate, setRate] = useState(null);
   const mounted = useRef(true);
 
@@ -32,6 +33,7 @@ export default function DebugOverlay() {
       setEp(s.epReport);
       setChosen(s.chosenEP);
       setDelegate(s.landmarkerDelegate);
+      setLmReport(s.landmarkerReport);
       setRate({ onnx: s.onnxRunsPerSec, frames: s.frames, fps: s.fps });
     }, 500);
     return () => { mounted.current = false; clearInterval(id); };
@@ -75,6 +77,11 @@ export default function DebugOverlay() {
       </div>
       <div style={{ marginTop: 4 }}>
         <span style={{ color: "#8899bb" }}>landmarker delegate: </span>{delegate || "?"}
+        {lmReport && (
+          <span style={{ color: "#8899bb" }}>
+            {"  "}({lmReport.map((c) => `${c.delegate}=${c.msPerRun}ms`).join("  ")})
+          </span>
+        )}
       </div>
       {chosen && (
         <div>

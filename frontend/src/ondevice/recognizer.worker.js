@@ -18,21 +18,29 @@ self.onmessage = async (ev) => {
       await init(msg.debug);
       self.postMessage({ type: "ready", backend: state.backend,
                          landmarkerDelegate: state.landmarkerDelegate,
+                         landmarkerReport: state.landmarkerReport,
                          epReport: state.epReport,
                          chosenEP: state.chosenEP,
                          env: state.env });
       return;
     }
     if (msg.type === "frame") {
-      // latest-frame-wins: process only if idle; otherwise the bitmap is
-      // dropped HERE (sender also skips when busy, double safety)
-      if (state.busy) { msg.bitmap.close && msg.bitmap.close(); return; }
+      // latest-frame-wins: process only if idle; otherwise the incoming
+      // frame is dropped HERE (closed immediately - a leaked VideoFrame
+      // pins GPU memory and can stall the camera pipeline)
+      if (state.busy) {
+        const src = msg.frame || msg.bitmap;
+        src.close && src.close();
+        return;
+      }
       state.busy = true;
       try {
-        await processFrame(msg.bitmap, msg.ts);
+        const source = msg.frame || msg.bitmap;   // VideoFrame or ImageBitmap
+        await processFrame(source, msg.ts);
       } finally {
         state.busy = false;
-        msg.bitmap.close && msg.bitmap.close();
+        const src = msg.frame || msg.bitmap;
+        src.close && src.close();
       }
       return;
     }
@@ -76,6 +84,8 @@ async function init(debug) {
     });
     state = {
       landmarker: models.landmarker, landmarkerDelegate: models.landmarkerDelegate,
+      landmarkerByDelegate: models.landmarkerByDelegate || {},
+      landmarkerReport: models.landmarkerReport,
       bim: models.bim, asl: models.asl, spell: models.spell,
       backend: models.backend, epReport: models.epReport,
       chosenEP: { bim: models.bim.providerLabel, asl: models.asl.providerLabel,
@@ -96,13 +106,44 @@ async function init(debug) {
   }
 }
 
-async function processFrame(bitmap, ts) {
+// Reused draw target: some MediaPipe builds only accept canvas-like
+// sources, so a transferred VideoFrame/ImageBitmap is drawn here first
+// (2D blit, no readback). Created once per worker, resized as needed.
+let drawCanvas = null;
+let drawCtx = null;
+
+function toLandmarkerSource(frame) {
+  if (typeof HTMLVideoElement !== "undefined" && frame instanceof HTMLVideoElement) {
+    return { source: frame, blitMs: 0 };
+  }
+  const w = frame.displayWidth || frame.width;
+  const h = frame.displayHeight || frame.height;
+  if (!drawCanvas) {
+    drawCanvas = new OffscreenCanvas(w, h);
+    drawCtx = drawCanvas.getContext("2d", { alpha: false, desynchronized: true });
+  } else if (drawCanvas.width !== w || drawCanvas.height !== h) {
+    drawCanvas.width = w;
+    drawCanvas.height = h;
+  }
+  const t0 = performance.now();
+  drawCtx.drawImage(frame, 0, 0, w, h);
+  const blitMs = performance.now() - t0;
+  return { source: drawCanvas, blitMs };
+}
+
+async function processFrame(frame, ts) {
   const s = state;
   const tFrame = performance.now();
 
   // ---- landmarks: every frame (GPU delegate ~12ms measured) ------------
   const tLm0 = performance.now();
-  const res = s.landmarker.detectForVideo(bitmap, ts);
+  const { source, blitMs } = toLandmarkerSource(frame);
+  if (blitMs > 4) s.stats.blit = (s.stats.blit || []);
+  if (blitMs > 4 && s.stats.blit) {
+    s.stats.blit.push(blitMs);
+    if (s.stats.blit.length > 120) s.stats.blit.shift();
+  }
+  const res = s.landmarker.detectForVideo(source, ts);
   const tLm1 = performance.now();
 
   // ---- feature build ------------------------------------------------------
@@ -162,8 +203,9 @@ async function processFrame(bitmap, ts) {
       landmarks: summary(st.lm),
       features: summary(st.feat),
       onnxGloss: summary(st.infer),
+      blit: st.blit ? summary(st.blit) : null,
       fps: st.frames / Math.max(secs, 0.001),
-      onnxRunsPerSec: st.onnxRuns / Math.max(secs, 0.001),
+      onnxRunsPerSec: +((st.onnxRuns / Math.max(secs, 0.001)).toFixed(1)),
       frames: st.frames,
     });
   }

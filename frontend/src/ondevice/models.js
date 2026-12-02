@@ -180,21 +180,87 @@ export async function loadOnDeviceModels(onProgress = () => {}, debug = false) {
   })();
   const fileset = await FilesetResolver.forVisionTasks(ASSETS.wasm, isModuleWorker);
 
-  // ---- landmarkers: Holistic, GPU delegate with CPU fallback ----------
-  // The delegate we REQUESTED is not always the one in use: fall back
-  // explicitly and record which one actually came up.
-  let landmarker = null;
-  let landmarkerDelegate = "GPU";
+  // ---- landmarkers: benchmark GPU vs CPU delegate, keep the winner -----
+  // The GPU delegate can be PATHOLOGICALLY slow on some Chrome/GPU-driver
+  // combos (measured: 295 ms/frame vs 14 ms in a different browser on the
+  // same machine). Same policy as the ONNX EPs: measure, pick, fall back.
   const lmOpts = (delegate) => ({
     baseOptions: { modelAssetPath: ASSETS.holistic, delegate },
     runningMode: "VIDEO",
   });
-  try {
-    landmarker = await HolisticLandmarker.createFromOptions(fileset, lmOpts("GPU"));
-  } catch {
-    landmarkerDelegate = "CPU";
-    landmarker = await HolisticLandmarker.createFromOptions(fileset, lmOpts("CPU"));
+  async function benchLandmarker(delegate) {
+    let lm = null;
+    try {
+      lm = await HolisticLandmarker.createFromOptions(fileset, lmOpts(delegate));
+    } catch (e) {
+      return { delegate, error: String(e && e.message || e) };
+    }
+    // benchmark at the REAL camera resolution (640x480): GPU delegate
+    // performance can collapse at full resolution while looking fast on
+    // small synthetic canvases (measured: 33ms at 256x192 but ~500ms on
+    // live 640x480 frames on a slow-driver machine)
+    const W = 640, H = 480;
+    const cv = new OffscreenCanvas(W, H);
+    const cx = cv.getContext("2d");
+    cx.fillStyle = "#444";
+    cx.fillRect(0, 0, W, H);
+    cx.fillStyle = "#999";
+    cx.beginPath(); cx.arc(W / 2, 160, 90, 0, Math.PI * 2); cx.fill();
+    cx.fillRect(80, 300, 480, 140);
+    cx.fillStyle = "#ddd";
+    cx.beginPath(); cx.arc(W / 2 + 120, 330, 60, 0, Math.PI * 2); cx.fill();
+    try {
+      let ts = 1;
+      for (let i = 0; i < 8; i++) { ts += 33; lm.detectForVideo(cv, ts); }  // warmup
+      const times = [];
+      for (let i = 0; i < 20; i++) {
+        ts += 33;
+        const t0 = performance.now();
+        lm.detectForVideo(cv, ts);
+        times.push(performance.now() - t0);
+      }
+      times.sort((a, b) => a - b);
+      return { delegate, session: lm, msPerRun: times[Math.floor(times.length / 2)] };
+    } catch (e) {
+      try { lm.close(); } catch { /* gone */ }
+      return { delegate, error: String(e && e.message || e) };
+    }
   }
+  const lmCandidates = [];
+  const gpu = await benchLandmarker("GPU");
+  if (gpu.session) lmCandidates.push(gpu);
+  const cpu = await benchLandmarker("CPU");
+  if (cpu.session) lmCandidates.push(cpu);
+  if (lmCandidates.length === 0) {
+    throw new Error(`holistic landmarker unavailable (${gpu.error} | ${cpu.error})`);
+  }
+  lmCandidates.sort((a, b) => a.msPerRun - b.msPerRun);
+  // PREFER CPU unless GPU is decisively (3x) faster: the GPU delegate's
+  // texture-upload path for real camera VideoFrames is pathologically
+  // slow on some Chrome/GPU-driver combos (measured 33ms synthetic vs
+  // 300-500ms live on the same machine) - the benchmark canvas cannot
+  // reproduce that, so a small GPU win in the benchmark is not worth the
+  // risk. CPU (~40ms/frame) sustains ~20 fps everywhere.
+  if (lmCandidates.length === 2 && lmCandidates[0].delegate === "GPU" &&
+      lmCandidates[0].msPerRun * 3 > lmCandidates[1].msPerRun) {
+    lmCandidates.reverse();                   // CPU first
+  }
+  const landmarker = lmCandidates[0].session;
+  const landmarkerDelegate = lmCandidates[0].delegate;
+  // keep BOTH landmarkers alive: the runtime delegate switch (worker
+  // detects live-frame latency collapse and swaps) needs the other one
+  // ready - re-creating a landmarker mid-session re-runs the wasm loader
+  // and fails with "ModuleFactory not set" in the module worker
+  const landmarkerByDelegate = {};
+  for (const c of lmCandidates) {
+    landmarkerByDelegate[c.delegate] = c.session;
+  }
+  for (const c of lmCandidates.slice(1)) {
+    // do NOT close the alternates: they back the runtime switch
+  }
+  const landmarkerReport = lmCandidates.map((c) => ({
+    delegate: c.delegate, msPerRun: +c.msPerRun.toFixed(1),
+  }));
 
   // ---- ONNX: pick the EP per model by MEASURED speed --------------------
   // SignNet contains a GRU: WebGPU executes recurrent graphs poorly (many
@@ -267,6 +333,7 @@ export async function loadOnDeviceModels(onProgress = () => {}, debug = false) {
 
   const backend = bimCands[0].name === "webgpu" ? "webgpu" : "wasm";
   onProgress("ready");
-  return { landmarker, landmarkerDelegate, holistic: true, bim, asl, spell,
+  return { landmarker, landmarkerDelegate, landmarkerByDelegate,
+           landmarkerReport, holistic: true, bim, asl, spell,
            backend, epReport };
 }

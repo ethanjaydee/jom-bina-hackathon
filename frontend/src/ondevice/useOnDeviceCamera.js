@@ -123,6 +123,7 @@ export default function useOnDeviceCamera(onEvent) {
         worker.postMessage({ type: "init", debug: debugStats.enabled });
       });
       debugStats.landmarkerDelegate = ready.landmarkerDelegate;
+      debugStats.landmarkerReport = ready.landmarkerReport;
       debugStats.epReport = ready.epReport;
       debugStats.chosenEP = ready.chosenEP;
       debugStats.env = ready.env;
@@ -160,6 +161,11 @@ export default function useOnDeviceCamera(onEvent) {
       setPerf({ fps: Math.round(msg.fps), latencyMs: Math.round(msg.landmarks.avgMs || 0) });
     } else if (msg.type === "spellCommit") {
       onEventRef.current && onEventRef.current({ type: "spellCommit", word: msg.word });
+    } else if (msg.type === "delegateSwitch") {
+      debugStats.landmarkerDelegate = msg.to;
+      console.warn(`on-device: landmarker ${msg.from} -> ${msg.to} (live avg ${msg.liveAvgMs}ms)`);
+    } else if (msg.type === "delegateSwitched") {
+      debugStats.landmarkerDelegate = msg.delegate;
     } else if (msg.type === "initError") {
       busyRef.current = false;
       console.warn("on-device worker init failed:", msg.error);
@@ -197,19 +203,29 @@ export default function useOnDeviceCamera(onEvent) {
 
   useEffect(() => () => stop(), []);
 
-  /** Capture loop: bitmap per camera frame, transferred to the worker.
-   * latest-frame-wins: if the worker is still busy, this frame is skipped
-   * (never queued) - slow inference drops frames instead of piling up. */
-  const sendFrame = useCallback(async (video, ts) => {
+  /** Capture loop: one TRANSFERABLE VideoFrame per camera frame. The
+   * rVFC callback receives the frame's metadata - and the video element
+   * exposes the current frame via new VideoFrame(video), which is
+   * transferable to the worker with ZERO copy and no createImageBitmap
+   * GPU sync (that sync was the 2 FPS bottleneck on some Chrome/driver
+   * combos: 400+ ms per bitmap). latest-frame-wins: a busy worker skips
+   * the frame (never queued). */
+  const sendFrame = useCallback((video, ts) => {
     if (busyRef.current) return;
     const worker = workerRef.current;
-    if (!worker || video.videoWidth === 0) return;
+    if (!worker || video.videoWidth === 0 || video.readyState < 2) return;
     busyRef.current = true;
     try {
-      const bitmap = await createImageBitmap(video);
-      worker.postMessage({ type: "frame", bitmap, ts }, [bitmap]);
+      const frame = new VideoFrame(video);   // zero-copy, transferable
+      worker.postMessage({ type: "frame", frame, ts }, [frame]);
     } catch {
-      busyRef.current = false;    // bitmap failed: let the next frame try
+      // VideoFrame constructor unavailable/failed: fall back to bitmap
+      // (older browsers) asynchronously
+      createImageBitmap(video).then((bitmap) => {
+        const w = workerRef.current;
+        if (!w) { bitmap.close(); busyRef.current = false; return; }
+        w.postMessage({ type: "frame", bitmap, ts }, [bitmap]);
+      }).catch(() => { busyRef.current = false; });
     }
     // busyRef is released when the worker's landmarks/error message returns
   }, []);
