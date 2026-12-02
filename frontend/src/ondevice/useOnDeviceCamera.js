@@ -1,26 +1,51 @@
 /**
  * useOnDeviceCamera: the on-device recognition loop for /demo.
  *
- * Pipeline per camera frame (docs/ondevice_spec.md, EXACT contract):
- *   video (UNMIRRORED, 640x480 4:3) -> MediaPipe Holistic (VIDEO mode,
- *   GPU delegate w/ CPU fallback, rVFC-driven) -> (258,) keypoint row
- *   (preallocated, zero per-frame allocations) -> OnDeviceRecognizer
- *   (sliding window, consistency gate, spell dwell) -> ONNX SignNet/Spell
- *   (onnxruntime-web, WebGPU or WASM-SIMD) -> gloss events.
+ * ARCHITECTURE (post-profile): the main thread ONLY captures frames and
+ * draws the overlay. MediaPipe Holistic + ONNX inference live in a Web
+ * Worker (recognizer.worker.js):
+ *   video (UNMIRRORED, 640x480 4:3, rVFC-driven)
+ *     -> createImageBitmap (transferable, no copy)
+ *     -> worker [latest-frame-wins: busy worker drops frames, never queues]
+ *        -> Holistic (GPU delegate, VIDEO mode, monotonic ts)
+ *        -> (258,) row (preallocated in the worker)
+ *        -> recognizer (cadence: ONNX every 3rd frame, hands visible)
+ *        -> ONNX (WASM per measured benchmark)
+ *     <- landmarks overlay + events + stats (2 Hz)
  *
- * Finished sentences are sent to the EXISTING translation endpoint as a
- * gloss list (no frames, no keypoints leave the browser). TTS unchanged.
+ * EP policy (measured on this machine, /bench.html): SignNet's GRU falls
+ * back to CPU on WebGPU, making WebGPU 2-4x SLOWER than WASM for the sign
+ * models (bim 17 vs 7.6ms, asl 15 vs 4.2ms, spell 4 vs 0.05ms) - the
+ * worker's loadOnDeviceModels() benchmarks both and picks the winner.
+ * Landmark detection keeps the GPU delegate (12 vs 42ms).
  *
- * The loop mirrors useBrowserCamera's capture discipline: rVFC when
- * available, rAF fallback, camera released on stop/unmount.
+ * ?debug=1 shows the per-stage avg/p95 table, delegate/EP truth,
+ * crossOriginIsolated/SharedArrayBuffer/threads, and the ONNX run rate.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { extractHolistic, overlayFromKp } from "./landmarks";
-import { normalizeHand63 } from "./preprocess";
-import { OnDeviceRecognizer, SEQ } from "./recognizer";
 
 const CAM_W = 640;
 const CAM_H = 480;
+const FPS_MEASURE_WINDOW_S = 3;   // runtime fallback probe window
+const PROBE_FPS_THRESHOLD = 12;   // below this: fall back to server mode
+
+/** Shared debug state (also exposed as window.__isyaratku). */
+export const debugStats = {
+  enabled: false,
+  stages: {},                 // {landmarks, features, onnxGloss: {avgMs, p95Ms, n}}
+  env: null,
+  landmarkerDelegate: null,
+  epReport: null,
+  chosenEP: null,
+  onnxRunsPerSec: 0,
+  frames: 0,
+  fps: 0,
+  firstFps: [],
+  frozenAtMs: null,
+};
+if (typeof window !== "undefined") {
+  window.__isyaratku = debugStats;
+}
 
 export default function useOnDeviceCamera(onEvent) {
   const videoRef = useRef(null);
@@ -28,28 +53,28 @@ export default function useOnDeviceCamera(onEvent) {
   const vfcIdRef = useRef(null);
   const rafRef = useRef(null);
   const streamRef = useRef(null);
-  const modelsRef = useRef(null);       // { landmarker, bim, asl, spell }
-  const recognizerRef = useRef(null);
-  const kpRowRef = useRef(new Float32Array(258));
+  const workerRef = useRef(null);
+  const busyRef = useRef(false);        // worker round-trip in flight
   const lastTsRef = useRef(0);
-  const busyRef = useRef(false);        // one inference in flight at a time
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
 
   const [status, setStatus] = useState("idle"); // idle|loading|live|error
   const [backend, setBackend] = useState(null);
-  const [perf, setPerf] = useState(null);       // {fps, latencyMs, stages}
-  const framesRef = useRef({ n: 0, lastAt: 0, stages: { lm: 0, infer: 0 } });
+  const [perf, setPerf] = useState(null);       // {fps, latencyMs}
+  const statsRef = useRef({ startedAt: 0, frames: 0, lastAt: 0 });
+  const workerInitErrorRef = useRef(null);      // worker-side init failures
 
   const start = useCallback(async () => {
     if (runningRef.current) return;
+    debugStats.enabled = new URLSearchParams(window.location.search).get("debug") === "1";
     setStatus("loading");
     try {
-      // 1. camera FIRST (permission prompt before model download)
+      // 1. camera first (permission prompt before model download)
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           width: { ideal: CAM_W },
-          height: { ideal: CAM_H },       // 4:3 - matches the 258-kep training data
+          height: { ideal: CAM_H },       // 4:3 - matches the training data
           frameRate: { ideal: 60, min: 30 },
         },
         audio: false,
@@ -60,32 +85,88 @@ export default function useOnDeviceCamera(onEvent) {
       v.srcObject = stream;
       await v.play().catch(() => {});
 
-      // 2. models (lazy import so the server-fallback page never loads them)
-      const { loadOnDeviceModels } = await import("./models");
-      const models = await loadOnDeviceModels((p) => setStatus(`loading:${p}`));
-      modelsRef.current = models;
-      setBackend(models.backend);
-
-      // 3. recognizer wired to the ONNX models
-      const recog = new OnDeviceRecognizer({
-        mode: "BIM",
-        infer: async (clip) => {
-          const m = modelsRef.current;
-          const useAsl = recog.mode === "ASL" && m.asl;
-          const model = useAsl ? m.asl : m.bim;
-          return model.top3(clip);
-        },
-        spellInfer: async (hand63) => modelsRef.current.spell.predict(hand63),
-        onEvent: (ev) => onEventRef.current && onEventRef.current(ev),
+      // 2. the recognition worker (loads models, benchmarks EPs). Bounded
+      // wait: a worker that fails to come up (module error, OOM) rejects
+      // so start()'s catch falls back to the server path instead of
+      // hanging the camera button forever.
+      const worker = new Worker(
+        new URL("./recognizer.worker.js", import.meta.url),
+        { type: "module" });
+      workerRef.current = worker;
+      const ready = await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          cleanup();
+          reject(new Error("on-device worker init timeout"));
+        }, 120000);
+        const onReady = (e) => {
+          if (e.data && e.data.type === "ready") {
+            cleanup();
+            worker.onmessage = (ev) => handleWorkerMessage(ev.data);
+            resolve(e.data);
+          }
+          if (e.data && e.data.type === "initError") {
+            cleanup();
+            reject(new Error(e.data.error));
+          }
+        };
+        const onError = (e) => {
+          cleanup();
+          reject(new Error(e.message || "on-device worker failed"));
+        };
+        const cleanup = () => {
+          clearTimeout(timeout);
+          worker.removeEventListener("message", onReady);
+          worker.removeEventListener("error", onError);
+        };
+        worker.addEventListener("message", onReady);
+        worker.addEventListener("error", onError);
+        worker.postMessage({ type: "init", debug: debugStats.enabled });
       });
-      recognizerRef.current = recog;
+      debugStats.landmarkerDelegate = ready.landmarkerDelegate;
+      debugStats.epReport = ready.epReport;
+      debugStats.chosenEP = ready.chosenEP;
+      debugStats.env = ready.env;
+      setBackend(ready.chosenEP ? ready.chosenEP.bim : null);
 
       runningRef.current = true;
+      statsRef.current = { startedAt: 0, frames: 0, lastAt: 0 };
+      debugStats.firstFps = [];
       setStatus("live");
       driveLoop(v);
     } catch (e) {
       setStatus("error");
       throw e;
+    }
+  }, []);
+
+  /** Worker messages: landmarks (every frame), events, stats (2 Hz). */
+  const handleWorkerMessage = useCallback((msg) => {
+    if (!msg) return;
+    if (msg.type === "landmarks") {
+      busyRef.current = false;      // worker finished this frame's round-trip
+      onEventRef.current && onEventRef.current({ type: "landmarks", landmarks: msg.landmarks });
+    } else if (msg.type === "event") {
+      onEventRef.current && onEventRef.current(msg.event);
+    } else if (msg.type === "stats") {
+      debugStats.stages = {
+        landmarks: msg.landmarks,
+        features: msg.features,
+        onnxGloss: msg.onnxGloss,
+      };
+      debugStats.frames = msg.frames;
+      debugStats.fps = msg.fps;
+      debugStats.onnxRunsPerSec = msg.onnxRunsPerSec;
+      debugStats.firstFps.push(msg.fps);
+      setPerf({ fps: Math.round(msg.fps), latencyMs: Math.round(msg.landmarks.avgMs || 0) });
+    } else if (msg.type === "spellCommit") {
+      onEventRef.current && onEventRef.current({ type: "spellCommit", word: msg.word });
+    } else if (msg.type === "initError") {
+      busyRef.current = false;
+      console.warn("on-device worker init failed:", msg.error);
+      workerInitErrorRef.current = msg.error;
+    } else if (msg.type === "error") {
+      busyRef.current = false;
+      console.warn("on-device worker:", msg.error);
     }
   }, []);
 
@@ -106,61 +187,31 @@ export default function useOnDeviceCamera(onEvent) {
       streamRef.current = null;
     }
     if (videoRef.current) videoRef.current.srcObject = null;
-    modelsRef.current = null;    // sessions and landmarker GC'd on page leave
+    if (workerRef.current) {
+      workerRef.current.postMessage({ type: "stop" });
+      workerRef.current.terminate();     // release worker + models immediately
+      workerRef.current = null;
+    }
     setStatus("idle");
   }, []);
 
   useEffect(() => () => stop(), []);
 
-  /** The per-frame engine: landmarker -> kp row -> recognizer -> ONNX.
-   * Also publishes the overlay landmarks (same wire format as the server
-   * path: null-preserved pose slots + anatomical hand blocks) so the /demo
-   * canvas renders identically in on-device and server modes. */
-  const processFrame = useCallback(async (video, timestampMs) => {
-    const models = modelsRef.current;
-    const recog = recognizerRef.current;
-    if (!models || !recog || busyRef.current) return;
+  /** Capture loop: bitmap per camera frame, transferred to the worker.
+   * latest-frame-wins: if the worker is still busy, this frame is skipped
+   * (never queued) - slow inference drops frames instead of piling up. */
+  const sendFrame = useCallback(async (video, ts) => {
+    if (busyRef.current) return;
+    const worker = workerRef.current;
+    if (!worker || video.videoWidth === 0) return;
     busyRef.current = true;
     try {
-      const t0 = performance.now();
-      const res = models.landmarker.detectForVideo(video, timestampMs);
-      const t1 = performance.now();
-      const row = extractHolistic(res, kpRowRef.current);
-      // overlay landmarks: publish the raw 258-row in the server wire format
-      const overlay = overlayFromKp(row);
-      onEventRef.current && onEventRef.current({ type: "landmarks", landmarks: overlay });
-
-      if (recog.mode === "SPELL") {
-        // spell: hand63 from either hand block (hand-agnostic)
-        let hand63 = null;
-        const lh = res.leftHandLandmarks && res.leftHandLandmarks[0];
-        const rh = res.rightHandLandmarks && res.rightHandLandmarks[0];
-        const lms = lh || rh;
-        if (lms && lms.length === 21) hand63 = normalizeHand63(lms);
-        await recog.feed(null, hand63);
-      } else {
-        // feed a COPY: the row is reused next frame while inference is async
-        await recog.feed(row.slice());
-      }
-      const t2 = performance.now();
-      const st = framesRef.current;
-      st.n += 1;
-      st.stages.lm = st.stages.lm * 0.9 + (t1 - t0) * 0.1;
-      st.stages.infer = st.stages.infer * 0.9 + (t2 - t1) * 0.1;
-      const now = performance.now();
-      if (st.lastAt) {
-        const dt = (now - st.lastAt) / 1000;
-        setPerf({
-          fps: Math.round(1 / Math.max(dt, 0.001)),
-          latencyMs: Math.round(t2 - t0),
-          lmMs: Math.round(st.stages.lm * 10) / 10,
-          inferMs: Math.round(st.stages.infer * 10) / 10,
-        });
-      }
-      st.lastAt = now;
-    } finally {
-      busyRef.current = false;
+      const bitmap = await createImageBitmap(video);
+      worker.postMessage({ type: "frame", bitmap, ts }, [bitmap]);
+    } catch {
+      busyRef.current = false;    // bitmap failed: let the next frame try
     }
+    // busyRef is released when the worker's landmarks/error message returns
   }, []);
 
   const driveLoop = useCallback((video) => {
@@ -171,8 +222,7 @@ export default function useOnDeviceCamera(onEvent) {
       const now = performance.now();
       const ts = Math.max(lastTsRef.current + 1, Math.round(now));  // monotonic
       lastTsRef.current = ts;
-      // fire-and-forget: busyRef skips a frame if inference is still running
-      processFrame(video, ts);
+      sendFrame(video, ts);
       if (useVFC) {
         vfcIdRef.current = video.requestVideoFrameCallback(() => tick());
       } else {
@@ -180,12 +230,32 @@ export default function useOnDeviceCamera(onEvent) {
       }
     };
     tick();
-  }, [processFrame]);
+  }, [sendFrame]);
 
   const setMode = useCallback((mode) => {
-    const recog = recognizerRef.current;
-    if (recog) recog.setMode(mode);
+    if (workerRef.current) workerRef.current.postMessage({ type: "mode", mode });
   }, []);
 
-  return { videoRef, status, backend, perf, start, stop, setMode };
+  const spellCommit = useCallback(() => {
+    if (!workerRef.current) return "";
+    // synchronous return via the stored last word is not available; the
+    // worker posts {type:"spellCommit"} which the handler forwards
+    workerRef.current.postMessage({ type: "spellCommit" });
+    return null;   // caller relies on the spellCommit event
+  }, []);
+
+  /** Runtime fallback probe: average fps after warm-up. Returns null
+   * while measuring, true/false when decided. The FIRST worker stats
+   * posts include session warm-up (first ONNX runs, GC), so the probe
+   * discards the leading samples and judges on the most recent 2s. */
+  const measureInitialFps = useCallback(() => {
+    const s = debugStats.firstFps;
+    if (s.length < 8) return null;              // still measuring (2 Hz posts)
+    const recent = s.slice(-4);                 // last ~2s, post-warm-up
+    const avg = recent.reduce((a, b) => a + b, 0) / recent.length;
+    return avg >= PROBE_FPS_THRESHOLD;
+  }, []);
+
+  return { videoRef, status, backend, perf, start, stop, setMode,
+           spellCommit, measureInitialFps };
 }

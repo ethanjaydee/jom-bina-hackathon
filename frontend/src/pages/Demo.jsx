@@ -6,6 +6,7 @@ import useLiveState from "../hooks/useLiveState";
 import useBrowserCamera from "../hooks/useBrowserCamera";
 import useOnDeviceCamera from "../ondevice/useOnDeviceCamera";
 import { onDeviceSupported } from "../ondevice/support";
+import DebugOverlay from "../components/DebugOverlay";
 
 const STATUS_TEXT = {
   idle: "Kamera sedia — tekan Launch Kamera",
@@ -138,6 +139,13 @@ export default function Demo() {
       onDeviceSpellRef.current = { letter: ev.letter, conf: ev.conf ?? 0, word: ev.word };
       return;
     }
+    if (ev.type === "spellCommit" && ev.word) {
+      onDeviceGlossesRef.current = [...onDeviceGlossesRef.current, ev.word];
+      onDeviceSpellRef.current = { letter: null, conf: 0, word: "" };
+      post("/api/inject", { glosses: [ev.word] });
+      setChat((c) => [...c, { kind: "incoming", label: "Maya (via BIM Camera)", text: ev.word }]);
+      return;
+    }
     if (ev.type === "sentence" && ev.words && ev.words.length) {
       // send ONLY the gloss list to the existing translation endpoint
       post("/api/inject", { glosses: ev.words });
@@ -187,6 +195,34 @@ export default function Demo() {
     return supported;
   }, []);
 
+  // ---- runtime performance fallback probe ---------------------------------
+  // Measure the on-device loop's fps over its first ~3 seconds: if the
+  // machine can't sustain a healthy rate (headroom below the old
+  // server-mode ~15-20 fps), switch THIS session to the server path
+  // automatically. A small label shows the active mode either way.
+  const perfProbeRef = useRef(null);
+  const schedulePerfProbe = useCallback(() => {
+    if (perfProbeRef.current) return;            // already scheduled
+    perfProbeRef.current = setTimeout(() => {
+      perfProbeRef.current = null;
+      const healthy = onDeviceCamRef.current.measureInitialFps();
+      if (healthy === false && !stopRequested.current) {
+        // too slow on THIS device: fall back to the server pipeline
+        try { onDeviceCamRef.current.stop(); } catch { /* already stopped */ }
+        onDeviceRef.current = false;
+        setOnDevice(false);
+        setCamActive(false);
+        post("/api/start?source=browser").then((r) => {
+          if (r && r.ok) {
+            browserCam.start();
+            setCamActive(true);
+            flashStatus("Mod pelayan (peranti perlahan)");
+          }
+        });
+      }
+    }, 6000);                                    // ~6s: 2s warm-up + 2s judged + margin
+  }, [browserCam, flashStatus]);
+
   const startCamera = useCallback(async () => {
     if (toggleInFlight.current) return;           // overlap guard (precise)
     toggleInFlight.current = true;
@@ -199,6 +235,7 @@ export default function Demo() {
         // on-device: no server camera session, everything local
         await cam.start();
         setCamActive(true);
+        schedulePerfProbe();                      // runtime fallback probe
         flashStatus("Kamera dimulakan 🎥 (on-device)");
       } else {
         const r = await post("/api/start?source=browser");
@@ -232,7 +269,7 @@ export default function Demo() {
       clearTimeout(toggleCooldown.current);
       toggleCooldown.current = setTimeout(() => setIsToggling(false), 400);
     }
-  }, [browserCam, flashStatus, probeOnDevice]);
+  }, [browserCam, flashStatus, probeOnDevice, schedulePerfProbe]);
 
   const stopCamera = useCallback(async () => {
     if (toggleInFlight.current && !stopRequested.current) return;
@@ -305,9 +342,10 @@ export default function Demo() {
 
   const handleCommitWord = async () => {
     if (onDeviceRef.current) {
-      const word = onDeviceCamRef.current.spellCommit
-        ? onDeviceCamRef.current.spellCommit()
-        : (onDeviceGlossesRef.current.join(""), onDeviceSpellRef.current.word);
+      // the worker commits asynchronously and posts the word back via the
+      // spellCommit event; use the live buffer for the immediate flash
+      const word = onDeviceSpellRef.current.word;
+      onDeviceCamRef.current.spellCommit();
       if (word) {
         flashStatus(`Kata "${word}" dimasukkan ✦`);
         return;
@@ -607,8 +645,14 @@ export default function Demo() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectiveActive, browserCam.videoRef]);
 
+  // ?debug=1: the profiling overlay (reads module-level stats, no React
+  // churn in the frame loop itself)
+  const showDebug = typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("debug") === "1";
+
   return (
     <section className="w-full py-6 lg:py-10 relative">
+      {showDebug && <DebugOverlay />}
       {/* Mode toggle (BIM | ASL | Spell) */}
       <div className="flex justify-center mb-6">
         <div

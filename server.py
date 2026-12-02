@@ -103,6 +103,22 @@ app = FastAPI(title="IsyaratKu")
 
 
 # ----------------------------------------------------------------------------
+# Cross-origin isolation (COOP + COEP) for the on-device pipeline
+# ----------------------------------------------------------------------------
+# onnxruntime-web's WASM backend multi-threading needs SharedArrayBuffer,
+# which the browser only exposes to cross-origin-isolated documents. Every
+# asset this app loads is same-origin (self-hosted models/wasm under
+# /models and /mediapipe; the Google Fonts CSS in index.html is
+# crossorigin-anonymous), so require-corp does not break anything.
+@app.middleware("http")
+async def _cross_origin_isolation_headers(request, call_next):
+    response = await call_next(request)
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Cross-Origin-Embedder-Policy"] = "require-corp"
+    return response
+
+
+# ----------------------------------------------------------------------------
 # Shared state (written by the camera thread, read by the endpoints)
 # ----------------------------------------------------------------------------
 class AppState:
@@ -2881,8 +2897,6 @@ if (DIST / "models").is_dir():
 if (DIST / "mediapipe").is_dir():
     app.mount("/mediapipe", StaticFiles(directory=DIST / "mediapipe"),
               name="mediapipe")
-
-
 # Static asset extensions that must NEVER fall back to the SPA shell: a
 # missing model/wasm/bundle request returning index.html makes the browser
 # parse HTML as binary - MediaPipe then fails to initialize with a cryptic

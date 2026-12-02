@@ -128,6 +128,45 @@ export class OnDeviceRecognizer {
     return this._applyTop(res, now);
   }
 
+  /** Feed a frame WITHOUT running the model: the cadence layer calls this
+   * on skipped frames so the sliding buffer, active counter and pause
+   * clock stay in sync with the server pipeline's frame accounting. The
+   * model's lastTop is reused between cadence runs (unchanged output: the
+   * consistency gate only samples predictions at gate-check moments). */
+  async feedQuiet(row) {
+    const now = this.now();
+    this.buffer.push(row);
+    if (this.buffer.length > SEQ.BUFFER_MAXLEN) this.buffer.shift();
+    if (handsPresent(row)) {
+      this.active += 1;
+      this.lastHandsAt = now;
+    }
+    this.frameCount += 1;
+    // end-of-sign pause advances exactly like _feedSequence
+    if (this.committed.length > 0 && !handsPresent(row) &&
+        this.lastHandsAt !== null && now - this.lastHandsAt >= SEQ.PAUSE_S) {
+      this._pendingDone = this.committed.slice();
+      this.committed = [];
+      this.pending = null;
+      this.buffer = [];
+      this.active = 0;
+      this.frameCount = 0;
+      this.lastHandsAt = null;
+    }
+    return this._status();
+  }
+
+  /** Spell-mode dwell clock tick WITHOUT running the letter model. */
+  async feedDwellOnly(hand63) {
+    const now = this.now();
+    // letter held from the last model run; only the dwell timers advance
+    const letter = this.spell.candidate ? this.spell.candidate.letter : null;
+    const conf = this.spell.candidate ? this.spell.candidate.conf : 0;
+    const ev = this.spell.update(letter, conf, letter !== null, now,
+                                 this.confMin.SPELL);
+    return this._spellStatus(ev, now, letter, conf);
+  }
+
   _activeClip() {
     const frames = this.buffer.filter(handsPresent);
     if (frames.length < 2) return null;
@@ -180,6 +219,10 @@ export class OnDeviceRecognizer {
     }
     const ev = this.spell.update(letter, conf, letter !== null, now,
                                  this.confMin.SPELL);
+    return this._spellStatus(ev, now, letter, conf);
+  }
+
+  _spellStatus(ev, now, letter, conf) {
     const status = {
       raw_top_sign: letter,
       raw_confidence: Math.round(conf * 10000) / 10000,
