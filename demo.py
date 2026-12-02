@@ -43,6 +43,8 @@ from mediapipe.tasks.python import vision as mp_vision
 
 from train import SignNet, predict_ready   # same preprocessing as training
 
+import profiling
+
 # ----------------------------------------------------------------------------
 # SETTINGS (tune these while testing)
 # ----------------------------------------------------------------------------
@@ -373,22 +375,33 @@ def main():
             running_mode=mp_vision.RunningMode.VIDEO,
         )
     )
+    profiling.reset()
     try:
         while cap.isOpened():
+            t_read = profiling.start("frame_read")
             ok, frame = cap.read()
+            profiling.stop(t_read)
             if not ok:
                 break
 
             # IMPORTANT: feed the UNFLIPPED frame to the model (left/right must not swap).
+            t_rgb = profiling.start("bgr2rgb_mp_image")
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            profiling.stop(t_rgb)
             timestamp_ms += 33   # ~30 fps; must be strictly increasing
+            t_hol = profiling.start("holistic_infer")
             res = landmarker.detect_for_video(mp_img, timestamp_ms)
+            profiling.stop(t_hol)
 
             now = time.time()
+            t_ext = profiling.start("extract_segment")
             raised = hands_raised(res)
             clip = seg.update(extract(res), raised)
+            profiling.stop(t_ext)
             if clip is not None:
+                t_sign = profiling.start("signnet_infer")
                 last_top = classify(model, clip, classes)
+                profiling.stop(t_sign)
                 last_time = now
                 word, conf = last_top[0]
                 if conf >= CONF_MIN:
@@ -408,10 +421,12 @@ def main():
                         speaker.say(w)
 
             # Draw on the frame, then mirror it for display only.
+            t_draw = profiling.start("draw_landmarks")
             mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_holistic.POSE_LANDMARKS)
             mp_draw.draw_landmarks(frame, res.left_hand_landmarks, mp_hand_conn)
             mp_draw.draw_landmarks(frame, res.right_hand_landmarks, mp_hand_conn)
             disp = cv2.flip(frame, 1)
+            profiling.stop(t_draw)
 
             if seg.recording:
                 status, color = f"RECORDING ({len(seg.clip)} frames)", (0, 0, 255)
@@ -440,8 +455,11 @@ def main():
             cv2.putText(disp, builder.text(), (10, disp.shape[0] - 120),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
 
+            t_show = profiling.start("imshow_waitkey")
             cv2.imshow("BIM sign recognizer", disp)
             key = cv2.waitKey(1) & 0xFF
+            profiling.stop(t_show)
+            profiling.frame_done()
             if key == ord("q"):
                 break
             if key == ord("c"):
@@ -449,6 +467,7 @@ def main():
                 previous = ""
 
     finally:
+        profiling.report("demo.py")
         landmarker.close()
     cap.release()
     cv2.destroyAllWindows()

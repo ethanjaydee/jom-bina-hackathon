@@ -43,6 +43,7 @@ from mediapipe.tasks.python import vision as mp_vision
 from pydantic import BaseModel
 
 import translator
+import profiling
 from demo import (CONF_MIN, RAISE_FACTOR, SENTENCE_PAUSE, TASK_MODEL,
                   SignSegmenter, SentenceBuilder, classify, extract,
                   hands_raised, mp_draw, mp_hand_conn, mp_holistic)
@@ -576,15 +577,20 @@ class FramePredictor:
             return None
         # cvtColor allocates a fresh RGB array: mark it read-only so
         # MediaPipe never makes an additional defensive copy of the pixels.
+        t_rgb = profiling.start("bgr2rgb_mp_image")
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         rgb.flags.writeable = False
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        profiling.stop(t_rgb)
         self.ts_ms += 33
+        t_hol = profiling.start("holistic_infer")
         try:
             res = landmarker.detect_for_video(mp_img, self.ts_ms)
             self.landmarker_size = (h, w)
+            profiling.stop(t_hol)
             return res
         except Exception as e:
+            profiling.stop(t_hol)
             print(f"frame predictor: holistic detection failed - rebuilding "
                   f"graph ({type(e).__name__}: {e})", file=sys.stderr,
                   flush=True)
@@ -623,8 +629,10 @@ class FramePredictor:
         decode/detection failure). Never raises: a bad frame degrades to a
         no-op so the browser loop keeps streaming."""
         try:
+            t_dec = profiling.start("request_jpeg_decode")
             frame = cv2.imdecode(np.frombuffer(jpeg_bytes, np.uint8),
                                  cv2.IMREAD_COLOR)
+            profiling.stop(t_dec)
         except Exception:
             frame = None
         if frame is None or frame.size == 0:
@@ -645,7 +653,9 @@ class FramePredictor:
         now = time.time() if now is None else now
         try:
             with self.lock:
+                t_hol = profiling.start("holistic_total_locked")
                 res = self._detect(frame)
+                profiling.stop(t_hol)
                 if res is None:
                     # graph missing/rebuilding THIS frame only: transient,
                     # the next frame gets a fresh graph
@@ -672,7 +682,9 @@ class FramePredictor:
                 else:
                     is_spell = False
                     spell_vec = None
+                    t_ext = profiling.start("extract_segment")
                     self._buffer_frame(extract(res), now)
+                    profiling.stop(t_ext)
                     infer = (self.frame_count >= self.INFER_EVERY and
                              self.active >= self.MIN_ACTIVE_FRAMES)
                     clip = None
@@ -685,7 +697,9 @@ class FramePredictor:
                 result = self._spell_from_vector(spell_vec, now)
             elif clip is not None:
                 with self.infer_lock:
+                    t_sign = profiling.start("signnet_infer")
                     result = self._infer_and_apply(clip, now)
+                    profiling.stop(t_sign)
             else:
                 with self.lock:
                     result = self._sequence_status(now)
@@ -694,6 +708,7 @@ class FramePredictor:
 
             with STATE.lock:
                 _publish_landmarks(landmarks)
+            profiling.frame_done()
             result.update({"ok": True, "landmarks": landmarks})
             return result
         except Exception as e:
@@ -1026,15 +1041,19 @@ class StreamPredictor:
         resize copy entirely. FramePredictor._detect rebuilds the VIDEO-mode
         landmarker when dimensions change, so the shared landmarker stays
         dimension-stable at 256x192 after the first frame."""
+        t_dec = profiling.start("request_jpeg_decode")
         frame = cv2.imdecode(np.frombuffer(jpeg_bytes, np.uint8),
                              cv2.IMREAD_COLOR)
+        profiling.stop(t_dec)
         if frame is None or frame.size == 0:
             return None, None
         native = (frame.shape[0], frame.shape[1])
         h, w = frame.shape[:2]
         if (w, h) == STREAM_INFER_SIZE:
             return frame, native             # already the inference size
+        t_rs = profiling.start("resize_preprocess")
         small = cv2.resize(frame, STREAM_INFER_SIZE, interpolation=cv2.INTER_LINEAR)
+        profiling.stop(t_rs)
         return small, native
 
     def _process_frame(self, jpeg_bytes):
@@ -1042,6 +1061,7 @@ class StreamPredictor:
         PyTorch (main-thread funnel). Returns the compact JSON payload, or
         None for undecodable frames (self-heals: the WS loop keeps sending).
         """
+        t_all = profiling.start("ws_frame_total")
         small, native = self._decode(jpeg_bytes)
         if small is None:
             with self.lock:
@@ -1063,6 +1083,7 @@ class StreamPredictor:
         if response.get("ok") and response.get("landmarks"):
             response["landmarks"] = _compact_landmarks(
                 response["landmarks"], native)
+        profiling.stop(t_all)
         return response
 
 
@@ -1677,7 +1698,9 @@ class CameraWorker:
             # else: a stop already landed during init - the loop below exits
             # immediately via stop_event; never advertise RUNNING.
         try:
+            profiling.reset()
             while not stop_event.is_set():
+                t_read = profiling.start("frame_read")
                 if self.frame_source is not None:
                     ok, frame = self.frame_source.read(timeout=0.5)
                     if ok:
@@ -1689,14 +1712,19 @@ class CameraWorker:
                     ok, frame = cap.read()
                     if ok and frame is not None:
                         frame = frame.copy()
+                profiling.stop(t_read)
                 if not ok or frame is None or frame.size == 0:
                     time.sleep(0.02)        # empty frame - never feed MediaPipe
                     continue
 
                 ts_ms += 33                 # monotonic VIDEO-mode clock
+                t_rgb = profiling.start("bgr2rgb_mp_image")
                 mp_img = mp.Image(image_format=mp.ImageFormat.SRGB,
                                   data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                profiling.stop(t_rgb)
+                t_hol = profiling.start("holistic_infer")
                 res = landmarker.detect_for_video(mp_img, ts_ms)
+                profiling.stop(t_hol)
                 with self.lock:
                     self.inference_active = True
 
@@ -1770,8 +1798,11 @@ class CameraWorker:
                     continue
 
                 # ---- BIM / ASL modes: clip segmentation + classification ----
+                t_ext = profiling.start("extract_segment")
                 clip = seg.update(extract(res), raised)
+                profiling.stop(t_ext)
                 if clip is not None:
+                    t_sign = profiling.start("signnet_infer")
                     if mode == "ASL" and asl_model is not None:
                         top = _classify_asl_on_main(asl_model, clip, asl_classes)
                         word, conf = top[0]
@@ -1780,6 +1811,7 @@ class CameraWorker:
                         top = _classify_on_main(model, clip, classes)
                         word, conf = top[0]
                         conf_min = self.bim_conf_min
+                    profiling.stop(t_sign)
                     with STATE.lock:
                         STATE.current_sign = (word, round(float(conf), 4))
                     if conf >= conf_min:
@@ -1799,20 +1831,26 @@ class CameraWorker:
                 # annotate + encode for the MJPEG stream - EVERY frame is
                 # published (hands or not), so the feed never stalls while
                 # inference/segmentation runs.
+                t_draw = profiling.start("draw_landmarks")
                 mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_holistic.POSE_LANDMARKS)
                 mp_draw.draw_landmarks(frame, res.left_hand_landmarks, mp_hand_conn)
                 mp_draw.draw_landmarks(frame, res.right_hand_landmarks, mp_hand_conn)
                 disp = cv2.flip(frame, 1)
+                profiling.stop(t_draw)
+                t_jpg = profiling.start("jpeg_encode_publish")
                 ok2, buf = cv2.imencode(".jpg", disp,
                                         [cv2.IMWRITE_JPEG_QUALITY, 80])
                 if ok2:
                     with STATE.lock:
                         _publish_frame(buf.tobytes())   # guard: buf is a real frame
                         _publish_landmarks(_landmarks_json(res, frame))
+                    profiling.frame_done()
                 else:
                     print(f"camera worker: session {session_id} JPEG encode "
                           f"failed", file=sys.stderr, flush=True)
+                profiling.stop(t_jpg)
         finally:
+            profiling.report(f"server.py local capture (session {session_id})")
             landmarker.close()
             if hand_landmarker is not None:
                 hand_landmarker.close()
@@ -2152,7 +2190,9 @@ async def predict_frame(file: UploadFile = File(...), seq: int = Form(0)):
     if not data:
         return JSONResponse({"ok": False, "error": "empty frame",
                              "seq": seq}, status_code=400)
+    t_req = profiling.start("request_total")
     result = predictor.feed(data)
+    profiling.stop(t_req)
     if not result.get("ok"):
         status = 400 if result.get("error") in ("undecodable JPEG",
                                                 "empty frame") else 503
@@ -2388,6 +2428,18 @@ def frame_source():
     return {"source": FRAME_SOURCE}
 
 
+@app.get("/api/profile")
+def profile_stats(reset: str = ""):
+    """Live per-stage timing table (ISYARATKU_PROFILE=1) + reset control.
+
+    ?reset=1 clears the accumulators first so each measurement window starts
+    clean; the response carries the same avg/p95 stats profiling.report()
+    prints."""
+    if reset == "1":
+        profiling.reset()
+    return JSONResponse({"enabled": profiling.ENABLED, "stats": profiling.stats()})
+
+
 # ----------------------------------------------------------------------------
 # WS /ws/stream: ultra-low-latency binary frame stream
 # ----------------------------------------------------------------------------
@@ -2429,7 +2481,9 @@ async def ws_stream(ws: WebSocket):
                 # or a newer one that overwrote it): the response always
                 # reflects the freshest state, never a backlog.
                 payload = await _await_stream_result(predictor, done_before)
+                t_enc = profiling.start("response_encode_send")
                 await ws.send_text(_dumps_compact(_stream_payload(payload)))
+                profiling.stop(t_enc)
             elif text == "latest":
                 predictor = STREAM_PREDICTOR
                 payload = (predictor.latest_result() if predictor else None) \
