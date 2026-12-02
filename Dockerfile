@@ -7,7 +7,11 @@
 FROM node:20-slim AS frontend
 WORKDIR /build
 COPY frontend/package.json frontend/package-lock.json ./
-RUN npm ci
+# npm ci with explicit registry + fetch retries: Railway's builder hit
+# transient registry failures (Dec 2026) that aborted the whole deploy -
+# the site then silently kept serving the previous image.
+RUN npm ci --fetch-retries=5 --fetch-retry-maxtimeout=120000 \
+      --fetch-timeout=600000 --registry=https://registry.npmjs.org/
 COPY frontend/ ./
 # vite output goes to dist/ (standard)
 RUN npm run build
