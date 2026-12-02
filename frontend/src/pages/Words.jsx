@@ -31,8 +31,8 @@ const MODES = [
 ];
 
 const MODE_NOTES = {
-  bim: "Tahan isyarat selama ~1 saat (bar progres di WordHud) sebelum ia direkodkan.",
-  asl: "Hold a sign for about 1 second before it registers. ASL is a smaller 20-word model with lower accuracy than BIM (46% Top-1 test / 66% val vs BIM's 95.4%).",
+  bim: "Tahan isyarat selama ~1/3 saat (bar progres di WordHud) sebelum ia direkodkan.",
+  asl: "Hold a sign for about a third of a second before it registers. ASL is a smaller 20-word model with lower accuracy than BIM (46% Top-1 test / 66% val vs BIM's 95.4%).",
   spell: "Tahan setiap huruf ~1 saat untuk mengeja; kata diserah selepas 2.5s (atau butang Commit Word).",
 };
 
@@ -45,12 +45,12 @@ export function parseGloss(gloss) {
   return { display: gloss.replace(/_/g, " "), variant: null, raw: gloss };
 }
 
-/** Group a label list into words: [{display, variants: [raw...]}]. */
+/** Group a label list into words: [{display, raw, variants: [raw...]}]. */
 export function groupGlosses(labels) {
   const map = new Map();
   for (const raw of labels) {
     const { display, variant } = parseGloss(raw);
-    if (!map.has(display)) map.set(display, { display, variants: [] });
+    if (!map.has(display)) map.set(display, { display, raw, variants: [] });
     if (variant != null || raw.replace(/_/g, " ") !== display) {
       map.get(display).variants.push(raw);
     }
@@ -200,11 +200,11 @@ export default function Words() {
             );
           }
           const g = entry;
-          // the play button only shows when a pre-generated voice clip
-          // exists for this word (base gloss or its first variant)
-          const baseGloss = g.variants.length ? g.variants[0] : g.raw;
+          // the play button shows when a pre-generated voice clip exists for
+          // this word (base gloss or a variant - voice files are keyed by
+          // make_voice.py's clip_name, i.e. the raw gloss with "_" separators)
           const hasClip = tab === "bim" && voiceFiles &&
-            (voiceFiles.has(g.raw) || voiceFiles.has(baseGloss));
+            (voiceFiles.has(g.raw) || g.variants.some((v) => voiceFiles.has(v)));
           return (
             <div
               key={g.display}

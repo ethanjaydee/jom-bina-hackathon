@@ -84,7 +84,7 @@ export function softmax(logits) {
  */
 export class OnDeviceRecognizer {
   constructor(opts) {
-    this.mode = opts.mode || "BIM";
+    this.mode = opts.mode ? String(opts.mode).toUpperCase() : "BIM";
     this.infer = opts.infer;
     this.spellInfer = opts.spellInfer;
     this.onEvent = opts.onEvent || (() => {});
@@ -106,8 +106,12 @@ export class OnDeviceRecognizer {
   }
 
   setMode(mode, confMin) {
-    this.mode = mode;
-    if (confMin !== undefined) this.confMin[mode] = confMin;
+    // UI strings are "BIM" | "ASL" | "Spell"; the recognizer compares
+    // against UPPERCASE internally - normalize so Spell mode actually
+    // switches to the fingerspelling path (the casing bug made Spell run
+    // BIM sequence logic with the BIM gate)
+    this.mode = mode ? String(mode).toUpperCase() : "BIM";
+    if (confMin !== undefined) this.confMin[this.mode] = confMin;
     this.reset();
   }
 

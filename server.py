@@ -22,7 +22,6 @@ import base64
 import io
 import json
 import os
-import re
 import sys
 import threading
 import time
@@ -44,13 +43,14 @@ from pydantic import BaseModel
 
 import translator
 import profiling
-from demo import (CONF_MIN, GLOSS_FAST_CONF, GLOSS_HOLD_FAST_SECONDS,
-                  GLOSS_HOLD_GRACE_SECONDS, GLOSS_HOLD_SECONDS,
-                  GLOSS_MIN_AGREE, GLOSS_SWITCH_LOCKOUT_SECONDS,
-                  RAISE_FACTOR, SENTENCE_PAUSE, TASK_MODEL,
+# GLOSS_* constants are re-exported (unused in-file) because the tests pin
+# them as server.<name> to prove the JS mirror stays in sync.
+from demo import (GLOSS_FAST_CONF, GLOSS_HOLD_FAST_SECONDS,  # noqa: F401
+                  GLOSS_HOLD_GRACE_SECONDS, GLOSS_HOLD_SECONDS,  # noqa: F401
+                  GLOSS_MIN_AGREE, GLOSS_SWITCH_LOCKOUT_SECONDS,  # noqa: F401
+                  TASK_MODEL,
                   GlossHoldTracker, SignSegmenter, SentenceBuilder, classify,
-                  draw_overlay, extract, hands_raised, mp_draw, mp_hand_conn,
-                  mp_holistic)
+                  draw_overlay, extract, hands_raised, mp_draw, mp_hand_conn)
 from train import SignNet, normalize as normalize_258, resample
 from train_asl import ASLDataset  # noqa: F401  (kept importable for tests)
 from train_spell import SpellMLP
@@ -529,9 +529,9 @@ class FramePredictor:
     Sequence buffers (per mode):
       * BIM / ASL: a 30-frame sliding window; the hand-present span is
         resampled to the model's fixed length exactly like
-        KeypointPredictor (inference every 3 frames once 12 hand-active
-        frames are buffered, consistency gate of 2 before a gloss commits,
-        1.6s hands-away pause ends the sentence).
+        KeypointPredictor (inference every frame once 6 hand-active
+        frames are buffered, wall-clock hold gate with 3-run agreement
+        before a gloss commits, 1.6s hands-away pause ends the sentence).
       * Spell: demo.py's exact normalize_hand63() (wrist-relative,
         palm-scaled) is applied to the Holistic hand landmarks and fed to the
         dwell/commit SpellTracker.
@@ -551,8 +551,8 @@ class FramePredictor:
     CONSISTENT_NEEDED = 2      # legacy constant, kept for API compat: the
                                # wall-clock hold gate (GlossHoldTracker) is
                                # what commits a word now
-    GLOSS_HOLD_S = GLOSS_HOLD_SECONDS        # 1.0s stable hold to register
-    GLOSS_HOLD_GRACE_S = GLOSS_HOLD_GRACE_SECONDS  # 0.25s flicker tolerance
+    GLOSS_HOLD_S = GLOSS_HOLD_SECONDS        # 0.35s stable hold to register
+    GLOSS_HOLD_GRACE_S = GLOSS_HOLD_GRACE_SECONDS  # 0.1s flicker tolerance
     PAUSE_S = 1.6              # hands-away pause that ends the sentence
 
     def __init__(self, worker):
@@ -914,7 +914,7 @@ def _frame_predictor(force_load=False):
     Returns None when the BIM model is unavailable (nothing trained yet).
     force_load loads the worker weights on demand (e.g. test setups that skip
     the lifespan preload)."""
-    global FRAME_PREDICTOR, WORKER
+    global FRAME_PREDICTOR
     if WORKER is None:
         return None
     if WORKER.model is None:
@@ -1012,7 +1012,7 @@ class StreamPredictor:
         try:
             self._run()
         except Exception:
-            print(f"stream predictor: FATAL\n" + traceback.format_exc(),
+            print("stream predictor: FATAL\n" + traceback.format_exc(),
                   file=sys.stderr, flush=True)
         finally:
             self.wake.clear()
@@ -1227,8 +1227,8 @@ class KeypointPredictor:
     CONSISTENT_NEEDED = 2      # legacy constant, kept for API compat: the
                                # wall-clock hold gate (GlossHoldTracker) is
                                # what commits a word now
-    GLOSS_HOLD_S = GLOSS_HOLD_SECONDS        # 1.0s stable hold to register
-    GLOSS_HOLD_GRACE_S = GLOSS_HOLD_GRACE_SECONDS  # 0.25s flicker tolerance
+    GLOSS_HOLD_S = GLOSS_HOLD_SECONDS        # 0.35s stable hold to register
+    GLOSS_HOLD_GRACE_S = GLOSS_HOLD_GRACE_SECONDS  # 0.1s flicker tolerance
     PAUSE_S = 1.6              # hands-away pause that ends the sentence
 
     def __init__(self, worker):
@@ -1370,7 +1370,6 @@ def _force_keypoint_predictor():
     preload is skipped when the server was not started on the main thread,
     e.g. some test setups). Inference itself still only ever runs on the
     calling (event-loop) thread."""
-    global WORKER
     if WORKER is None:
         return None
     if WORKER.model is None:
@@ -1622,7 +1621,7 @@ class CameraWorker:
         # warm-up on the main thread (same ATen init reason as above)
         with torch.no_grad():
             self.spell_model(torch.zeros(1, 63))
-        print(f"camera worker: Spell model loaded (A-Z)", flush=True)
+        print("camera worker: Spell model loaded (A-Z)", flush=True)
         return True
 
     # -- state-machine transitions (all under self.lock) -------------------
@@ -1657,7 +1656,7 @@ class CameraWorker:
         with self.lock:
             if self.thread is thread and thread.is_alive():
                 # worker overstayed the join: report honestly, do not block
-                print(f"camera worker: session join timed out - still STOPPING",
+                print("camera worker: session join timed out - still STOPPING",
                       file=sys.stderr, flush=True)
                 return {"ok": True, "camera_state": "STOPPING",
                         "session_id": self.session_id}
@@ -1741,7 +1740,7 @@ class CameraWorker:
             print(f"camera worker: FATAL (session {session_id})\n"
                   + traceback.format_exc(), file=sys.stderr, flush=True)
         finally:
-            cap_released = self._run_teardown(session_id)
+            self._run_teardown(session_id)
 
     def _run_teardown(self, session_id):
         """Shared teardown for the worker thread: clears frame + status,
@@ -2957,14 +2956,32 @@ _PLACEHOLDER_JPEG = _make_placeholder_jpeg()
 # Built SPA assets (JS/CSS bundles) - mounted last so the routes above
 # (/, /demo, /api/*, /video_feed) take precedence. 404s anywhere else fall
 # back to the SPA index so React Router handles client-side deep links.
-app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
+#
+# Caching: /assets/* filenames are content-hashed by vite (the hash changes
+# on every rebuild), so they can be cached indefinitely. /models/* and
+# /mediapipe/* change only when a model/wasm upgrade ships - "immutable
+# month" lets returning visitors skip the ~32 MB re-download while a deploy
+# still rolls out within a month. Plain /index.html and the SPA routes stay
+# no-cache (the 404 fallback handler) so deploys appear immediately.
+class _HashedStaticFiles(StaticFiles):
+    """StaticFiles with a long immutable Cache-Control for versioned assets."""
+
+    def file_response(self, *args, **kwargs):
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = "public, max-age=2592000, immutable"
+        return resp
+
+
+app.mount("/assets", _HashedStaticFiles(directory=DIST / "assets"),
+          name="assets")
 
 # On-device mode assets, self-hosted from frontend/public (copied into
 # frontend/dist by vite build): the MediaPipe wasm/.task files and the ONNX
 # models + label JSONs the browser fetches. Must 404 as real files (never
 # the SPA shell) so a fetch() never parses HTML as binary.
 if (DIST / "models").is_dir():
-    app.mount("/models", StaticFiles(directory=DIST / "models"), name="models")
+    app.mount("/models", _HashedStaticFiles(directory=DIST / "models"),
+              name="models")
 if (DIST / "mediapipe").is_dir():
     # Module-worker wasm re-evaluation aliases (see frontend
     # ondevice/models.js): tasks-vision 0.10.35 clears self.ModuleFactory
@@ -2977,9 +2994,9 @@ if (DIST / "mediapipe").is_dir():
     # mount, or the parent would swallow them.
     for _n in range(1, 7):
         app.mount(f"/mediapipe/wasm{_n}",
-                  StaticFiles(directory=DIST / "mediapipe" / "wasm"),
+                  _HashedStaticFiles(directory=DIST / "mediapipe" / "wasm"),
                   name=f"mediapipe-wasm-{_n}")
-    app.mount("/mediapipe", StaticFiles(directory=DIST / "mediapipe"),
+    app.mount("/mediapipe", _HashedStaticFiles(directory=DIST / "mediapipe"),
               name="mediapipe")
 # Static asset extensions that must NEVER fall back to the SPA shell: a
 # missing model/wasm/bundle request returning index.html makes the browser

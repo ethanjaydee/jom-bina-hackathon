@@ -230,6 +230,28 @@ describe("gloss hold gate (BIM/ASL)", () => {
     expect(recog.spell.text).toBe("A");          // dwell appended (old behavior)
     expect(recog.committed).toEqual([]);          // nothing auto-committed yet
   });
+
+  it("UI-cased mode strings ('Spell') reach the fingerspelling path", async () => {
+    // regression: the UI posts {type:'mode', mode:'Spell'} but the
+    // recognizer compared against 'SPELL' - Spell never activated and the
+    // sequence path kept running with the BIM gate
+    let t = 100;
+    const recog = new OnDeviceRecognizer({
+      mode: "BIM",
+      spellInfer: async () => ({ letter: "A", conf: 0.9 }),
+      infer: async () => { throw new Error("sequence model must not run in Spell mode"); },
+      onEvent: () => {},
+      now: () => t,
+      confMin: { SPELL: 0.6 },
+    });
+    recog.setMode("Spell");                       // the UI casing
+    expect(recog.mode).toBe("SPELL");
+    for (let i = 0; i < 25; i++) {
+      await recog.feed(null, new Float32Array(63));
+      t += 0.1;
+    }
+    expect(recog.spell.text).toBe("A");           // the dwell tracker ran
+  });
 });
 
 async function driveAsl(steps) {
