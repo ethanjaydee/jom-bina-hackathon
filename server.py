@@ -2,10 +2,13 @@
 FastAPI bridge between the React (Vite) "IsyaratKu" frontend and the BIM
 recognizer.
 
-Serves the built React app (frontend/dist) as an SPA and runs the webcam +
-MediaPipe + SignNet + SentenceBuilder pipeline in a background thread (all
-state behind a lock). The endpoints never touch the camera directly, so the
-frame loop never blocks.
+Serves the built React app (frontend/dist) as an SPA. The /demo page renders
+the visitor's webcam in a local mirrored <video> (zero-lag preview) and POSTs
+downscaled 320x240 JPEG frames to /api/predict_frame, where demo.py's exact
+Python MediaPipe Holistic pipeline (258-keypoint extraction) + SignNet +
+SentenceBuilder run entirely server-side - the browser never runs any ML.
+A local-webcam worker (same pipeline on the server's own camera) remains
+available for desktop mode.
 
 Run:  cd frontend && npm install && npm run build   (once)
       venv/Scripts/python -m uvicorn server:app --host 0.0.0.0 --port 8000
@@ -32,7 +35,7 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import torch
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, File, Form, UploadFile, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from mediapipe.tasks.python import BaseOptions
@@ -54,6 +57,16 @@ ASL_LABELS_PATH = "out/asl_labels.json"
 SPELL_MODEL_PATH = "out/spell_best.pt"
 SPELL_LABELS_PATH = "out/spell_labels.json"
 HAND_TASK_MODEL = "hand_landmarker.task"   # MediaPipe Hands model for Spell mode
+
+# Fast-path detection size (w, h) for both /api/predict_frame and the
+# WS /ws/stream worker: every decoded frame is resized to 256x192
+# (cv2.INTER_LINEAR) before Holistic. MediaPipe's internal palm/pose
+# detectors run at their own low native resolutions regardless of input
+# size, and landmark output is NORMALIZED, so keypoint parity with
+# demo.py is preserved while decode + upload get ~4x cheaper.
+STREAM_INFER_W = 256
+STREAM_INFER_H = 192
+STREAM_INFER_SIZE = (STREAM_INFER_W, STREAM_INFER_H)
 
 # Minimum live confidence for a word/letter to be committed into the gloss
 # strip. Calibrated against the trained models' validation confidence
@@ -228,10 +241,42 @@ def _run_translation(glosses, source_lang="bim"):
 # ----------------------------------------------------------------------------
 # torch 2.14/cu130 + Python 3.15 on Windows segfaults (native access violation
 # in ATen) whenever model() inference runs on a NON-MAIN thread - with or
-# without MediaPipe in play. Inference is therefore funneled to the main
-# thread (uvicorn's event loop) via run_coroutine_threadsafe; the camera
-# loop only feeds it clips.
+# without MediaPipe in play (verified empirically: MediaPipe Holistic on a
+# worker thread is safe, torch model() on the same thread is SIGSEGV).
+# Inference is therefore funneled to the main thread (uvicorn's event loop)
+# via run_coroutine_threadsafe; the camera/stream workers only feed it clips.
 MAIN_LOOP = None            # the running asyncio loop, set at startup
+MAIN_LOOP_IS_MAIN = False   # True when MAIN_LOOP runs on the process main thread
+
+
+def _run_model_on_main(fn, timeout=5.0):
+    """Run a torch inference closure fn on the process MAIN thread.
+
+    Rules (all native-crash avoidances):
+      * already on the main thread -> run it directly;
+      * MAIN_LOOP alive AND running on the main thread ->
+        run_coroutine_threadsafe + bounded wait;
+      * anything else (no loop, dead loop, TestClient portal loop whose
+        thread is NOT the main thread) -> SKIP the inference (None): a
+        skipped prediction degrades one frame, a model() call on a
+        non-main thread kills the whole process.
+    """
+    if threading.current_thread() is threading.main_thread():
+        with torch.inference_mode():
+            return fn()
+    loop = MAIN_LOOP
+    if loop is None or loop.is_closed() or not MAIN_LOOP_IS_MAIN:
+        return None
+
+    async def _task():
+        with torch.inference_mode():
+            return fn()
+
+    fut = asyncio.run_coroutine_threadsafe(_task(), loop)
+    try:
+        return fut.result(timeout)
+    except Exception:
+        return None
 
 
 def _classify_on_main(model, clip, classes, timeout=5.0):
@@ -251,6 +296,14 @@ async def _classify_task(model, clip, classes):
     # run_in_executor(None) schedules onto the loop's default ThreadPool...
     # which is a non-main thread. Call it INLINE on the loop thread instead.
     return classify(model, clip, classes)
+
+
+def _infer_on_main(fn, timeout=5.0):
+    """Inference-closure funnel shared by FramePredictor (HTTP + WS paths)
+    and StreamPredictor: main thread -> direct; live main-thread loop ->
+    run_coroutine_threadsafe; otherwise SKIP (never crash the process by
+    running torch on a non-main thread)."""
+    return _run_model_on_main(fn, timeout=timeout)
 
 
 # ----------------------------------------------------------------------------
@@ -393,6 +446,658 @@ class SpellTracker:
     @property
     def text(self):
         return "".join(self.word)
+
+
+# ----------------------------------------------------------------------------
+# Server-side frame recognition (POST /api/predict_frame)
+# ----------------------------------------------------------------------------
+# The browser POSTs raw JPEG frames from the visitor's webcam (multipart
+# form-data, 320x240, ~12-15 FPS, inFlight-gated + monotonic seq). THIS class
+# runs demo.py's EXACT Python MediaPipe Holistic setup (same
+# HolisticLandmarker, VIDEO running mode, monotonic millisecond timestamps)
+# and the same 258-keypoint extract() on every frame, so live keypoints match
+# the training distribution of out/best.pt / asl_best.pt / spell_best.pt
+# 100% - the browser no longer runs any MediaPipe code at all.
+class FramePredictor:
+    """JPEG frame -> Python Holistic landmarks -> 258-keypoint sliding buffer
+    -> SignNet / ASL / Spell inference.
+
+    Thread safety: one global instance behind a lock (FastAPI serves the
+    endpoint on the main/event-loop thread, but tests may call feed()
+    directly from other threads).
+
+    Sequence buffers (per mode):
+      * BIM / ASL: a 30-frame sliding window; the hand-present span is
+        resampled to the model's fixed length exactly like
+        KeypointPredictor (inference every 3 frames once 12 hand-active
+        frames are buffered, consistency gate of 2 before a gloss commits,
+        1.6s hands-away pause ends the sentence).
+      * Spell: demo.py's exact normalize_hand63() (wrist-relative,
+        palm-scaled) is applied to the Holistic hand landmarks and fed to the
+        dwell/commit SpellTracker.
+    """
+
+    MIN_ACTIVE_FRAMES = 6      # hand frames before first inference (~0.1s at
+                               # 60 FPS: the reading appears mid-sign, not
+                               # after it)
+    INFER_EVERY = 1            # run the model on EVERY incoming frame - the
+                               # fast 256x192 path + 1-slot worker keep the
+                               # per-frame cost far below one frame interval,
+                               # so the live reading tracks the hands at full
+                               # streaming rate
+    BUFFER_MAXLEN = 120        # ~2s at 60 FPS; the active span decides length
+    FIXED_LEN = 30             # (30,258) resample target (ASL contract;
+                               # classify() resamples BIM to 64 internally)
+    CONSISTENT_NEEDED = 2      # consecutive consistent predictions that
+                               # commit a word into the gloss strip
+    PAUSE_S = 1.6              # hands-away pause that ends the sentence
+
+    def __init__(self, worker):
+        self.worker = worker
+        self.lock = threading.RLock()   # guards the landmarker + all buffers
+        # serializes torch inference between HTTP/WS feeders WITHOUT ever
+        # being taken on the event-loop thread (see feed()'s lock discipline)
+        self.infer_lock = threading.Lock()
+        self.landmarker = None          # created lazily on the main thread
+        self.ts_ms = 0                  # HolisticLandmarker VIDEO-mode clock
+        self.landmarker_size = None     # (h, w) the live graph was built for
+        # pre-allocated (30, 258) ring: clips of up to FIXED_LEN frames are
+        # assembled into this buffer (zero per-frame allocation) before
+        # every PyTorch prediction
+        self.ring = np.zeros((self.FIXED_LEN, 258), dtype=np.float32)
+        self.reset_buffers()
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def reset_buffers(self):
+        """Empty every sequence buffer (camera restart / mode switch)."""
+        self.buffer = deque(maxlen=self.BUFFER_MAXLEN)
+        self.active = 0        # frames with a visible hand, since last reset
+        self.frame_count = 0   # frames since the last inference
+        self.last_top = None   # (sign, conf) of the last model output
+        self.pending = []      # recent qualifying predictions [(sign, conf)]
+        self.committed = []    # words committed to the current sentence
+        self.last_hands_at = None   # wall time of the last hand-present frame
+        self.spell = SpellTracker()
+        self._pending_done = None   # sentence finished by _buffer_frame
+
+    def _close_landmarker(self):
+        """Tear down the Holistic graph (dimension change / dead graph)."""
+        if self.landmarker is not None:
+            try:
+                self.landmarker.close()
+            except Exception:
+                pass
+            self.landmarker = None
+        self.landmarker_size = None
+        self.ts_ms = 0        # fresh graph -> fresh monotonic clock
+
+    def _get_landmarker(self):
+        """The demo.py HolisticLandmarker (VIDEO mode), created lazily on the
+        calling thread so the heavy native model only loads when a frame
+        actually arrives. Returns None when the task model file is missing."""
+        if self.landmarker is None:
+            if not Path(TASK_MODEL).is_file():
+                return None
+            # exact demo.py setup: HolisticLandmarker, VIDEO running mode,
+            # base_options with the same holistic_landmarker.task asset
+            self.landmarker = mp_vision.HolisticLandmarker.create_from_options(
+                mp_vision.HolisticLandmarkerOptions(
+                    base_options=BaseOptions(model_asset_path=TASK_MODEL),
+                    running_mode=mp_vision.RunningMode.VIDEO,
+                )
+            )
+        return self.landmarker
+
+    # -- per-frame pipeline ---------------------------------------------------
+
+    def _detect(self, frame_bgr):
+        """Run demo.py's exact Holistic detection on one BGR frame.
+
+        IMPORTANT (same contract as demo.py): the UNFLIPPED frame is fed to
+        the model - the browser preview is mirrored for display only, and the
+        JPEG it uploads is unmirrored, so left/right never swap. Timestamps
+        are a strictly increasing millisecond clock, like demo.py's.
+
+        The VIDEO-mode graph requires CONSTANT frame dimensions (its
+        SegmentationSmoothingCalculator checkpoints the previous mask): a
+        size change mid-stream poisons the graph permanently ("Graph has
+        errors"). Two guards keep it alive:
+          * a dimension change closes and rebuilds the graph BEFORE detect;
+          * any detection error closes it too, so the NEXT frame starts a
+            fresh graph instead of failing forever.
+        Returns None while no graph can serve this frame (task model
+        missing, or the graph is being rebuilt this frame)."""
+        h, w = frame_bgr.shape[:2]
+        if self.landmarker is not None and self.landmarker_size != (h, w):
+            self._close_landmarker()
+        landmarker = self._get_landmarker()
+        if landmarker is None:
+            return None
+        # cvtColor allocates a fresh RGB array: mark it read-only so
+        # MediaPipe never makes an additional defensive copy of the pixels.
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        rgb.flags.writeable = False
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        self.ts_ms += 33
+        try:
+            res = landmarker.detect_for_video(mp_img, self.ts_ms)
+            self.landmarker_size = (h, w)
+            return res
+        except Exception as e:
+            print(f"frame predictor: holistic detection failed - rebuilding "
+                  f"graph ({type(e).__name__}: {e})", file=sys.stderr,
+                  flush=True)
+            self._close_landmarker()
+            return None
+
+    @staticmethod
+    def _hands_present(kp: np.ndarray) -> bool:
+        lh = kp[132:195]
+        rh = kp[195:258]
+        return bool(np.abs(lh).sum() > 1e-6 or np.abs(rh).sum() > 1e-6)
+
+    def _active_clip(self):
+        """The contiguous hand-present span of the buffer, as (T,258)
+        float32. Frames without hands are dropped so resting frames never
+        dilute the sign motion, matching SignSegmenter's trim behavior.
+        The span is copied into the pre-allocated self.ring (top rows, a
+        fixed (30, 258) buffer) so the PyTorch tensor is built from a
+        stable allocation with zero per-frame churn."""
+        frames = [f for f in self.buffer if self._hands_present(f)]
+        n = len(frames)
+        if n < 2:
+            return None
+        if n > self.FIXED_LEN:
+            frames = frames[-self.FIXED_LEN:]   # newest FIXED_LEN frames
+            n = self.FIXED_LEN
+        self.ring[:n] = frames
+        return self.ring[:n]
+
+    def _mode(self):
+        with STATE.lock:
+            return STATE.mode
+
+    def feed(self, jpeg_bytes, now=None):
+        """One uploaded JPEG frame. Returns the response dict (ok=False on a
+        decode/detection failure). Never raises: a bad frame degrades to a
+        no-op so the browser loop keeps streaming."""
+        try:
+            frame = cv2.imdecode(np.frombuffer(jpeg_bytes, np.uint8),
+                                 cv2.IMREAD_COLOR)
+        except Exception:
+            frame = None
+        if frame is None or frame.size == 0:
+            return {"ok": False, "error": "undecodable JPEG"}
+        return self.feed_frame(frame, now=now)
+
+    def feed_frame(self, frame, now=None):
+        """One decoded BGR frame (the StreamPredictor worker calls this with
+        the 256x192 downscaled frame; HTTP feeders go through feed()).
+
+        Lock discipline: self.lock is held ONLY around MediaPipe detection
+        and buffer mutation. The PyTorch funnel (_infer_on_main) blocks on
+        the main/event-loop thread, so holding self.lock across it would
+        stall every event-loop caller of /api/mode or /api/start for the
+        full funnel timeout. Inference therefore runs OUTSIDE self.lock
+        (serialized between feeders by self.infer_lock, which the event
+        loop never takes)."""
+        now = time.time() if now is None else now
+        try:
+            with self.lock:
+                res = self._detect(frame)
+                if res is None:
+                    # graph missing/rebuilding THIS frame only: transient,
+                    # the next frame gets a fresh graph
+                    return {"ok": True, "transient": True,
+                            "raw_top_sign": self.last_top[0] if self.last_top else None,
+                            "raw_confidence": self.last_top[1] if self.last_top else 0.0,
+                            "glosses": list(self.committed),
+                            "sentence_done": None,
+                            "hands_present": False}
+                mode = self._mode()
+
+                # 2D landmark snapshot for the /demo overlay canvas (no ML in
+                # the browser: the client just draws these points). The
+                # mirror is zero-copy (np.ndarray.view) and never handed to
+                # MediaPipe: demo.py's contract feeds the UNFLIPPED frame.
+                landmarks = _landmarks_json(res, frame)
+
+                if mode == "SPELL" and self.worker.spell_model is not None:
+                    # spell: torch runs outside self.lock (see below)
+                    lms = res.left_hand_landmarks or res.right_hand_landmarks
+                    spell_vec = normalize_hand63(lms) if lms else None
+                    is_spell = True
+                    clip = None
+                else:
+                    is_spell = False
+                    spell_vec = None
+                    self._buffer_frame(extract(res), now)
+                    infer = (self.frame_count >= self.INFER_EVERY and
+                             self.active >= self.MIN_ACTIVE_FRAMES)
+                    clip = None
+                    if infer:
+                        self.frame_count = 0
+                        clip = self._active_clip()
+
+            # ---- torch inference: MAIN thread only, never under self.lock --
+            if is_spell:
+                result = self._spell_from_vector(spell_vec, now)
+            elif clip is not None:
+                with self.infer_lock:
+                    result = self._infer_and_apply(clip, now)
+            else:
+                with self.lock:
+                    result = self._sequence_status(now)
+
+            # (the no-inference paths land here unchanged)
+
+            with STATE.lock:
+                _publish_landmarks(landmarks)
+            result.update({"ok": True, "landmarks": landmarks})
+            return result
+        except Exception as e:
+            print(f"frame predictor: feed failed ({type(e).__name__}: {e})",
+                  file=sys.stderr, flush=True)
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    def _buffer_frame(self, kp, now):
+        """BIM / ASL buffer step (under self.lock): push the 258-float vector
+        into the sliding window and advance the end-of-sign pause clock."""
+        kp = np.asarray(kp, dtype=np.float32).ravel()
+        hands = self._hands_present(kp)
+        self.buffer.append(kp)
+        if hands:
+            self.active += 1
+            self.last_hands_at = now
+        self.frame_count += 1
+
+        # end-of-sign pause: advances ONLY while hands are away - a large dt
+        # between two frames (network jitter) must never end a sentence
+        if self.committed and not hands and self.last_hands_at is not None \
+                and now - self.last_hands_at >= self.PAUSE_S:
+            done = list(self.committed)
+            self.committed = []
+            self.pending = []
+            self.buffer.clear()
+            self.active = 0
+            self.frame_count = 0
+            self.last_hands_at = None
+            self._pending_done = done
+
+    def _spell_from_vector(self, vec, now):
+        """Spell path for a pre-extracted (63,) vector (None = no hand in
+        view): classify on the main thread, then apply the dwell/commit
+        tracker under self.lock. Torch never runs under self.lock."""
+        worker = self.worker
+        letter, conf = None, 0.0
+
+        def _run():
+            return classify_spell(worker.spell_model, worker.spell_letters, vec)
+        try:
+            out = _infer_on_main(_run) if vec is not None else None
+            if out is not None:
+                letter, conf = out
+        except Exception as e:
+            print(f"frame predictor: spell inference failed "
+                  f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+        with STATE.lock:
+            STATE.spell_letter = (letter, round(conf, 3)) if letter else None
+        with self.lock:
+            event = self.spell.update(letter, conf, letter is not None, now,
+                                      conf_min=worker.spell_conf_min)
+            done = None
+            if event == "appended":
+                with STATE.lock:
+                    STATE.spelled_word = self.spell.text
+            elif isinstance(event, tuple) and event[0] == "committed":
+                word = event[1]
+                with STATE.lock:
+                    STATE.spelled_word = ""
+                    if word:
+                        STATE.glosses = STATE.glosses + [word]
+                if word:
+                    self.committed.append(word)
+                    done = [word]
+            return {
+                "raw_top_sign": letter,
+                "raw_confidence": round(float(conf), 4),
+                "glosses": _snapshot()["glosses"],
+                "sentence_done": done,
+                "hands_present": letter is not None,
+            }
+
+    def _infer_and_apply(self, clip, now):
+        """Sequence inference result application (under infer_lock, NEVER
+        under self.lock across the torch funnel): run BIM/ASL classification
+        on the main thread, then apply the consistency gate under self.lock."""
+        mode = self._mode()
+        worker = self.worker
+
+        def _run():
+            if mode == "ASL" and worker.asl_model is not None:
+                return classify_asl(worker.asl_model, clip, worker.asl_classes)
+            return classify(worker.model, clip, worker.classes)
+
+        top = None
+        try:
+            top = _infer_on_main(_run)
+        except Exception as e:
+            print(f"frame predictor: inference failed ({type(e).__name__}: {e})",
+                  file=sys.stderr, flush=True)
+        if top is None:                    # funnel skipped: degrade, never crash
+            with self.lock:
+                return self._sequence_status(now)
+        conf_min = worker.asl_conf_min if (mode == "ASL" and
+                                           worker.asl_model is not None) \
+            else worker.bim_conf_min
+        sign, conf = top[0]
+        with self.lock:
+            self.last_top = (sign, round(float(conf), 4))
+            if conf >= conf_min:
+                # consistency gate: the same gloss twice in a row commits,
+                # so a single noisy spike cannot emit a word
+                if self.pending and self.pending[-1][0] == sign:
+                    if sign not in self.committed or self.committed[-1] != sign:
+                        self.committed.append(sign)
+                    self.pending = []
+                else:
+                    self.pending = [(sign, round(float(conf), 4))]
+            return self._sequence_status(now)
+
+    def _sequence_status(self, now):
+        """Status dict for the sequence modes (under self.lock)."""
+        done = getattr(self, "_pending_done", None)
+        self._pending_done = None
+        return {
+            "raw_top_sign": self.last_top[0] if self.last_top else None,
+            "raw_confidence": self.last_top[1] if self.last_top else 0.0,
+            "glosses": list(self.committed),
+            "sentence_done": done,
+            "hands_present": bool(self.buffer) and self._hands_present(self.buffer[-1]),
+        }
+
+    def status(self):
+        """Thread-safe buffer statistics for the response."""
+        with self.lock:
+            return {
+                "raw_top_sign": self.last_top[0] if self.last_top else None,
+                "raw_confidence": self.last_top[1] if self.last_top else 0.0,
+                "buffered_frames": len(self.buffer),
+            }
+
+
+# global frame predictor for /api/predict_frame (server-side Holistic)
+FRAME_PREDICTOR = None
+
+
+def _frame_predictor(force_load=False):
+    """Lazily build the global FramePredictor once models are loadable.
+    Returns None when the BIM model is unavailable (nothing trained yet).
+    force_load loads the worker weights on demand (e.g. test setups that skip
+    the lifespan preload)."""
+    global FRAME_PREDICTOR, WORKER
+    if WORKER is None:
+        return None
+    if WORKER.model is None:
+        if not force_load:
+            return None
+        try:
+            WORKER.load()
+        except Exception as e:
+            print(f"frame predictor: model load failed "
+                  f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+            return None
+    if FRAME_PREDICTOR is None:
+        FRAME_PREDICTOR = FramePredictor(WORKER)
+    return FRAME_PREDICTOR
+
+
+# ----------------------------------------------------------------------------
+# StreamPredictor: latest-frame-wins worker for WS /ws/stream
+# ----------------------------------------------------------------------------
+# Threading contract (empirically verified on this Windows/Python 3.15 +
+# torch 2.14 build - see the SIGSEGV probes in the repo history):
+#   * MediaPipe Holistic detect_for_video on a dedicated worker thread: SAFE.
+#   * PyTorch model() on a non-main thread: SEGFAULTS (native ATen access
+#     violation). PyTorch sequence + spell inference is therefore funneled to
+#     the process MAIN thread via MAIN_LOOP (run_coroutine_threadsafe), the
+#     same funnel _classify_on_main already uses for CameraWorker.
+#
+# THE WORKER MUST NEVER HOLD self.lock ACROSS THE TORCH FUNNEL: the funnel
+# blocks on the main/event-loop thread, and both /api/mode (reset_buffers)
+# and stream_frame_latest() take self.lock on that very thread. A lock held
+# across the funnel is a guaranteed deadlock (funnel timeout -> direct
+# non-main-thread inference -> SIGSEGV).
+class StreamPredictor:
+    """Binary-WS stream recognizer: raw JPEG bytes in, compact JSON out.
+
+    One dedicated daemon worker thread consumes a 1-slot latest-frame
+    buffer (threading.Lock + threading.Event). While Holistic is busy
+    processing frame N, any newer frame overwrites the slot, so stale
+    frames are dropped immediately and tracking never trails behind the
+    user's real hand movement. Frame decode, the 256x192 INTER_LINEAR
+    downscale, demo.py's exact HolisticLandmarker (VIDEO running mode = the
+    Tasks-API fast ROI tracker, equivalent of static_image_mode=False) and
+    the 258-keypoint extraction all run on that thread; PyTorch sequence
+    and spell predictions run under torch.inference_mode() on the main
+    thread through the (30, 258) pre-allocated ring buffer.
+
+    The recognition logic itself is FramePredictor's, reused verbatim: one
+    shared per-mode state (sliding window, consistency gate, dwell/commit
+    spell tracker, end-of-sign pause) so WS and HTTP clients see one
+    coherent sentence.
+    """
+
+    SLOT_W = STREAM_INFER_W
+    SLOT_H = STREAM_INFER_H
+
+    def __init__(self, worker, frame_predictor):
+        self.worker = worker              # CameraWorker (models + thresholds)
+        self.fp = frame_predictor         # FramePredictor (shared state)
+        self.lock = threading.Lock()      # guards slot + wake + counters
+        self.wake = threading.Event()     # set when a new frame lands
+        self.slot = None                  # 1-slot latest-frame buffer
+        self.dropped = 0                  # frames overwritten before use
+        self.processed = 0                # frames fully processed
+        self.results = deque(maxlen=4)    # last response dicts (WS polls these)
+        self.result_event = None          # asyncio.Event set by the worker
+        self.result_loop = None           # the loop result_event belongs to
+        self._thread = None
+        self._closed = False
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def start(self):
+        """Spawn the single worker thread (idempotent)."""
+        with self.lock:
+            if self._thread is not None and self._thread.is_alive():
+                return True
+            self._closed = False
+            self._thread = threading.Thread(
+                target=self._run_safe, daemon=True, name="stream-predictor")
+            self._thread.start()
+            return True
+
+    def close(self, timeout=1.0):
+        """Stop the worker: sentinel None + wake, then join bounded."""
+        with self.lock:
+            self._closed = True
+            self.slot = None
+        self.wake.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+        return not (t is not None and t.is_alive())
+
+    def _run_safe(self):
+        try:
+            self._run()
+        except Exception:
+            print(f"stream predictor: FATAL\n" + traceback.format_exc(),
+                  file=sys.stderr, flush=True)
+        finally:
+            self.wake.clear()
+
+    # -- frame intake (called from the event-loop thread) --------------------
+
+    def submit(self, jpeg_bytes):
+        """Push one binary JPEG into the 1-slot buffer; a newer frame
+        overwrites any unread one (latest-frame-wins). Returns the number
+        of frames dropped so far (monotonic counter for tests/telemetry)."""
+        with self.lock:
+            if self._closed:
+                return self.dropped
+            if self.slot is not None:
+                self.dropped += 1          # unread slot: stale, overwrite
+            self.slot = jpeg_bytes
+            self.wake.set()
+        return self.dropped
+
+    def latest_result(self):
+        """The newest processed response (never blocks)."""
+        with self.lock:
+            return self.results[-1] if self.results else None
+
+    def bind_result_event(self, loop):
+        """Create the asyncio.Event the worker signals when a result lands.
+
+        Called by the WS endpoint on the event-loop thread. The worker
+        thread signals it via loop.call_soon_threadsafe (from inside its
+        result lock), so the endpoint wakes IMMEDIATELY when processing
+        finishes instead of polling on a 2ms sleep - under GIL contention
+        with MediaPipe that polling added >10ms of latency per frame."""
+        ev = asyncio.Event()
+        with self.lock:
+            self.result_event = ev
+            self.result_loop = loop
+        return ev
+
+    def _signal_result(self):
+        """Worker-side: wake the bound asyncio.Event (must NOT hold the GIL
+        for long - call_soon_threadsafe is a quick thread-safe enqueue)."""
+        with self.lock:
+            ev, loop = self.result_event, self.result_loop
+        if ev is not None and loop is not None:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass        # loop closed mid-shutdown
+
+    def stats(self):
+        with self.lock:
+            return {"dropped": self.dropped, "processed": self.processed}
+
+    # -- worker loop ----------------------------------------------------------
+
+    def _run(self):
+        """Worker body: wait for a frame, swap it out under the lock (fast),
+        then do ALL heavy work - decode, resize, Holistic, extract, buffer,
+        and (via the main-thread funnel) PyTorch - WITHOUT holding the lock,
+        so submit() never blocks and /api/mode can always reset the state."""
+        while True:
+            self.wake.wait()
+            with self.lock:
+                if self._closed:
+                    return
+                frame_bytes = self.slot
+                self.slot = None
+            self.wake.clear()
+            if frame_bytes is None:
+                continue
+            try:
+                response = self._process_frame(frame_bytes)
+            except Exception as e:
+                print(f"stream predictor: frame failed "
+                      f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+                continue
+            if response is not None:
+                with self.lock:
+                    self.processed += 1
+                    self.results.append(response)
+                self._signal_result()
+
+    # -- per-frame pipeline ---------------------------------------------------
+
+    def _decode(self, jpeg_bytes):
+        """JPEG bytes -> (256x192 BGR, native (h,w)), zero-copy when the
+        client already sent the 256x192 inference size (the /demo capture
+        canvas): imdecode's fresh array is used directly, skipping the
+        resize copy entirely. FramePredictor._detect rebuilds the VIDEO-mode
+        landmarker when dimensions change, so the shared landmarker stays
+        dimension-stable at 256x192 after the first frame."""
+        frame = cv2.imdecode(np.frombuffer(jpeg_bytes, np.uint8),
+                             cv2.IMREAD_COLOR)
+        if frame is None or frame.size == 0:
+            return None, None
+        native = (frame.shape[0], frame.shape[1])
+        h, w = frame.shape[:2]
+        if (w, h) == STREAM_INFER_SIZE:
+            return frame, native             # already the inference size
+        small = cv2.resize(frame, STREAM_INFER_SIZE, interpolation=cv2.INTER_LINEAR)
+        return small, native
+
+    def _process_frame(self, jpeg_bytes):
+        """One frame end-to-end. Runs entirely on the worker thread except
+        PyTorch (main-thread funnel). Returns the compact JSON payload, or
+        None for undecodable frames (self-heals: the WS loop keeps sending).
+        """
+        small, native = self._decode(jpeg_bytes)
+        if small is None:
+            with self.lock:
+                self.processed += 1
+                self.results.append({
+                    "ok": False, "error": "undecodable JPEG",
+                    "landmarks": None,
+                })
+            return None
+
+        # feed_frame runs Holistic detect + extract + buffer on THIS thread;
+        # the PyTorch call inside is funneled to the main thread by
+        # FramePredictor's lock discipline. fp.lock serializes WS and HTTP
+        # feeders around detection/buffering.
+        response = self.fp.feed_frame(small, now=time.time())
+
+        # Compact the landmark payload for the wire: 3-decimal rounded 2D
+        # normalized points, face landmarks omitted entirely.
+        if response.get("ok") and response.get("landmarks"):
+            response["landmarks"] = _compact_landmarks(
+                response["landmarks"], native)
+        return response
+
+
+def _compact_landmarks(lm, native=None):
+    """Overlay landmarks -> minimal wire shape: only pose/left_hand/
+    right_hand 2D points, rounded to 3 decimals (pose face points are kept
+    because demo.py's extract() needs the full 33; the payload drops
+    nothing the overlay draws). >80% smaller than the 4-decimal full set."""
+    def _pts(points):
+        return [[round(p[0], 3), round(p[1], 3)] for p in (points or [])]
+    out = {
+        "pose": _pts(lm.get("pose")),
+        "left_hand": _pts(lm.get("left_hand")),
+        "right_hand": _pts(lm.get("right_hand")),
+    }
+    if native:
+        out["width"], out["height"] = native[1], native[0]
+    return out
+
+
+# global stream predictor for WS /ws/stream
+STREAM_PREDICTOR = None
+
+
+def _stream_predictor():
+    """Lazily build + start the global StreamPredictor. Returns None while
+    the BIM model is unavailable (nothing trained yet)."""
+    global STREAM_PREDICTOR
+    fp = _frame_predictor(force_load=True)
+    if fp is None:
+        return None
+    if STREAM_PREDICTOR is None:
+        STREAM_PREDICTOR = StreamPredictor(WORKER, fp)
+    STREAM_PREDICTOR.start()
+    return STREAM_PREDICTOR
 
 
 # ----------------------------------------------------------------------------
@@ -1128,8 +1833,11 @@ async def lifespan(_app):
     """Modern replacement for the @app.on_event("startup"/"shutdown") pair
     (FastAPI deprecated the decorator form). Same behavior: models preload
     on startup, the camera worker stops on shutdown."""
-    global WORKER, MAIN_LOOP
+    global WORKER, MAIN_LOOP, MAIN_LOOP_IS_MAIN
     MAIN_LOOP = asyncio.get_running_loop()      # inference target (main thread)
+    # the funnel only uses the loop when it runs on the process MAIN thread
+    # (torch on any other thread is the native SIGSEGV this build exhibits)
+    MAIN_LOOP_IS_MAIN = (threading.current_thread() is threading.main_thread())
     if FRAME_SOURCE == "browser":
         WORKER = CameraWorker(frame_source=BROWSER_FRAMES)
     else:
@@ -1221,6 +1929,14 @@ def set_mode(body: ModeBody):
         if mode != "SPELL":
             STATE.spelled_word = ""
             STATE.spell_letter = None
+        # a mode switch restarts the client's frame sequence: reset the seq
+        # gate so the next camera session is never mistaken for stale packets
+        STATE.latest_pred_seq = 0
+    # the sliding sequence buffers belong to ONE mode at a time: flush them
+    # (a half-filled BIM window must never leak into an ASL prediction)
+    if FRAME_PREDICTOR is not None:
+        with FRAME_PREDICTOR.lock:
+            FRAME_PREDICTOR.reset_buffers()
     return {"ok": True, "mode": mode}
 
 
@@ -1392,6 +2108,91 @@ def predict(body: PredictBody):
         _publish_landmarks(_landmarks_from_keypoints(body.keypoints))
     snap = _snapshot()
     snap.update({"ok": True, "seq": seq})
+    return JSONResponse(snap)
+
+
+# ----------------------------------------------------------------------------
+# POST /api/predict_frame: server-side Python MediaPipe Holistic pipeline
+# ----------------------------------------------------------------------------
+@app.post("/api/predict_frame")
+async def predict_frame(file: UploadFile = File(...), seq: int = Form(0)):
+    """One webcam JPEG frame (multipart/form-data) -> full recognition.
+
+    The browser captures 320x240 JPEGs from the local <video> and POSTs them
+    here (~12-15 FPS, inFlight-gated, monotonic seq). The server runs
+    demo.py's EXACT Python MediaPipe Holistic extraction (same landmarker,
+    same 258-keypoint layout: pose 33x4 + left hand 21x3 + right hand 21x3),
+    pushes the vector into the 30-frame sliding sequence buffer, and runs
+    PyTorch inference for the active mode (BIM | ASL | Spell).
+
+    ASYNC ON PURPOSE: torch on this Windows/Python build segfaults on any
+    non-main thread (an access violation inside ATen), so model inference
+    must run on the event-loop thread - which under uvicorn IS the process
+    main thread. A sync (def) endpoint would land on a threadpool thread and
+    crash the server.
+
+    Stale packets (seq below the newest already applied) are dropped: they
+    return ok=False and never touch the sliding sequence buffers. latest_seq
+    resets to 0 whenever the camera starts or POST /api/mode switches mode,
+    so a new session's frames are never mistaken for stale ones.
+    """
+    seq = int(seq or 0)
+    with STATE.lock:
+        if seq < STATE.latest_pred_seq:
+            return JSONResponse({"ok": False, "stale": True, "seq": seq,
+                                 "applied": STATE.latest_pred_seq})
+        STATE.latest_pred_seq = seq
+
+    predictor = _frame_predictor(force_load=True)
+    if predictor is None:
+        return JSONResponse({"ok": False, "seq": seq,
+                             "error": "models not available"}, status_code=503)
+
+    data = await file.read()
+    if not data:
+        return JSONResponse({"ok": False, "error": "empty frame",
+                             "seq": seq}, status_code=400)
+    result = predictor.feed(data)
+    if not result.get("ok"):
+        status = 400 if result.get("error") in ("undecodable JPEG",
+                                                "empty frame") else 503
+        return JSONResponse({**result, "seq": seq}, status_code=status)
+
+    # publish the live Top-1 (pre-threshold) for the HUD
+    with STATE.lock:
+        mode = STATE.mode
+        if result.get("raw_top_sign"):
+            STATE.current_sign = (result["raw_top_sign"],
+                                  result.get("raw_confidence", 0.0))
+        if mode != "SPELL" and result.get("glosses"):
+            STATE.glosses = list(result["glosses"])
+
+    done = result.get("sentence_done")
+    if done:
+        lang = "asl" if (mode == "ASL" and WORKER is not None
+                         and WORKER.asl_model is not None) else "bim"
+        threading.Thread(target=_run_translation, args=(done,),
+                         kwargs={"source_lang": lang}, daemon=True).start()
+
+    # full response contract: echoed seq + raw Top-1 + committed glosses +
+    # spelled word + Malay sentence + lightweight 2D overlay landmarks
+    snap = _snapshot()
+    snap.update({
+        "ok": True,
+        "seq": seq,
+        "mode": mode,
+        "current_sign": snap.get("current_sign"),
+        "confidence": (snap.get("current_sign") or {}).get("confidence", 0.0),
+        "raw_top_sign": result.get("raw_top_sign"),
+        "raw_confidence": result.get("raw_confidence", 0.0),
+        "glosses": result.get("glosses") or snap.get("glosses"),
+        "spelled_word": snap.get("spelled_word"),
+        "malay_sentence": snap.get("malay_sentence"),
+        "sentence_id": snap.get("sentence_id", 0),
+        "status": snap.get("status"),
+        "hands_present": result.get("hands_present", False),
+        "landmarks": result.get("landmarks"),
+    })
     return JSONResponse(snap)
 
 
@@ -1587,6 +2388,140 @@ def frame_source():
     return {"source": FRAME_SOURCE}
 
 
+# ----------------------------------------------------------------------------
+# WS /ws/stream: ultra-low-latency binary frame stream
+# ----------------------------------------------------------------------------
+@app.websocket("/ws/stream")
+async def ws_stream(ws: WebSocket):
+    """Binary JPEG frames in, compact JSON recognition payloads out.
+
+    The browser sends each captured frame as raw bytes (await
+    websocket.receive_bytes()); every frame is pushed into the 1-slot
+    latest-frame buffer of the dedicated StreamPredictor worker (newer
+    frames overwrite unread ones: zero backlog, tracking never trails).
+    The response for each frame is the compact JSON payload: 3-decimal
+    rounded normalized 2D landmarks (pose, left_hand, right_hand - face
+    points never serialized), current_sign, confidence, raw_top_sign,
+    raw_confidence, glosses, spelled_word, malay_sentence, status and
+    sentence_id.
+
+    Control: a TEXT message "latest" makes the server reply immediately
+    with the newest processed payload without feeding a frame (used by
+    tests and by clients that want a status refresh between frames).
+    """
+    await ws.accept()
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            data = msg.get("bytes")
+            text = msg.get("text")
+            if data:
+                predictor = _stream_predictor()
+                if predictor is None:
+                    await ws.send_text(_dumps_compact({
+                        "ok": False, "error": "models not available"}))
+                    continue
+                done_before = predictor.stats()["processed"]
+                predictor.submit(data)
+                # wait for the worker to finish ONE more frame (this one,
+                # or a newer one that overwrote it): the response always
+                # reflects the freshest state, never a backlog.
+                payload = await _await_stream_result(predictor, done_before)
+                await ws.send_text(_dumps_compact(_stream_payload(payload)))
+            elif text == "latest":
+                predictor = STREAM_PREDICTOR
+                payload = (predictor.latest_result() if predictor else None) \
+                    or {"ok": False, "error": "models not available"}
+                await ws.send_text(_dumps_compact(_stream_payload(payload)))
+    except Exception:
+        pass        # client vanished mid-frame; the worker self-heals
+    finally:
+        pass
+
+
+# Compact JSON encoder for the WS stream: no inter-field whitespace
+# (separators=(",", ":")) and no ASCII escaping (client JSON.parse handles
+# UTF-8). Precompiled once - json.JSONEncoder creation is not free at 60 Hz.
+_STREAM_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False,
+                                   check_circular=False).encode
+
+
+def _dumps_compact(payload):
+    """Serialize one WS /ws/stream payload with minimal bytes."""
+    return _STREAM_ENCODER(payload)
+
+
+def _stream_payload(result):
+    """FramePredictor response -> the compact WS /ws/stream JSON contract:
+    current_sign, confidence, raw_top_sign, raw_confidence, glosses,
+    spelled_word, malay_sentence, status, sentence_id + 3-decimal rounded
+    normalized 2D landmarks (pose / left_hand / right_hand only - unused
+    face points are never serialized, cutting the payload >80%).
+
+    Also applies the SAME state publication the HTTP endpoint performs
+    (live Top-1 -> STATE.current_sign, committed glosses -> STATE.glosses,
+    finished sentence -> background translation), so the WS stream drives
+    the HUD identically to POST /api/predict_frame."""
+    # publish live Top-1 + committed glosses (same contract as /api/predict_frame)
+    with STATE.lock:
+        mode = STATE.mode
+        if result.get("raw_top_sign"):
+            STATE.current_sign = (result["raw_top_sign"],
+                                  result.get("raw_confidence", 0.0))
+        if mode != "SPELL" and result.get("glosses"):
+            STATE.glosses = list(result["glosses"])
+    done = result.get("sentence_done")
+    if done:
+        lang = "asl" if (mode == "ASL" and WORKER is not None
+                         and WORKER.asl_model is not None) else "bim"
+        threading.Thread(target=_run_translation, args=(done,),
+                         kwargs={"source_lang": lang}, daemon=True).start()
+
+    snap = _snapshot()
+    raw_top = result.get("raw_top_sign")
+    if raw_top is None and snap.get("mode") == "SPELL":
+        letter = snap.get("spell_letter") or {}
+        raw_top = letter.get("letter")
+    return {
+        "ok": result.get("ok", True),
+        "mode": snap.get("mode"),
+        "current_sign": snap.get("current_sign"),
+        "confidence": (snap.get("current_sign") or {}).get("confidence", 0.0),
+        "raw_top_sign": raw_top,
+        "raw_confidence": result.get("raw_confidence", 0.0),
+        "glosses": result.get("glosses") or snap.get("glosses"),
+        "spelled_word": snap.get("spelled_word"),
+        "malay_sentence": snap.get("malay_sentence"),
+        "status": snap.get("status"),
+        "sentence_id": snap.get("sentence_id", 0),
+        "hands_present": result.get("hands_present", False),
+        "landmarks": result.get("landmarks"),
+    }
+
+
+async def _await_stream_result(predictor, done_before, timeout=5.0):
+    """Wait until the worker has fully processed one more frame (the
+    submitted one, or a newer one that overwrote it), EVENT-DRIVEN: the
+    worker signals an asyncio.Event via call_soon_threadsafe the moment a
+    result lands, so the endpoint wakes with zero polling latency. On
+    timeout degrade to the newest available result so the WS loop never
+    stalls the client."""
+    ev = predictor.bind_result_event(asyncio.get_running_loop())
+    ev.set()          # already-processed results must not block the wait
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predictor.stats()["processed"] > done_before:
+            return predictor.latest_result()
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=max(0.0, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            break
+        ev.clear()
+    return predictor.latest_result() or {"ok": False, "error": "no result"}
+
+
 @app.get("/api/state")
 def state():
     snap = _snapshot()
@@ -1602,15 +2537,34 @@ def state():
 # Both are idempotent and never spawn overlapping worker threads - the state
 # machine in CameraWorker serializes rapid toggle sequences.
 @app.post("/api/start")
-def start_camera():
+def start_camera(source: str = ""):
     if WORKER is None:
         return JSONResponse({"ok": False, "error": "worker not initialized"},
                             status_code=500)
+    if source.lower() == "browser":
+        if WORKER.model is None:
+            return {"ok": False, "error": "model not loaded",
+                    "camera_state": "STOPPED", "session_id": WORKER.session_id}
+        with STATE.lock:
+            if STATE.status in ("idle", "ready"):
+                STATE.status = "detecting"
+            STATE.latest_pred_seq = 0
+        if FRAME_PREDICTOR is not None:
+            with FRAME_PREDICTOR.lock:
+                FRAME_PREDICTOR.reset_buffers()
+        return {"ok": True, "camera_state": "RUNNING",
+                "session_id": WORKER.session_id}
     result = WORKER.start()
     if result.get("ok"):
         with STATE.lock:
             if WORKER.is_running() and STATE.status in ("idle", "ready"):
                 STATE.status = "detecting"
+            # a fresh camera session restarts the client's frame sequence:
+            # reset the seq gate so early frames are never dropped as stale
+            STATE.latest_pred_seq = 0
+        if FRAME_PREDICTOR is not None:
+            with FRAME_PREDICTOR.lock:
+                FRAME_PREDICTOR.reset_buffers()
     return result
 
 
@@ -1765,15 +2719,6 @@ _PLACEHOLDER_JPEG = _make_placeholder_jpeg()
 # back to the SPA index so React Router handles client-side deep links.
 app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
 
-# MediaPipe runtime assets (.wasm glue + .task models) served from
-# frontend/dist/mediapipe. html=True would 404 on directory requests only;
-# missing files still raise 404 via the exception handler below (which
-# returns JSON, never the SPA shell, for static asset extensions).
-_MEDIAPIPE_DIR = DIST / "mediapipe"
-if _MEDIAPIPE_DIR.is_dir():
-    app.mount("/mediapipe", StaticFiles(directory=_MEDIAPIPE_DIR, html=False),
-              name="mediapipe")
-
 
 # Static asset extensions that must NEVER fall back to the SPA shell: a
 # missing model/wasm/bundle request returning index.html makes the browser
@@ -1790,7 +2735,7 @@ async def _spa_fallback(request, exc):
     EXCEPT static asset extensions (missing .wasm/.task/.js/...), which get
     a plain 404 so clients see a real miss instead of HTML-as-binary."""
     path = request.url.path
-    if path.startswith(("/api/", "/assets/", "/mediapipe/", "/video_feed")):
+    if path.startswith(("/api/", "/assets/", "/video_feed")):
         return JSONResponse({"detail": "Not Found"}, status_code=404)
     if any(path.endswith(ext) for ext in _STATIC_ASSET_EXTS):
         return JSONResponse({"detail": "Not Found"}, status_code=404)

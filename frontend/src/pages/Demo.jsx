@@ -4,7 +4,6 @@ import WordHud from "../components/WordHud";
 import HandIllustration from "../components/HandIllustration";
 import useLiveState from "../hooks/useLiveState";
 import useBrowserCamera from "../hooks/useBrowserCamera";
-import useMediaPipeTracker from "../hooks/useMediaPipeTracker";
 
 const STATUS_TEXT = {
   idle: "Kamera sedia — tekan Launch Kamera",
@@ -72,11 +71,6 @@ async function speak(text) {
   }
 }
 
-// ---- local (desktop) mode preview -----------------------------------------
-// Local mode: the server's OWN webcam runs the recognition pipeline, and the
-// page renders a browser preview of the same camera directly (mirrored) on
-// the shared videoRef so the MediaPipe tracker + overlay work identically.
-
 export default function Demo() {
   const [camActive, setCamActive] = useState(false);   // <video> mounted?
   const [isToggling, setIsToggling] = useState(false); // start/stop in flight
@@ -84,7 +78,6 @@ export default function Demo() {
   const [flash, setFlash] = useState("");
   const [chat, setChat] = useState([]);           // {kind, label, text}
   const [input, setInput] = useState("");
-  const [frameSource, setFrameSource] = useState("local");   // local | browser
   const lastSpokenId = useRef(0);
   const lastSentence = useRef("");
   const stopRequested = useRef(false);            // user asked for OFF: no retries
@@ -93,9 +86,24 @@ export default function Demo() {
 
   const live = useLiveState(true);
   const flashTimer = useRef(null);
-  const browserCam = useBrowserCamera(false);     // local webcam + /api/predict loop
   const overlayCanvasRef = useRef(null);          // transparent landmark overlay
   const rafOverlayRef = useRef(null);             // overlay rAF handle
+  const landmarksRef = useRef(null);              // latest server landmarks snapshot
+  const prevLmRef = useRef(null);                 // previous snapshot (lerp source)
+  const dispLmRef = useRef(null);                 // displayed (interpolated) landmarks
+  const handlePrediction = useCallback((pred) => {
+    if (pred && pred.landmarks) {
+      // keep the previous snapshot for the 60 FPS lerp: the overlay glides
+      // toward each new server frame instead of snapping to it
+      prevLmRef.current = dispLmRef.current || pred.landmarks;
+      landmarksRef.current = pred.landmarks;
+    } else if (pred && pred.transient !== true) {
+      prevLmRef.current = null;
+      landmarksRef.current = null;
+      dispLmRef.current = null;
+    }
+  }, []);
+  const browserCam = useBrowserCamera(false, handlePrediction);     // local webcam + WS /ws/stream loop
 
   const flashStatus = useCallback((text) => {
     setFlash(text);
@@ -106,20 +114,12 @@ export default function Demo() {
   // stop any TTS audio when leaving the page
   useEffect(() => () => stopAudio(), []);
 
-  // ask the server which frame source it expects (local webcam vs browser
-  // stream) - deployed instances run in browser mode.
-  useEffect(() => {
-    fetch("/api/source")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((s) => { if (s && s.source) setFrameSource(s.source); })
-      .catch(() => {});
-  }, []);
-
   // ---- camera lifecycle -------------------------------------------------
   // The VISIBLE feed is the local <video> itself (no server round-trip, so
   // the picture can never flicker or jump against a delayed cloud stream).
-  // POST /api/start only arms the server-side recognition pipeline; frames
-  // for inference go via useBrowserCamera's /api/predict loop.
+  // Inference runs fully server-side: useBrowserCamera captures 640px-wide JPEG
+  // frames and POSTs them to /api/predict_frame, where the original Python
+  // MediaPipe Holistic pipeline extracts the exact training keypoints.
   // isToggling + a 400ms cooldown make overlapping requests impossible.
   const startCamera = useCallback(async () => {
     if (toggleInFlight.current) return;           // overlap guard (precise)
@@ -127,13 +127,9 @@ export default function Demo() {
     setIsToggling(true);
     stopRequested.current = false;
     try {
-      if (frameSource === "browser") {
-        // cloud mode: the browser captures its own webcam (local display +
-        // /api/predict inference loop) and arms the server worker.
-        browserCam.start();
-      }
-      const r = await post("/api/start");
+      const r = await post("/api/start?source=browser");
       if (r && r.ok) {
+        browserCam.start();
         setCamActive(true);
         flashStatus("Kamera dimulakan 🎥");
       } else {
@@ -145,7 +141,7 @@ export default function Demo() {
       clearTimeout(toggleCooldown.current);
       toggleCooldown.current = setTimeout(() => setIsToggling(false), 400);
     }
-  }, [frameSource, browserCam, flashStatus]);
+  }, [browserCam, flashStatus]);
 
   const stopCamera = useCallback(async () => {
     if (toggleInFlight.current && !stopRequested.current) return;
@@ -154,70 +150,21 @@ export default function Demo() {
     stopRequested.current = true;           // we WANT off: no auto-retries
     try {
       setCamActive(false);                  // unmount local <video> FIRST
-      if (frameSource === "browser") browserCam.stop();
+      browserCam.stop();
       await post("/api/camera/stop");
     } finally {
       toggleInFlight.current = false;
       clearTimeout(toggleCooldown.current);
       toggleCooldown.current = setTimeout(() => setIsToggling(false), 400);
     }
-  }, [frameSource, browserCam]);
+  }, [browserCam]);
 
-  const effectiveActive = frameSource === "browser"
-    ? camActive && browserCam.status === "live"
-    : camActive;
-
-  // Browser-side MediaPipe HandLandmarker + PoseLandmarker: 21 nodes per
-  // hand + pose, drawn on the overlay in real time (and fed to
-  // /api/predict_keypoints as the 258-float keypoint vector in browser
-  // mode). Tracks in BOTH modes so the local-mode preview also shows the
-  // skeleton overlay. Spell mode skips the pose landmarker entirely.
-  const tracker = useMediaPipeTracker(browserCam.videoRef, effectiveActive, mode);
-  // publish the tracker's latest keypoints to the prediction request loop
-  useEffect(() => {
-    browserCam.setKeypoints(tracker.status === "ready" ? tracker.latest : null);
-  }, [tracker.status, tracker.latest, browserCam]);
-
-  // local-mode preview: while the camera is active, mirror the machine's own
-  // webcam onto the shared <video> (browser mode gets its stream from
-  // browserCam.start() instead - this effect must not fight it).
-  const previewStreamRef = useRef(null);
-  useEffect(() => {
-    if (frameSource === "browser" || !effectiveActive) return undefined;
-    let cancelled = false;
-    (async () => {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 }, facingMode: "user" },
-          audio: false,
-        });
-        if (cancelled) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        previewStreamRef.current = stream;
-        const v = browserCam.videoRef.current;
-        if (v) {
-          v.srcObject = stream;
-          v.play().catch(() => {});
-        }
-      } catch { /* camera unavailable - the illustration stays visible */ }
-    })();
-    return () => {
-      cancelled = true;
-      const stream = previewStreamRef.current;
-      if (stream) {
-        stream.getTracks().forEach((t) => t.stop());
-        previewStreamRef.current = null;
-      }
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [frameSource, effectiveActive, browserCam.videoRef]);
+  const effectiveActive = camActive && browserCam.status === "live";
 
   // auto-start when entering /demo; stop when navigating away (cleanup +
   // pagehide beacon for hard navigation/close).
   useEffect(() => {
-    if (frameSource) startCamera();
+    startCamera();
     const onLeave = () => {
       try { navigator.sendBeacon("/api/camera/stop"); } catch { /* best effort */ }
     };
@@ -231,7 +178,7 @@ export default function Demo() {
       stopCamera();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [frameSource]);
+  }, []);
 
   // ---- auto-speak new sentences + chat bubble ----------------------------
   useEffect(() => {
@@ -270,6 +217,7 @@ export default function Demo() {
     await post("/api/clear");
     lastSentence.current = "";
     setChat([]);
+    landmarksRef.current = null;
     flashStatus("Dibersihkan ✨");
   };
 
@@ -325,21 +273,15 @@ export default function Demo() {
   const statusLabel = flash || STATUS_TEXT[live.status] || STATUS_TEXT.idle;
   const currentSign = live.current_sign;
 
-  // live Top-1 + buffer fill from the keypoint prediction loop (raw model
-  // output BEFORE thresholds): shows the recognition working in real time
-  const pred = browserCam.prediction;
-  const rawTop = pred && pred.raw_top_sign ? {
-    sign: pred.raw_top_sign,
-    conf: pred.raw_confidence,
-    fill: pred.buffer_fill,
-  } : null;
-
-  // ---- skeleton overlay canvas -------------------------------------------
-  // Every animation frame, the overlay canvas bitmap is synced to the
-  // <video>'s intrinsic size (canvas.width = video.videoWidth) and the
-  // browser-side MediaPipe landmarks (normalized coords) are drawn mirrored
-  // (scaleX(-1), i.e. x -> 1-x) so nodes sit 1:1 on the user's fingers in
-  // the mirrored preview.
+  // ---- skeleton overlay canvas (60 FPS rAF + lerp smoothing) -------------
+  // The overlay runs in its own requestAnimationFrame loop: every display
+  // frame, the drawn landmarks are LINEARLY INTERPOLATED (lerp factor 0.65)
+  // toward the latest server snapshot, so the skeleton glides at a fluid
+  // 60 FPS even though recognition updates at the pipeline's real rate.
+  // Landmark points arrive from WS /ws/stream (3-decimal normalized 2D
+  // coords, extracted server-side by the original Python MediaPipe Holistic
+  // pipeline - no ML runs in the browser) and are drawn mirrored (x -> 1-x)
+  // so the nodes sit 1:1 on the user's fingers in the mirrored preview.
   useEffect(() => {
     if (!effectiveActive) return undefined;
     const canvas = overlayCanvasRef.current;
@@ -355,7 +297,74 @@ export default function Demo() {
       [9, 13], [13, 14], [14, 15], [15, 16],
       [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
     ];
+    // MediaPipe pose skeleton topology (subset of POSE_LANDMARKS, like
+    // demo.py draws: torso, arms, head) - the teal constellation is always
+    // visible on the body so tracking is obvious even before hands appear
+    const POSE_CONNECTIONS = [
+      [11, 12],                          // shoulders
+      [11, 23], [12, 24],                // torso
+      [23, 24],                          // hips
+      [11, 13], [13, 15], [12, 14], [14, 16],   // arms
+      [15, 17], [16, 18], [17, 19], [18, 20],   // wrists to hands
+      [19, 21], [20, 22], [9, 10],       // face sides + ears
+      [1, 2], [0, 1], [0, 2], [0, 3], [0, 4], [0, 5], [0, 6],   // head fan
+    ];
     const handColor = "rgba(250, 204, 21, 0.95)";
+    const poseColor = "rgba(45, 212, 191, 0.85)";
+    // TIME-BASED smoothing: 0.65 of the remaining distance closed per 60 Hz
+    // display frame, so the glide speed is identical on 60 / 120 / 144 Hz
+    // screens (a fixed per-frame factor would run 2x faster at 120 Hz).
+    const LERP_60 = 0.65;
+    const FRAME_60_MS = 1000 / 60;
+    const pointX = (point) => Array.isArray(point) ? point[0] : point && point.x;
+    const pointY = (point) => Array.isArray(point) ? point[1] : point && point.y;
+    const isValidPoint = (point) => point &&
+      Number.isFinite(pointX(point)) && Number.isFinite(pointY(point));
+
+    // lerp two point lists (previous displayed -> latest server snapshot),
+    // scaled by the actual display-frame dt; lists of different length
+    // (hand appeared/disappeared) snap to the new
+    const lerpPts = (from, to, dtMs) => {
+      if (!to || !to.length) return to || [];
+      if (!from || from.length !== to.length) return to;
+      const t = 1 - Math.pow(1 - LERP_60, dtMs / FRAME_60_MS);   // frame-rate independent
+      return to.map((p, i) => [
+        from[i][0] + (p[0] - from[i][0]) * t,
+        from[i][1] + (p[1] - from[i][1]) * t,
+      ]);
+    };
+    const lerpLm = (from, to, dtMs) => {
+      if (!from || !to) return to;
+      return {
+        pose: lerpPts(from.pose, to.pose, dtMs),
+        left_hand: lerpPts(from.left_hand || from.leftHand, to.left_hand || to.leftHand, dtMs),
+        right_hand: lerpPts(from.right_hand || from.rightHand, to.right_hand || to.rightHand, dtMs),
+      };
+    };
+
+    const drawPose = (pts) => {
+      if (!pts || pts.length < 25) return;
+      // skeleton lines
+      ctx.strokeStyle = poseColor;
+      ctx.lineWidth = 2;
+      for (const [a, b] of POSE_CONNECTIONS) {
+        const pa = pts[a];
+        const pb = pts[b];
+        if (!isValidPoint(pa) || !isValidPoint(pb)) continue;
+        ctx.beginPath();
+        ctx.moveTo((1 - pointX(pa)) * canvas.width, pointY(pa) * canvas.height);
+        ctx.lineTo((1 - pointX(pb)) * canvas.width, pointY(pb) * canvas.height);
+        ctx.stroke();
+      }
+      // node for every landmark (all 33)
+      ctx.fillStyle = poseColor;
+      for (const p of pts) {
+        if (!isValidPoint(p)) continue;
+        ctx.beginPath();
+        ctx.arc((1 - pointX(p)) * canvas.width, pointY(p) * canvas.height, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    };
 
     const drawHand = (pts) => {
       if (!pts || pts.length < 21) return;
@@ -364,23 +373,28 @@ export default function Demo() {
       for (const [a, b] of HAND_CONNECTIONS) {
         const pa = pts[a];
         const pb = pts[b];
-        if (!pa || !pb) continue;
+        if (!isValidPoint(pa) || !isValidPoint(pb)) continue;
         ctx.beginPath();
-        ctx.moveTo((1 - pa.x) * canvas.width, pa.y * canvas.height);
-        ctx.lineTo((1 - pb.x) * canvas.width, pb.y * canvas.height);
+        ctx.moveTo((1 - pointX(pa)) * canvas.width, pointY(pa) * canvas.height);
+        ctx.lineTo((1 - pointX(pb)) * canvas.width, pointY(pb) * canvas.height);
         ctx.stroke();
       }
       // bright circular node for EVERY landmark (all 21)
       ctx.fillStyle = handColor;
       for (const p of pts) {
+        if (!isValidPoint(p)) continue;
         ctx.beginPath();
-        ctx.arc((1 - p.x) * canvas.width, p.y * canvas.height, 4, 0, Math.PI * 2);
+        ctx.arc((1 - pointX(p)) * canvas.width, pointY(p) * canvas.height, 4, 0, Math.PI * 2);
         ctx.fill();
       }
     };
 
+    let lastDrawAt = performance.now();
     const draw = () => {
       rafOverlayRef.current = requestAnimationFrame(draw);
+      const now = performance.now();
+      const dtMs = now - lastDrawAt;
+      lastDrawAt = now;
       // sync the pixel buffer to the video's intrinsic size EVERY frame:
       // a stale 300x150 default buffer stretches/misplaces landmarks
       if (video.videoWidth && (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight)) {
@@ -388,29 +402,31 @@ export default function Demo() {
         canvas.height = video.videoHeight;
       }
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      // read the tracker's LATEST landmarks from its ref (no re-render churn)
-      const lm = tracker.latest.current.landmarks;
-      if (!lm) return;
-      // pose: faint constellation dots (teal)
-      ctx.fillStyle = "rgba(45, 212, 191, 0.85)";
-      if (lm.pose) {
-        for (const p of lm.pose) {
-          ctx.beginPath();
-          ctx.arc((1 - p.x) * canvas.width, p.y * canvas.height, 2.5, 0, Math.PI * 2);
-          ctx.fill();
-        }
+      // smooth 60 FPS glide: blend the displayed landmarks toward the
+      // latest server snapshot (read from the ref, no re-render churn).
+      // dtMs-scaled lerp keeps the glide locked to 60 FPS-equivalent speed
+      // on any display refresh rate.
+      const lm = landmarksRef.current;
+      if (!lm) {
+        dispLmRef.current = null;
+        return;
       }
-      drawHand(lm.leftHand);
-      drawHand(lm.rightHand);
+      const prev = dispLmRef.current;
+      dispLmRef.current = prev ? lerpLm(prev, lm, dtMs) : lm;
+      const shown = dispLmRef.current;
+      drawPose(shown.pose);
+      drawHand(shown.left_hand || shown.leftHand);
+      drawHand(shown.right_hand || shown.rightHand);
     };
     draw();
     return () => {
       if (rafOverlayRef.current) cancelAnimationFrame(rafOverlayRef.current);
       rafOverlayRef.current = null;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+      dispLmRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [frameSource, effectiveActive, browserCam.videoRef, tracker.latest]);
+  }, [effectiveActive, browserCam.videoRef]);
 
   return (
     <section className="w-full py-6 lg:py-10 relative">
@@ -504,11 +520,11 @@ export default function Demo() {
               >
                 {/* Local webcam rendered DIRECTLY (single element, mirrored):
                     zero server round-trip for video pixels, so the picture
-                    can never flicker against a delayed cloud MJPEG echo.
-                    The transparent canvas overlay on top draws the browser-
-                    side MediaPipe skeleton landmarks. Both frame-source
-                    modes drive the SAME video element so the tracker +
-                    overlay always follow the visible feed. */}
+                    can never flicker against a delayed cloud echo. All
+                    landmark detection runs in the ORIGINAL Python MediaPipe
+                    Holistic pipeline on the server (POST /api/predict_frame);
+                    the transparent canvas overlay on top just draws the
+                    lightweight 2D points that endpoint returns. */}
                 <video
                   ref={browserCam.videoRef}
                   autoPlay
@@ -528,6 +544,7 @@ export default function Demo() {
                     inset: 0,
                     width: "100%",
                     height: "100%",
+                    objectFit: "cover",
                     pointerEvents: "none",
                     zIndex: 2,
                   }}
@@ -543,55 +560,7 @@ export default function Demo() {
                   spelledWord={mode === "Spell" ? live.spelled_word : ""}
                 />
 
-                {/* MediaPipe tracker status pill — transparent tracking state */}
-                {effectiveActive && (
-                  <div
-                    className="absolute top-3 left-3 z-30 px-3 py-1.5 rounded-full font-label-sm font-bold pointer-events-none flex items-center gap-1.5"
-                    style={{
-                      background: "rgba(5,8,24,0.85)",
-                      border: `1px solid ${tracker.status === "error" ? "rgba(248,113,113,0.7)" : "rgba(34,211,238,0.5)"}`,
-                      color: tracker.status === "error" ? "#f87171" : "#2dd4bf",
-                    }}
-                  >
-                    <span
-                      className="inline-block w-2 h-2 rounded-full"
-                      style={{
-                        background: tracker.status === "ready" ? "#2dd4bf"
-                          : tracker.status === "error" ? "#f87171" : "#facc15",
-                        boxShadow: tracker.status === "ready" ? "0 0 6px rgba(45,212,191,0.9)" : "none",
-                      }}
-                    />
-                    {tracker.status === "loading" && "Loading MediaPipe..."}
-                    {tracker.status === "ready" && `Tracking Ready • Hands: ${tracker.handCount}`}
-                    {tracker.status === "error" && (tracker.error || "MediaPipe failed to load")}
-                    {tracker.status === "idle" && "Camera idle"}
-                  </div>
-                )}
-
-                {/* Live Top-1 prediction HUD — raw model output + buffer
-                    fill, rendered live so recognition is verifiable
-                    end-to-end even before a word commits into glosses. */}
-                {effectiveActive && rawTop && (
-                  <div
-                    className="absolute bottom-3 left-3 z-30 px-3 py-1.5 rounded-full font-label-sm font-bold pointer-events-none flex items-center gap-2"
-                    style={{
-                      background: "rgba(5,8,24,0.85)",
-                      border: "1px solid rgba(250,204,21,0.5)",
-                      color: "#facc15",
-                    }}
-                  >
-                    <span className="material-symbols-outlined" style={{ fontSize: 14 }}>visibility</span>
-                    Reading: {rawTop.sign} ({Math.round((rawTop.conf || 0) * 100)}%)
-                    <span
-                      className="px-2 py-0.5 rounded-full font-label-sm font-bold"
-                      style={{ background: "rgba(45,212,191,0.2)", border: "1px solid rgba(45,212,191,0.45)", color: "#2dd4bf" }}
-                    >
-                      {rawTop.fill}
-                    </span>
-                  </div>
-                )}
-
-                {frameSource === "browser" && browserCam.status === "error" && (
+                {browserCam.status === "error" && (
                   <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-2 px-6 text-center" style={{ background: "rgba(5,8,24,0.85)" }}>
                     <span className="material-symbols-outlined" style={{ color: "#facc15", fontSize: 32 }}>videocam_off</span>
                     <p className="font-body-md text-on-surface">Camera access was denied or is unavailable.</p>
@@ -606,6 +575,22 @@ export default function Demo() {
                   <span className="w-1 h-4 rounded-full" style={{ background: "#22d3ee" }} />
                   <span className="w-1 h-2 rounded-full" style={{ background: "#2dd4bf" }} />
                 </div>
+
+                {/* live latency/FPS readout — verified in real time */}
+                {effectiveActive && browserCam.perf && (
+                  <div
+                    className="absolute top-3 left-3 z-10 font-label-sm font-bold pointer-events-none"
+                    style={{
+                      color: "rgba(45,212,191,0.9)",
+                      background: "rgba(5,8,24,0.55)",
+                      borderRadius: 999,
+                      padding: "0.25rem 0.6rem",
+                      letterSpacing: "0.02em",
+                    }}
+                  >
+                    ~{browserCam.perf.fps} FPS • {browserCam.perf.latencyMs} ms
+                  </div>
+                )}
               </div>
             </div>
 
@@ -651,7 +636,7 @@ export default function Demo() {
                 Glosses will appear here as signs are recognised...
               </p>
             )}
-            <div className="flex flex-wrap gap-3 mt-4">
+            <div className="flex flex-wrap items-center gap-3 mt-4">
               {mode === "Spell" && (
                 <button type="button" onClick={handleCommitWord} className="ik-chip-btn" style={{ padding: "0.375rem 0.875rem" }}>
                   <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#2dd4bf" }}>done_all</span>

@@ -61,7 +61,7 @@ easy to separate once wrist-normalized.
 | `frontend/src/pages/` | Routed pages: `Home` (`/`), `HowItWorks`, `Features`, `Community`, `Mission`, `Demo` (`/demo`) |
 | `frontend/src/styles/theme.css` | Global design system: navy `#070B1E`/`#080d24` cosmos, glass cards, gold `#facc15` + cyan `#22d3ee` accents, starlight animations |
 | `frontend/src/components/WordHud.jsx` | Glassmorphic live overlay on the camera feed (gloss/letter + confidence + mode) |
-| `tests/` | 179 pytest tests (unit + end-to-end smoke + web API/SPA/TTS contract) |
+| `tests/` | 203 pytest tests (unit + end-to-end smoke + web API/SPA/TTS/frame-pipeline contract) |
 | `out/best.pt` | Trained BIM model (~4 MB, tracked in git) |
 | `out/labels.json` | BIM class list + preprocessing constants (must match `best.pt`) |
 | `out/asl_best.pt`, `out/asl_labels.json` | ASL word model (~4 MB) + labels with calibrated `conf_min` |
@@ -184,18 +184,24 @@ venv/Scripts/python -m pytest tests/
 
 The live app is deployed at
 **https://isyaratku-production.up.railway.app** — the visitor's own webcam
-does the recognition: the browser captures frames with `getUserMedia` and
-posts them to `POST /api/predict` (or streams over the `/ws/frames`
-WebSocket), and the server runs the same MediaPipe + SignNet + ILMU pipeline
-on them. All three modes (BIM | ASL | Spell) and the neural Malay TTS
-endpoint work in cloud mode exactly as locally.
+does the recognition: the browser shows a zero-lag local `<video>` preview
+and captures downscaled 320×240 JPEG frames with `getUserMedia` + an
+offscreen canvas, posting them to `POST /api/predict_frame`
+(multipart/form-data, ~12–15 FPS, in-flight-gated with a monotonic `seq`).
+The server runs the ORIGINAL Python MediaPipe Holistic pipeline (demo.py's
+exact 258-keypoint extraction) + SignNet + ILMU translation on them, and
+returns lightweight 2D landmark points that the browser draws on a
+transparent overlay canvas — no ML runs in JavaScript. All three modes
+(BIM | ASL | Spell) and the neural Malay TTS endpoint work in cloud mode
+exactly as locally.
 
 - `Dockerfile` builds the whole stack (node stage compiles the React
   frontend; python stage serves FastAPI with `libgl1`/`libegl1`/`libgles2`
   for MediaPipe's native GL dependencies and CPU-only torch).
 - `ISYARATKU_FRAME_SOURCE=browser` switches the server from its local webcam
-  to the WebSocket frame stream; `/api/source` tells the frontend which mode
-  to use. Unset (or `local`) keeps the desktop-webcam behavior.
+  to the browser frame stream (`/api/predict_frame`); `/api/source` tells the
+  frontend which mode to use. Unset (or `local`) keeps the desktop-webcam
+  behavior.
 - Service variables on Railway: `ISYARATKU_FRAME_SOURCE=browser`,
   `ILMU_API_KEY`, `ILMU_MODEL`. **Set them with the Railway dashboard or
   `railway variable set KEY=value`** — when setting from a Windows CRLF

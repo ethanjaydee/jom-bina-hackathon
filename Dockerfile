@@ -1,7 +1,7 @@
 # IsyaratKu cloud deployment image (Railway / any Docker host).
 # Multi-stage: node builds the React frontend, python serves the FastAPI app
 # + MediaPipe + SignNet inference. Browser mode (ISYARATKU_FRAME_SOURCE=
-# browser) reads frames from the visitor's webcam via WebSocket.
+# browser) reads JPEG frames from the visitor's webcam via /api/predict_frame.
 
 # ---- stage 1: build the React frontend ------------------------------------
 FROM node:20-slim AS frontend

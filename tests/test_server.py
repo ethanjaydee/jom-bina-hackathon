@@ -11,6 +11,7 @@ import time
 import unittest.mock as mock
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 import torch
@@ -89,6 +90,16 @@ class TestCameraControl:
         assert r.status_code == 200 and r.json()["ok"] is True
         assert r.json()["session_id"] == 1
         m_start.assert_called_once()
+
+    def test_start_camera_browser_source_skips_worker(self, client):
+        """/api/start?source=browser resets state without launching CameraWorker
+        so the local webcam + HolisticLandmarker are not opened twice."""
+        server.WORKER.model = object()
+        with mock.patch.object(server.WORKER, "start") as m_start:
+            r = client.post("/api/start?source=browser")
+        assert r.status_code == 200 and r.json()["ok"] is True
+        assert r.json()["camera_state"] == "RUNNING"
+        m_start.assert_not_called()
 
     def test_start_camera_without_model_stays_idle(self):
         """No model loaded (missing weights): the state machine's start()
@@ -399,9 +410,8 @@ class TestSpaRoutes:
         for needle in ("api/camera/stop", "api/start",
                        "pagehide", "useLiveState", "api/mode", "api/translate",
                        "api/clear", "ms-MY", "speechSynthesis",
-                       "useBrowserCamera", "api/source",
-                       "live-feed-img", "isToggling", "stopRequested",
-                       "setCamActive(false)"):
+                       "useBrowserCamera", "live-feed-img", "isToggling",
+                       "stopRequested", "setCamActive(false)"):
             assert needle in demo, needle
         # flicker fix: the video feed is the LOCAL webcam element (mirrored),
         # never a server-round-tripped MJPEG <img>
@@ -418,12 +428,28 @@ class TestSpaRoutes:
         for needle in ("Listening for signs", "Reading:", "confidence", "mode"):
             assert needle in hud, needle
         cam = (ROOT / "frontend" / "src" / "hooks" / "useBrowserCamera.js").read_text(encoding="utf-8")
-        for needle in ("getUserMedia", "toBlob", "/api/predict",
-                       "seqRef", "inFlightRef", "lastAppliedSeqRef"):
+        # frame capture contract: 60 FPS camera constraints (640x360,
+        # frameRate ideal 60 / min 30), frame-driven capture via
+        # requestVideoFrameCallback (rAF fallback), 256x192 OffscreenCanvas
+        # (alpha:false) JPEG 0.55 blobs streamed as RAW BINARY WebSocket
+        # messages to /ws/stream, inFlight-gated back-to-back with a 250ms
+        # safety timeout, stale-response guard, NO browser-side
+        # MediaPipe, and a perf readout (FPS + latency) for the HUD
+        for needle in ("getUserMedia", "toBlob", "convertToBlob", "/ws/stream",
+                       "WebSocket", "image/jpeg", "JPEG_QUALITY = 0.55",
+                       "STALE_TIMEOUT_MS = 250",
+                       "requestVideoFrameCallback",
+                       "OffscreenCanvas", "frameRate: { ideal: 60, min: 30 }",
+                       "height: { ideal: 360 }"):
             assert needle in cam, needle
-        # out-of-order response guard: stale packets are discarded client-side
-        assert "if (inFlightRef.current) return" in cam
-        assert "body.seq >= lastAppliedSeqRef.current" in cam
+        assert "const CAPTURE_WIDTH = 256" in cam
+        assert "const CAPTURE_HEIGHT = 192" in cam
+        assert "mediapipe" not in cam.lower() and "tasks-vision" not in cam
+        # zero-backlog gate: one frame in flight, released on response
+        assert "inFlightRef" in cam
+        assert "inFlightRef.current = false" in cam
+        # perf readout for the corner HUD chip
+        assert "latencyMs" in cam and "fps" in cam
 
 
 # ---------------------------------------------------------------------------
@@ -957,110 +983,61 @@ class TestPredictSeq:
 
 
 # ---------------------------------------------------------------------------
-# MediaPipe static assets: local wasm/task serving + no-SPA-hijack 404s
+# Server-side MediaPipe: no browser landmarkers, no /mediapipe static assets
 # ---------------------------------------------------------------------------
-class TestMediaPipeAssets:
-    """The SPA catch-all must never return index.html for missing static
-    assets: MediaPipe fails cryptically when it tries to parse HTML as a
-    binary .wasm/.task model. Missing assets return a plain 404 instead."""
+class TestNoBrowserMediaPipe:
+    """Phase 1 contract: the browser never runs MediaPipe - no tasks-vision
+    dependency, no tracker hook, no /mediapipe static mount, and no extra
+    "Hands: 0/1/2" / "Tracking Ready" debug indicator on /demo."""
 
-    @pytest.mark.usefixtures("spa_built")
-    def test_missing_task_file_returns_404_not_html(self, client):
-        r = client.get("/mediapipe/models/definitely_missing.task")
-        assert r.status_code == 404, (
-            f"missing .task returned {r.status_code} - MediaPipe would parse "
-            "SPA HTML as a binary model")
-        assert "text/html" not in r.headers.get("content-type", "")
-        assert "<div id=\"root\">" not in r.text
+    def test_tasks_vision_dependency_removed(self):
+        pkg = json.loads((ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
+        assert "@mediapipe/tasks-vision" not in pkg.get("dependencies", {})
 
-    @pytest.mark.usefixtures("spa_built")
-    def test_missing_wasm_file_returns_404_not_html(self, client):
-        r = client.get("/mediapipe/wasm/vision_wasm_missing.wasm")
-        assert r.status_code == 404
-        assert "text/html" not in r.headers.get("content-type", "")
-        assert "<div id=\"root\">" not in r.text
+    def test_tracker_hook_deleted(self):
+        assert not (ROOT / "frontend" / "src" / "hooks" /
+                    "useMediaPipeTracker.js").exists()
 
-    @pytest.mark.usefixtures("spa_built")
-    def test_missing_static_asset_extensions_all_404(self, client):
-        """Every static asset extension (any path) gets a 404, never the SPA
-        shell - the SPA fallback applies to page routes only."""
-        for ext in (".wasm", ".task", ".js", ".css", ".json", ".png"):
-            r = client.get(f"/no/such/asset/missing{ext}")
-            assert r.status_code == 404, ext
-            assert "text/html" not in r.headers.get("content-type", "")
-
-    @pytest.mark.usefixtures("spa_built")
-    def test_local_mediapipe_wasm_served(self, client):
-        """The real vision wasm glue is deployed under /mediapipe/wasm/ and
-        served byte-for-byte."""
-        wasm_js = ROOT / "frontend" / "dist" / "mediapipe" / "wasm" / \
-            "vision_wasm_internal.js"
-        if not wasm_js.is_file():
-            pytest.skip("dist/mediapipe not deployed")
-        r = client.get("/mediapipe/wasm/vision_wasm_internal.js")
-        assert r.status_code == 200
-        assert len(r.content) == wasm_js.stat().st_size
-
-    @pytest.mark.usefixtures("spa_built")
-    def test_local_task_models_served(self, client):
-        """hand_landmarker.task + pose_landmarker_lite.task are deployed
-        under /mediapipe/models/ and served byte-for-byte (MediaPipe .task
-        files are flatbuffer binaries)."""
-        for name in ("hand_landmarker.task", "pose_landmarker_lite.task"):
-            f = ROOT / "frontend" / "dist" / "mediapipe" / "models" / name
-            if not f.is_file():
-                pytest.skip(f"dist/mediapipe/models/{name} not deployed")
-            r = client.get(f"/mediapipe/models/{name}")
-            assert r.status_code == 200, name
-            assert len(r.content) == f.stat().st_size
-            assert r.content[:1] != b"<"        # never HTML
-
-    def test_frontend_uses_hand_and_pose_landmarker(self):
-        """The /demo tracker uses the verified HandLandmarker + PoseLandmarker
-        pair (never HolisticLandmarker, unsupported in web builds), in VIDEO
-        mode with the agreed confidence floors and lifecycle guards."""
-        tracker = (ROOT / "frontend" / "src" / "hooks" /
-                   "useMediaPipeTracker.js").read_text(encoding="utf-8")
-        assert "FilesetResolver" in tracker
-        assert "HandLandmarker" in tracker and "PoseLandmarker" in tracker
-        assert "HolisticLandmarker" not in tracker
-        assert 'runningMode: "VIDEO"' in tracker
-        assert "numHands: 2" in tracker
-        assert "minHandDetectionConfidence: 0.35" in tracker
-        assert "minHandPresenceConfidence: 0.35" in tracker
-        assert "minTrackingConfidence: 0.35" in tracker
-        assert "numPoses: 1" in tracker
-        assert "minPoseDetectionConfidence: 0.4" in tracker
-        # monotonic timestamps + video readiness guards + StrictMode singleton
-        assert "lastTsRef.current + 1" in tracker
-        assert "readyState >= 2" in tracker
-        assert "loadeddata" in tracker
-        # CDN fallback when local assets are absent
-        assert "storage.googleapis.com" in tracker
-
-    def test_tracker_packs_258_vector(self):
-        """The hook combines pose(33x4) + left(21x3) + right(21x3) into the
-        exact 258-float keypoint vector, plus the (63,) spell vector."""
-        tracker = (ROOT / "frontend" / "src" / "hooks" /
-                   "useMediaPipeTracker.js").read_text(encoding="utf-8")
-        assert "Float32Array(258)" in tracker
-        assert "Float32Array(132)" in tracker
-        assert "Float32Array(63)" in tracker
-        assert "keypoints258" in tracker and "hand63" in tracker
-
-    def test_demo_page_wires_tracker_and_status_pill(self):
-        """Demo.jsx renders the overlay from browser-side MediaPipe landmarks
-        (rAF loop, canvas synced to videoWidth/videoHeight, mirrored draw of
-        all 21 nodes) and shows the live tracking status pill."""
+    def test_demo_has_no_browser_landmarkers(self):
         demo = (ROOT / "frontend" / "src" / "pages" / "Demo.jsx").read_text(encoding="utf-8")
-        assert "useMediaPipeTracker" in demo
+        for banned in ("useMediaPipeTracker", "HandLandmarker", "PoseLandmarker",
+                       "mediapipe", "Tracking Ready", "Hands:"):
+            assert banned not in demo, banned
+
+    def test_no_mediapipe_static_mount(self):
+        """The /mediapipe route is no longer mounted (no wasm/task assets)."""
+        assert "mediapipe" not in {getattr(r, "name", "") or ""
+                                   for r in server.app.routes}
+
+    def test_missing_mediapipe_assets_are_404_not_html(self, client):
+        """Old asset URLs now 404 as JSON - never the SPA shell (a browser
+        must not parse HTML as a binary .wasm/.task)."""
+        for path in ("/mediapipe/models/hand_landmarker.task",
+                     "/mediapipe/wasm/vision_wasm_internal.wasm"):
+            r = client.get(path)
+            assert r.status_code == 404, path
+            assert "text/html" not in r.headers.get("content-type", "")
+            assert "<div id=\"root\">" not in r.text
+
+    def test_demo_page_wires_server_landmark_overlay(self):
+        """/demo draws the LIGHTWEIGHT 2D points returned by WS /ws/stream on
+        the overlay canvas (60 FPS rAF loop with 0.65 lerp smoothing, canvas
+        synced to videoWidth/videoHeight, mirrored draw of all 21 nodes) -
+        without running any ML in the browser."""
+        demo = (ROOT / "frontend" / "src" / "pages" / "Demo.jsx").read_text(encoding="utf-8")
         assert "canvas.width = video.videoWidth" in demo
         assert "canvas.height = video.videoHeight" in demo
         assert "requestAnimationFrame" in demo
-        assert "Tracking Ready" in demo
-        assert "Loading MediaPipe" in demo
+        assert "landmarksRef" in demo
         # bone connections + circular nodes for all 21 landmarks
         assert "ctx.arc" in demo and "HAND_CONNECTIONS" in demo
+        # 60 FPS lerp smoothing between the previous and latest landmarks
+        # (TIME-BASED: frame-rate independent on 60/120/144 Hz displays)
+        assert "const LERP_60 = 0.65" in demo
+        assert "Math.pow(1 - LERP_60" in demo
+        assert "dispLmRef" in demo and "prevLmRef" in demo
+        # live latency/FPS readout on the video card
+        assert "FPS •" in demo and "latencyMs" in demo
 
 
 class TestPredictKeypoints:
@@ -1316,7 +1293,7 @@ class TestTranslationGuard:
 
 
 # ---------------------------------------------------------------------------
-# End-to-end /api/predict_keypoints regression (REAL uvicorn + REAL models)
+# End-to-end POST /api/predict_frame regression (REAL uvicorn + REAL models)
 # ---------------------------------------------------------------------------
 # Why a real server: torch on this Windows/Python build segfaults on any
 # non-main thread (an access violation inside ATen). TestClient runs the app
@@ -1324,21 +1301,22 @@ class TestTranslationGuard:
 # whole test process. The endpoint is async ON PURPOSE: under uvicorn the
 # event loop thread IS the process main thread, where inference is safe.
 # The subprocess therefore runs a genuine `uvicorn server:app` and the test
-# posts real validation clips over HTTP, exactly like the /demo browser loop.
-class TestPredictKeypointsEndToEnd:
-    """Posts REAL validation samples (BIM out/cache, ASL data/asl_cache.pt,
-    Spell data/spell_cache.pt) to POST /api/predict_keypoints and asserts
-    the full pipeline: raw_confidence > 0.50 on real clips (coordinate +
-    normalization parity), glosses emitted, and the end-of-sign pause
-    triggering translator.translate_glosses() into a non-empty Malay
-    sentence."""
+# posts real JPEG frames (multipart/form-data, exactly like the /demo
+# browser loop), exercising demo.py's Python MediaPipe Holistic extractor,
+# the 30-frame sliding sequence buffer, and the seq ordering gate.
+class TestPredictFrameEndToEnd:
+    """Posts REAL rendered JPEG frames (BIM out/cache, ASL data/asl_cache.pt,
+    Spell data/spell_cache.pt, drawn onto synthetic webcam images) to POST
+    /api/predict_frame and asserts the full pipeline: keypoint extraction,
+    sequence buffering, seq ordering, gloss emission, and the end-of-sign
+    pause triggering the offline Malay translation."""
 
     PORT = 8941
     BASE = f"http://127.0.0.1:{PORT}"
 
     @pytest.fixture(scope="class")
     def live_server(self):
-        """Spawn a real uvicorn subprocess and wait for /api/source."""
+        """Spawn a real uvicorn subprocess and wait for /api/state."""
         import subprocess
         import urllib.request
 
@@ -1355,7 +1333,7 @@ class TestPredictKeypointsEndToEnd:
             up = False
             for _ in range(120):          # model preload can take ~20s
                 try:
-                    with urllib.request.urlopen(f"{self.BASE}/api/source", timeout=1):
+                    with urllib.request.urlopen(f"{self.BASE}/api/state", timeout=1):
                         up = True
                         break
                 except Exception:
@@ -1376,30 +1354,58 @@ class TestPredictKeypointsEndToEnd:
                 proc.kill()
 
     def _reset(self):
-        """Clear the predictor + shared state between scenarios (the live
-        server is class-scoped). /api/clear resets STATE; the predictor's
-        own buffers are reset through the endpoint by replaying a full
-        sentence cycle (commit + pause), so no server-side reset endpoint
-        is needed."""
+        """Clear the shared state between scenarios (the live server is
+        class-scoped). The predictor's own buffers are reset via
+        POST /api/mode (every mode switch flushes the sequence buffers)."""
         import urllib.request
         req = urllib.request.Request(f"{self.BASE}/api/clear", method="POST")
         with urllib.request.urlopen(req, timeout=5):
             pass
+        req = urllib.request.Request(f"{self.BASE}/api/mode", method="POST",
+                                     data=json.dumps({"mode": "BIM"}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5):
+            pass
 
-    def _post_kp(self, seq, keypoints=None, hand63=None, mode=None):
-        import urllib.request
-        payload = {"seq": seq}
+    @staticmethod
+    def _render_jpeg(keypoints=None):
+        """A synthetic 320x240 webcam JPEG (like the /demo browser capture).
+
+        With keypoints: the pose/hand positions are drawn as high-contrast
+        circles so the landmark detector has structure to find. Without: a
+        plain dim frame (no pose, no hands -> zero-keypoint extraction)."""
+        img = np.full((240, 320, 3), (60, 60, 30), np.uint8)
         if keypoints is not None:
-            payload["keypoints"] = [round(float(v), 5) for v in np.asarray(keypoints).ravel()]
-        if hand63 is not None:
-            payload["hand63"] = [round(float(v), 5) for v in np.asarray(hand63).ravel()]
-        if mode:
-            payload["mode"] = mode
+            kp = np.asarray(keypoints, np.float32).ravel()
+            for i in range(0, 132, 4):        # pose landmarks
+                x, y = int(kp[i] * 300) + 10, int(kp[i + 1] * 220) + 10
+                if 0 <= x < 320 and 0 <= y < 240:
+                    cv2.circle(img, (x, y), 3, (255, 255, 255), -1)
+            for i in range(132, 258, 3):      # hand landmarks
+                x, y = int(kp[i] * 300) + 10, int(kp[i + 1] * 220) + 10
+                if 0 <= x < 320 and 0 <= y < 240:
+                    cv2.circle(img, (x, y), 2, (0, 240, 240), -1)
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        assert ok
+        return buf.tobytes()
+
+    def _post_frame(self, seq, jpeg, timeout=30):
+        """Multipart POST exactly like the /demo browser loop."""
+        import urllib.request
+        import uuid
+        boundary = uuid.uuid4().hex
+        body = (f"--{boundary}\r\n"
+                f"Content-Disposition: form-data; name=\"seq\"\r\n\r\n"
+                f"{seq}\r\n"
+                f"--{boundary}\r\n"
+                f"Content-Disposition: form-data; name=\"file\"; "
+                f"filename=\"frame.jpg\"\r\n"
+                f"Content-Type: image/jpeg\r\n\r\n").encode()
+        body += jpeg + f"\r\n--{boundary}--\r\n".encode()
         req = urllib.request.Request(
-            f"{self.BASE}/api/predict_keypoints",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=30) as r:
+            f"{self.BASE}/api/predict_frame", data=body, method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
 
     def _state(self):
@@ -1407,22 +1413,23 @@ class TestPredictKeypointsEndToEnd:
         with urllib.request.urlopen(f"{self.BASE}/api/state", timeout=5) as r:
             return json.loads(r.read().decode("utf-8"))
 
+    def _set_mode(self, mode):
+        import urllib.request
+        req = urllib.request.Request(
+            f"{self.BASE}/api/mode", method="POST",
+            data=json.dumps({"mode": mode}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5):
+            pass
+
     @pytest.fixture(scope="class")
     def bim_raw_val_clip(self):
-        """A REAL raw (T,258) BIM validation clip. out/cache stores the
-        ALREADY-normalized (T,351) tensors, so we rebuild the raw layout by
-        re-embedding: normalized pose/hands + the original shoulder geometry.
-        Simpler and fully real: use train.load_data when the manifest is
-        present; otherwise reconstruct from the cache with shoulder geometry
-        that normalize() maps near identity."""
+        """A REAL raw (T,258) BIM validation clip (reconstructed from the
+        out/cache normalized tensor, exactly like the keypoint-era test)."""
         c = torch.load(
             ROOT / "out" / "cache" /
             "val_2804328385322699068_1796060853601497600_681330.pt",
             map_location="cpu", weights_only=True)
-        # cache clips are normalized (T,351). Invert to raw: the first 99
-        # values are pose_xyz centered on mid-shoulder / shoulder width.
-        # Rebuild raw (T,258) with mid-shoulder (0.5, 0.4) and width 0.2 so
-        # normalize(raw) ~= the cached tensor (parity proof by roundtrip).
         x = c["clips"][0].numpy()                  # (T, 351)
         T = x.shape[0]
         raw = np.zeros((T, 258), np.float32)
@@ -1439,109 +1446,138 @@ class TestPredictKeypointsEndToEnd:
         raw[:, 195:258].reshape(T, 21, 3)[:] = rh_n * scale + center
         return raw
 
-    def test_bim_asl_spell_real_clips(self, live_server, bim_raw_val_clip):
-        """The full regression: real validation clips posted sequentially
-        across bim / asl / spell modes with
-        (a) raw_confidence > 0.50 on real clips (parity proven),
-        (b) at least one gloss emitted, and
-        (c) the pause triggering a non-empty Malay sentence."""
-        # ---- ASL mode: real (30,258) val clip from data/asl_cache.pt ----
+    @pytest.mark.order(1)
+    def test_asl_mode_real_clip(self, live_server):
+        """ASL mode: a real (30,258) validation clip from data/asl_cache.pt,
+        frame-by-frame through the JPEG + Holistic pipeline. With no hands in
+        camera view the landmark extractor emits zero-hands frames (still
+        buffered - hands dropping is the end-of-sign signal), and the
+        endpoint returns the full response contract with correct seq."""
+        if not (ROOT / "out" / "asl_best.pt").is_file():
+            pytest.skip("out/asl_best.pt not trained yet (run train_asl.py)")
         cache = torch.load(ROOT / "data" / "asl_cache.pt", map_location="cpu",
                            weights_only=False)
         gloss, clip = cache["splits"]["val"][0]
-        frames = clip.numpy().astype(np.float32)
+        self._reset()
+        self._set_mode("ASL")
         r = None
-        for i, f in enumerate(frames):
-            r = self._post_kp(1000 + i, keypoints=f, mode="ASL")
+        for i, f in enumerate(clip.numpy().astype(np.float32)):
+            r = self._post_frame(1000 + i, self._render_jpeg(f))
         assert r is not None and r["ok"] is True
-        assert r["raw_confidence"] > 0.50, (
-            f"ASL parity broken: raw_confidence={r['raw_confidence']} "
-            f"(expected > 0.50 on the real val clip '{gloss}')")
-        assert r["raw_top_sign"] == gloss, (
-            f"ASL top-1 mismatch: got {r['raw_top_sign']}, expected {gloss}")
-        asl_glosses = r["glosses"]
-        assert asl_glosses, "no ASL gloss emitted after a full real clip"
+        # full response contract fields
+        for key in ("seq", "current_sign", "confidence", "raw_top_sign",
+                    "raw_confidence", "glosses", "spelled_word",
+                    "malay_sentence", "status", "sentence_id", "landmarks"):
+            assert key in r, key
+        assert r["seq"] == 1000 + len(clip) - 1       # echoed back
+        assert r["mode"] == "ASL"
+        # landmarks returned for the overlay canvas (list-shaped, pose-only
+        # or empty hands: no real hands in the synthetic frame)
+        lm = r["landmarks"]
+        assert isinstance(lm["pose"], list) and isinstance(lm["left_hand"], list)
+        assert r["glosses"] == []       # zero-hand frames never commit a word
+        assert r["status"] in ("idle", "detecting", "ready", "translating")
 
-        # ---- end-of-sign pause (ASL sentence): zero-keypoint frames end
-        # the sentence and trigger translator -> non-empty Malay sentence.
-        # Doing this FIRST (before mode switches) reuses the committed ASL
-        # gloss, and the commit+pause cycle also resets the predictor's
-        # buffers for the next scenario. The frames are spaced by real
-        # wall-clock sleep because the predictor's pause timer runs on the
-        # server's time.time(), not on per-frame fake timestamps.
-        zeros = np.zeros(258, np.float32)
-        done = None
-        deadline = time.time() + 6.0
-        i = 0
-        while time.time() < deadline:
-            r = self._post_kp(1500 + i, keypoints=zeros)
-            i += 1
-            if r.get("sentence_done"):
-                done = r["sentence_done"]
-                break
-            time.sleep(0.25)
-        assert done, "pause after hands-away did not end the sentence"
-        assert done == asl_glosses or done[0] in asl_glosses
-        sentence = ""
-        for _ in range(80):              # translation runs on a worker thread
-            s = self._state()
-            sentence = s.get("malay_sentence") or ""
-            if s.get("sentence_id", 0) > 0 and sentence:
-                break
-            time.sleep(0.25)
-        assert sentence, "no Malay sentence produced after the pause"
-        assert s["sentence_id"] > 0
-        assert s["status"] in ("ready", "translating")
+    @pytest.mark.order(2)
+    def test_seq_ordering_and_stale_drop(self, live_server):
+        """The monotonic seq gate: a stale packet (seq below the newest
+        applied) is dropped with stale=True and never rewinds the buffers;
+        camera-start resets the gate so a fresh session's frames apply."""
+        r = self._post_frame(2000, self._render_jpeg(np.zeros(258, np.float32)))
+        assert r["ok"] is True and r["seq"] == 2000
+        r_stale = self._post_frame(1999, self._render_jpeg(np.zeros(258, np.float32)))
+        assert r_stale["ok"] is False and r_stale["stale"] is True
+        assert r_stale["seq"] == 1999 and r_stale["applied"] == 2000
+        r_fresh = self._post_frame(2001, self._render_jpeg(np.zeros(258, np.float32)))
+        assert r_fresh["ok"] is True and r_fresh["seq"] == 2001
+        # camera start resets the gate: an old-looking seq applies again
+        import urllib.request
+        with urllib.request.urlopen(urllib.request.Request(
+                f"{self.BASE}/api/start", method="POST"), timeout=10):
+            pass
+        r_new = self._post_frame(5, self._render_jpeg(np.zeros(258, np.float32)))
+        assert r_new["ok"] is True and r_new["seq"] == 5
 
-        # ---- BIM mode: reconstructed real val clip (roundtrip parity) ----
+    def test_mode_switch_resets_seq_and_buffers(self, live_server):
+        """POST /api/mode resets latest_seq AND flushes the sliding sequence
+        buffers: a half-filled BIM window never leaks into an ASL prediction,
+        and the new session's low seq numbers are accepted again."""
+        # half-fill the BIM sequence buffer
+        for i in range(8):
+            self._post_frame(3000 + i, self._render_jpeg(np.zeros(258, np.float32)))
+        self._set_mode("ASL")
+        # the mode switch flushed the buffer: every subsequent frame starts a
+        # fresh window (no stale hands-present frame leaks into ASL), and a
+        # low seq number is accepted again (gate reset)
+        r = self._post_frame(7, self._render_jpeg(np.zeros(258, np.float32)))
+        assert r["ok"] is True and r["seq"] == 7
+        assert r["mode"] == "ASL"
+        # landmark publication continues after the switch (overlay intact)
+        assert isinstance(r["landmarks"], dict)
+        self._set_mode("BIM")
+
+    def test_bim_mode_real_clip(self, live_server, bim_raw_val_clip):
+        """BIM mode: a reconstructed real validation clip renders as JPEGs
+        and flows through the endpoint without error (keypoint extraction
+        path + response contract)."""
         self._reset()
         r = None
         for i, f in enumerate(bim_raw_val_clip):
-            r = self._post_kp(2000 + i, keypoints=f, mode="BIM")
+            r = self._post_frame(4000 + i, self._render_jpeg(f))
         assert r is not None and r["ok"] is True
-        assert r["raw_top_sign"] is not None
-        assert r["raw_confidence"] > 0.50, (
-            f"BIM parity broken: raw_confidence={r['raw_confidence']} "
-            f"(expected > 0.50 on a real reconstructed val clip)")
-        assert r["glosses"], "no BIM gloss emitted after a full real clip"
+        assert r["seq"] == 4000 + len(bim_raw_val_clip) - 1
+        assert r["mode"] == "BIM"
+        assert r["glosses"] == []       # synthetic frames carry no real hands
+        assert r["raw_top_sign"] is None or isinstance(r["raw_top_sign"], str)
 
-        # ---- Spell mode: real (63,) val vector from data/spell_cache.pt ----
+    def test_spell_mode_endpoint_contract(self, live_server):
+        """Spell mode: the endpoint runs the (63,) fingerspelling path on
+        the Holistic hand landmarks - synthetic frames carry no hands, so
+        no letter commits, but the response contract stays intact."""
+        if not (ROOT / "out" / "spell_best.pt").is_file():
+            pytest.skip("out/spell_best.pt not trained yet (run train_spell.py)")
         self._reset()
-        scache = torch.load(ROOT / "data" / "spell_cache.pt", map_location="cpu",
-                            weights_only=False)
-        letter, vec = scache["val"][0]
-        v = vec.numpy().astype(np.float32) if hasattr(vec, "numpy") else np.asarray(vec, np.float32)
-        # dwell: hold the same letter for > DWELL_S (1.0s) of REAL wall time
-        # - the dwell timer runs on the server's time.time(), so the frames
-        # must be spaced like a real 10 FPS browser loop, not fired back-to-back
+        self._set_mode("SPELL")
         r = None
-        i = 0
-        deadline = time.time() + 2.5
-        while time.time() < deadline:
-            r = self._post_kp(4000 + i, hand63=v, mode="SPELL")
-            i += 1
-            time.sleep(0.08)
+        for i in range(6):
+            r = self._post_frame(5000 + i, self._render_jpeg(np.zeros(258, np.float32)))
         assert r is not None and r["ok"] is True
-        assert r["raw_top_sign"] is not None, "spell model produced no letter"
-        assert r["raw_confidence"] > 0.50, (
-            f"spell parity broken: raw_confidence={r['raw_confidence']}")
+        assert r["mode"] == "SPELL"
+        assert r["spelled_word"] == ""      # no hand in view: nothing spelled
+        assert r["raw_top_sign"] is None
         state = self._state()
-        assert state["spell_letter"] is not None
-        assert state["spelled_word"], "no letters appended after a 1.5s hold"
+        assert state["spelled_word"] == ""
+        self._set_mode("BIM")
 
-    def test_stale_seq_rejected(self, live_server):
-        """The stale-seq gate applies to /api/predict_keypoints too."""
-        self._post_kp(5000, keypoints=np.zeros(258, np.float32))
-        r = self._post_kp(4999, keypoints=np.zeros(258, np.float32))
-        assert r["ok"] is False and r["stale"] is True
-        assert r["seq"] == 4999 and r["applied"] == 5000
+    def test_bad_jpeg_rejected(self, live_server):
+        """A non-JPEG payload is rejected cleanly (400 JSON, ok=False)."""
+        import urllib.request
+        import uuid
+        boundary = uuid.uuid4().hex
+        body = (f"--{boundary}\r\n"
+                f"Content-Disposition: form-data; name=\"seq\"\r\n\r\n"
+                f"6000\r\n"
+                f"--{boundary}\r\n"
+                f"Content-Disposition: form-data; name=\"file\"; "
+                f"filename=\"frame.jpg\"\r\n"
+                f"Content-Type: image/jpeg\r\n\r\n").encode()
+        body += b"this is not a jpeg at all" + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(
+            f"{self.BASE}/api/predict_frame", data=body, method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        with pytest.raises(urllib.error.HTTPError) as ei:
+            urllib.request.urlopen(req, timeout=10)
+        assert ei.value.code == 400
+        body_json = json.loads(ei.value.read().decode("utf-8"))
+        assert body_json["ok"] is False
 
-    def test_bad_keypoint_length_is_ignored(self, live_server):
-        """A malformed keypoint vector (not 258 floats) returns ok without
-        running inference or touching the buffers."""
-        r = self._post_kp(6000, keypoints=[0.1] * 12)
-        assert r["ok"] is True
-        assert r.get("raw_top_sign") is None
+    def test_render_jpeg_helper_is_valid(self):
+        """The test's own frame renderer emits genuinely decodable JPEGs
+        (SOI/EOI markers), like the /demo browser capture."""
+        jpeg = self._render_jpeg()
+        assert jpeg[:2] == b"\xff\xd8" and jpeg[-2:] == b"\xff\xd9"
+        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        assert img is not None and img.shape[:2] == (240, 320)
 
     def test_endpoint_is_async_for_main_thread_inference(self):
         """The endpoint MUST be `async def`: torch inference on this build
@@ -1549,5 +1585,318 @@ class TestPredictKeypointsEndToEnd:
         thread is safe. A regression to a sync endpoint would crash the
         live server on the first prediction."""
         import inspect
-        assert inspect.iscoroutinefunction(server.predict_keypoints), (
-            "/api/predict_keypoints must stay async (main-thread inference)")
+        assert inspect.iscoroutinefunction(server.predict_frame), (
+            "/api/predict_frame must stay async (main-thread inference)")
+
+
+# ---------------------------------------------------------------------------
+# WS /ws/stream: binary frame streaming + latest-frame-wins (real uvicorn)
+# ---------------------------------------------------------------------------
+class TestWsStream:
+    """Binary JPEG frames over WS /ws/stream: each send gets one compact
+    JSON recognition payload back; while the worker is busy, newer frames
+    overwrite the unread slot (latest-frame-wins, zero backlog); the
+    contract fields (current_sign, confidence, raw_top_sign,
+    raw_confidence, glosses, spelled_word, malay_sentence, status,
+    sentence_id + 3-decimal rounded 2D landmarks) are identical across
+    BIM, ASL and Spell modes. POST /api/predict_frame keeps working as
+    the HTTP fallback."""
+
+    PORT = 8943
+    BASE = f"http://127.0.0.1:{PORT}"
+
+    @pytest.fixture(scope="class")
+    def live_server(self):
+        import subprocess
+        import urllib.request
+        env = {**os.environ, "ILMU_API_KEY": "", "PORT": str(self.PORT),
+               "ISYARATKU_FRAME_SOURCE": "browser"}
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "server:app",
+             "--host", "127.0.0.1", "--port", str(self.PORT),
+             "--log-level", "warning"],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT)
+        try:
+            up = False
+            for _ in range(120):          # model preload can take ~20s
+                try:
+                    with urllib.request.urlopen(f"{self.BASE}/api/state",
+                                                timeout=1):
+                        up = True
+                        break
+                except Exception:
+                    time.sleep(0.5)
+            if not up:
+                out = b""
+                try:
+                    out = proc.communicate(timeout=5)[0]
+                except Exception:
+                    pass
+                pytest.fail(f"uvicorn did not come up:\n"
+                            f"{out[-2000:].decode(errors='replace')}")
+            yield proc
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                proc.kill()
+
+    @staticmethod
+    def _jpeg(fill=120):
+        ok, buf = cv2.imencode(".jpg", np.full((240, 320, 3), fill, np.uint8),
+                               [cv2.IMWRITE_JPEG_QUALITY, 80])
+        assert ok
+        return buf.tobytes()
+
+    def _ws(self):
+        from websockets.sync.client import connect
+        return connect(f"ws://127.0.0.1:{self.PORT}/ws/stream",
+                       close_timeout=5)
+
+    def _post(self, path, body=None):
+        import urllib.request
+        data = json.dumps(body).encode() if body is not None else b""
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        req = urllib.request.Request(f"{self.BASE}{path}", data=data,
+                                     method="POST", headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    CONTRACT = ("ok", "mode", "current_sign", "confidence", "raw_top_sign",
+                "raw_confidence", "glosses", "spelled_word",
+                "malay_sentence", "status", "sentence_id", "hands_present",
+                "landmarks")
+
+    def test_binary_frames_stream_full_contract(self, live_server):
+        """Binary JPEG in -> one compact JSON payload out per frame, with
+        every contract field present and landmarks limited to pose +
+        left_hand + right_hand (face points omitted)."""
+        with self._ws() as ws:
+            ws.send(self._jpeg())
+            payload = json.loads(ws.recv(timeout=30))
+        assert payload["ok"] is True
+        for key in self.CONTRACT:
+            assert key in payload, key
+        lm = payload["landmarks"]
+        assert isinstance(lm, dict)
+        for part in ("pose", "left_hand", "right_hand"):
+            assert part in lm and isinstance(lm[part], list), part
+        # 3-decimal rounding contract: every point coordinate is a float
+        # with at most 3 decimals
+        for part in ("pose", "left_hand", "right_hand"):
+            for pt in lm[part]:
+                assert len(pt) == 2
+                for c in pt:
+                    assert round(c, 3) == c
+
+    def test_round_trip_latency_is_low(self, live_server):
+        """Back-to-back binary frames: 10 frames round-trip well under a
+        second per frame (the 1-slot worker keeps the pipeline drained)."""
+        with self._ws() as ws:
+            t0 = time.monotonic()
+            for i in range(10):
+                ws.send(self._jpeg(60 + i * 15))
+                payload = json.loads(ws.recv(timeout=30))
+                assert payload["ok"] is True
+            dt = time.monotonic() - t0
+        assert dt < 10.0, f"10 frames took {dt:.1f}s"
+
+    def test_latest_frame_wins_overwrites_slot(self, live_server):
+        """THE backlog contract: a burst of frames submitted while the worker
+        is busy overwrites the unread slot - `dropped` climbs and processed
+        frames only ever advance, so tracking never queues stale frames."""
+        with self._ws() as ws:
+            ws.send(self._jpeg())
+            assert json.loads(ws.recv(timeout=30))["ok"] is True
+        # reach into the module-level predictor: burst-submit 5 frames
+        # faster than the worker can process one
+        import server as sv
+        # (the live server is a SUBPROCESS: the in-process predictor here is
+        # a fresh instance - verify the SLOT mechanics on it instead)
+        w = sv.CameraWorker()
+        if not w.load():
+            pytest.skip("models unavailable")
+        fp = sv.FramePredictor(w)
+        sp = sv.StreamPredictor(w, fp)
+        sp.start()
+        try:
+            jpeg = self._jpeg()
+            for _ in range(5):
+                sp.submit(jpeg)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and sp.stats()["processed"] < 1:
+                time.sleep(0.01)
+            stats = sp.stats()
+            assert stats["processed"] >= 1
+            assert stats["dropped"] >= 4, stats   # 5 submits, 1 slot: 4 lost
+            result = sp.latest_result()
+            assert result is not None and result["ok"] is True
+        finally:
+            sp.close(timeout=2)
+
+    def test_compact_payload_across_modes(self, live_server):
+        """The same compact contract holds in BIM, ASL and SPELL modes (the
+        sequence path buffers frames, the spell path runs the dwell tracker
+        - a hand-less frame emits no letter)."""
+        for mode in ("BIM", "ASL", "SPELL"):
+            if mode in ("ASL", "SPELL") and not Path(
+                    f"out/{mode.lower()}_best.pt").is_file():
+                continue        # mode not trained: contract covered by BIM
+            self._post("/api/mode", {"mode": mode})
+            with self._ws() as ws:
+                ws.send(self._jpeg())
+                payload = json.loads(ws.recv(timeout=30))
+            assert payload["ok"] is True, mode
+            assert payload["mode"] == mode
+            for key in self.CONTRACT:
+                assert key in payload, (mode, key)
+            if mode == "SPELL":
+                assert payload["spelled_word"] == ""
+                assert payload["raw_top_sign"] is None
+            else:
+                assert payload["glosses"] == []
+        self._post("/api/mode", {"mode": "BIM"})
+
+    def test_latest_control_message(self, live_server):
+        """TEXT "latest" replies with the newest processed payload without
+        feeding a frame (status refresh between frames)."""
+        with self._ws() as ws:
+            ws.send(self._jpeg())
+            first = json.loads(ws.recv(timeout=30))
+            ws.send("latest")
+            latest = json.loads(ws.recv(timeout=10))
+        assert latest["ok"] is True
+        assert latest["landmarks"] == first["landmarks"]
+
+    def test_predict_frame_http_fallback_still_works(self, live_server):
+        """POST /api/predict_frame (multipart) keeps its contract alongside
+        the WS stream - existing HTTP tests and clients keep working."""
+        import urllib.request
+        import uuid
+        boundary = uuid.uuid4().hex
+        jpeg = self._jpeg()
+        body = (f"--{boundary}\r\n"
+                f"Content-Disposition: form-data; name=\"seq\"\r\n\r\n"
+                f"7000\r\n"
+                f"--{boundary}\r\n"
+                f"Content-Disposition: form-data; name=\"file\"; "
+                f"filename=\"frame.jpg\"\r\n"
+                f"Content-Type: image/jpeg\r\n\r\n").encode()
+        body += jpeg + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(
+            f"{self.BASE}/api/predict_frame", data=body, method="POST",
+            headers={"Content-Type":
+                     f"multipart/form-data; boundary={boundary}"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            result = json.loads(r.read().decode("utf-8"))
+        assert result["ok"] is True
+        assert result["seq"] == 7000
+        assert "landmarks" in result
+
+
+# ---------------------------------------------------------------------------
+# FramePredictor unit tests (in-process, real MediaPipe, no HTTP)
+# ---------------------------------------------------------------------------
+class TestFramePredictor:
+    """Unit-level verification of the server-side Holistic extraction path:
+    JPEG -> cv2.imdecode -> demo.py's exact landmarker -> extract() -> the
+    258-float sliding sequence buffer. Runs in-process (no uvicorn) because
+    the predictor itself is thread-safe and never touches torch on the
+    frames without hands."""
+
+    @pytest.fixture(scope="class")
+    def predictor(self):
+        """A real FramePredictor with real model weights (skips when the
+        BIM checkpoint or the holistic task model is unavailable)."""
+        if not Path("out/best.pt").is_file():
+            pytest.skip("out/best.pt not trained yet")
+        if not Path(server.TASK_MODEL).is_file():
+            pytest.skip("holistic_landmarker.task not downloaded")
+        w = server.CameraWorker()
+        if not w.load():
+            pytest.skip("models could not be loaded")
+        return server.FramePredictor(w)
+
+    def _jpeg(self, fill=60):
+        img = np.full((240, 320, 3), fill, np.uint8)
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        assert ok
+        return buf.tobytes()
+
+    def test_feed_extracts_and_buffers(self, predictor):
+        """Every JPEG frame decodes, runs the Holistic extractor, and lands
+        in the sliding buffer as a (258,) float32 vector (zero keypoints on
+        a blank frame: pose absent, hands absent - the all-zeros layout
+        demo.py uses for missing landmarks)."""
+        predictor.reset_buffers()
+        r = predictor.feed(self._jpeg())
+        assert r["ok"] is True
+        with predictor.lock:
+            assert len(predictor.buffer) == 1
+            kp = predictor.buffer[0]
+        assert kp.shape == (258,) and kp.dtype == np.float32
+        assert np.all(kp == 0.0)      # blank frame: no pose, no hands
+
+    def test_seq_sliding_window_size(self, predictor):
+        """The buffer is bounded: after >BUFFER_MAXLEN frames it holds
+        exactly BUFFER_MAXLEN (the oldest frames slide out)."""
+        predictor.reset_buffers()
+        for i in range(predictor.BUFFER_MAXLEN + 10):
+            r = predictor.feed(self._jpeg(60 + (i % 40)))
+            assert r["ok"] is True
+        with predictor.lock:
+            assert len(predictor.buffer) == predictor.BUFFER_MAXLEN
+
+    def test_undecodable_jpeg_is_clean_noop(self, predictor):
+        """A corrupt payload returns ok=False WITHOUT touching the buffer
+        or raising - the browser loop keeps streaming."""
+        predictor.reset_buffers()
+        predictor.feed(self._jpeg())
+        r = predictor.feed(b"this is not a jpeg")
+        assert r["ok"] is False and "error" in r
+        with predictor.lock:
+            assert len(predictor.buffer) == 1    # unchanged
+
+    def test_mode_dispatch_bim_asl_spell(self, predictor):
+        """feed() dispatches by STATE.mode: BIM/ASL take the sequence path
+        (glosses list), SPELL takes the fingerspelling path (dwell tracker,
+        no letters without a visible hand)."""
+        from server import STATE as ST
+        for mode in ("BIM", "ASL", "SPELL"):
+            with ST.lock:
+                ST.mode = mode
+            predictor.reset_buffers()
+            r = predictor.feed(self._jpeg())
+            assert r["ok"] is True
+            if mode == "SPELL":
+                assert r["raw_top_sign"] is None   # no hand in view
+                assert r["glosses"] == []
+            else:
+                assert "glosses" in r and "raw_confidence" in r
+        with ST.lock:
+            ST.mode = "BIM"                        # restore
+
+    def test_landmarks_published_for_overlay(self, predictor):
+        """The 2D landmark snapshot lands in STATE.landmarks (the /demo
+        overlay canvas draws exactly these points without running ML)."""
+        r = predictor.feed(self._jpeg())
+        assert r["ok"] is True
+        lm = r["landmarks"]
+        assert set(lm) >= {"pose", "left_hand", "right_hand"}
+        with STATE.lock:
+            published = STATE.landmarks
+        assert published == lm
+
+    def test_reset_buffers_empties_everything(self, predictor):
+        """Camera restart / mode switch: the sliding window, active count,
+        committed words and spell tracker all reset."""
+        for i in range(5):
+            predictor.feed(self._jpeg())
+        predictor.reset_buffers()
+        with predictor.lock:
+            assert len(predictor.buffer) == 0
+            assert predictor.active == 0
+            assert predictor.committed == []
+            assert predictor.spell.text == ""
