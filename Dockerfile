@@ -37,7 +37,7 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements-deploy.txt
 
 # app code + model artifacts (voice/ clips are desktop-demo only - excluded)
-COPY server.py translator.py train.py demo.py ./
+COPY server.py translator.py train.py demo.py profiling.py ./
 COPY out/ out/
 COPY holistic_landmarker.task hand_landmarker.task ./
 
