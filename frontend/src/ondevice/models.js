@@ -29,11 +29,7 @@ import { FilesetResolver, HolisticLandmarker, PoseLandmarker, HandLandmarker }
   from "@mediapipe/tasks-vision";
 import * as ort from "onnxruntime-web";
 import { normalizeHand63, predictReady } from "./preprocess";
-import { softmax } from "./recognizer";
-import { onDeviceSupported, detectOrtBackend } from "./support";
 import { webglInfo } from "./profiling";
-
-export { onDeviceSupported, detectOrtBackend };
 
 const BASE = import.meta.env?.BASE_URL || "/";
 

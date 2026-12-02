@@ -310,12 +310,20 @@ Per-stage, same fixtures, same models:
 | SignNet forward | 9.8 ms (torch CPU) | 2.4 ms (onnxruntime-node WASM; WebGPU in-browser) |
 | wire cost | JPEG q55 encode + WS upload per frame | none (all local) |
 
-First-load download (on-device mode, self-hosted): main JS bundle 249 KB
-(gzip 78 KB) + lazy on-device chunk 533 KB (gzip 150 KB) + bim.onnx 4.26 MB
+First-load download (on-device mode, self-hosted): main JS bundle 194 KB
+(gzip 61.5 KB; route-level code splitting keeps /words and the landing
+pages out of the on-device path — /demo itself is a 41 KB chunk) + lazy
+on-device chunk 533 KB (gzip 150 KB) + bim.onnx 4.26 MB
 + asl.onnx 3.91 MB + spell.onnx 0.36 MB + holistic_landmarker.task 13.7 MB
 + wasm 9.6 MB ≈ **32 MB total**, loaded lazily on first "Launch Kamera"
 (the server-fallback page downloads none of it). Camera-frame parity with
 the training distribution is exact (no JPEG, no resize in the browser path).
+
+Caching (server.py `_HashedStaticFiles`): `/assets/*` (content-hashed by
+vite), `/models/*` and `/mediapipe/*` are served with
+`Cache-Control: public, max-age=2592000, immutable`; the SPA shell keeps
+`no-cache`, so deploys appear immediately while returning visitors skip the
+~32 MB re-download.
 
 Known risks: low-end devices without WebGPU fall back to WASM (ONNX ~2.4 ms
 is fine; Holistic on CPU delegate may drop below 15 FPS); the 32 MB
@@ -353,3 +361,21 @@ camera and never loads the ONNX models.
 * The per-tab note tells users how recognition works ("hold the sign for
   about a third of a second"); the ASL note uses the README accuracy numbers only
   (46% Top-1 test / 66% val for ASL vs 95.4% for BIM).
+
+## 13. Session 6 release-pass notes (2026-12-03)
+
+* **Mode-string contract**: the UI sends `"BIM" | "ASL" | "Spell"` (title
+  case); `OnDeviceRecognizer` normalizes to uppercase internally
+  (`setMode`/constructor). Any new feeder MUST keep that normalization —
+  the casing bug (Spell never activating on-device) is pinned by
+  hold.test.js.
+* **/words play buttons**: `groupGlosses()` groups keep the raw gloss
+  (`raw`), and a card shows a play button when the raw gloss OR any
+  variant has a `voice/<gloss>.mp3` clip. The Docker image ships `voice/`
+  (the previous .dockerignore excluded it, breaking the buttons in
+  production).
+* **Static caching**: see §11 — hashed bundles and model assets are
+  immutable-cached for 30 days; HTML stays no-cache.
+* **Route-level code splitting**: everything except `Home` is a lazy
+  chunk; `/words` imports no camera/ONNX/MediaPipe modules (pinned by
+  TestWordsApi).

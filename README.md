@@ -4,8 +4,26 @@ Live webcam sign-language recognizer: MediaPipe Holistic landmarks → SignNet
 (MLP → temporal conv → BiGRU) → recognized Malay glosses on screen, translated
 into natural Malay sentences by ILMU GLM 5.3 Flash and spoken aloud in the
 browser. Ships as a FastAPI web app serving a React (Vite + React Router)
-frontend — landing page, how-it-works, features, community, mission, and the
-live `/demo` translator — alongside the desktop OpenCV demo.
+frontend — landing page, how-it-works, features, community, mission, the
+`/words` vocabulary page ("Kamus") and the live `/demo` translator — alongside
+the desktop OpenCV demo.
+
+**On-device recognition (default in `/demo`):** everything up to and including
+the SignNet/ASL/Spell classifiers runs in the visitor's browser — MediaPipe
+tasks-vision landmarks plus the ONNX-exported models in a Web Worker, all
+assets self-hosted from `/models` and `/mediapipe`. Only finished gloss lists
+leave the machine (sent to the translation endpoint); a server-side
+Python pipeline remains as an automatic fallback for slow or unsupported
+browsers. The server never runs recognition in on-device mode.
+
+**Hold-time behavior:** a BIM/ASL sign registers only after the same top-1
+prediction holds for `GLOSS_HOLD_SECONDS = 0.35 s` of wall-clock time AND
+3 consecutive agreeing classifier runs (a high-confidence fast path
+registers at 0.25 s; a 0.1 s grace bridges prediction flickers; a 0.2 s
+lockout after each registration absorbs sliding-window carry-over). The
+constants live in `demo.py` and are mirrored in
+`frontend/src/ondevice/recognizer.js` — tests on both sides fail if they
+drift.
 
 Three recognition modes now ship side by side (BIM | ASL | Spell):
 
@@ -58,10 +76,12 @@ easy to separate once wrist-normalized.
 | `translator.py` | Gloss → Malay sentence translation via ILMU GLM 5.3 Flash (offline fallback; ASL `source_lang` aware) |
 | `make_voice.py` | One-time generation of `voice/<word>.mp3` clips via Edge TTS |
 | `frontend/` | React (Vite + React Router) app: the IsyaratKu cosmic dark UI |
-| `frontend/src/pages/` | Routed pages: `Home` (`/`), `HowItWorks`, `Features`, `Community`, `Mission`, `Demo` (`/demo`) |
+| `frontend/src/pages/` | Routed pages (code-split, lazy chunks): `Home` (`/`), `HowItWorks`, `Features`, `Community`, `Mission`, `Demo` (`/demo`), `Words` (`/words`) |
+| `frontend/src/ondevice/` | Browser recognition port: preprocess/landmarks/recognizer (hold-gate mirror), MediaPipe+ONNX worker, capability probe, profiling |
+| `frontend/public/models/`, `frontend/public/mediapipe/` | Self-hosted ONNX models + label JSONs, MediaPipe `.task` files and wasm (served at `/models`, `/mediapipe`) |
 | `frontend/src/styles/theme.css` | Global design system: navy `#070B1E`/`#080d24` cosmos, glass cards, gold `#facc15` + cyan `#22d3ee` accents, starlight animations |
 | `frontend/src/components/WordHud.jsx` | Glassmorphic live overlay on the camera feed (gloss/letter + confidence + mode) |
-| `tests/` | 203 pytest tests (unit + end-to-end smoke + web API/SPA/TTS/frame-pipeline contract) |
+| `tests/` | 255 pytest tests (unit + end-to-end smoke + web API/SPA/TTS/frame-pipeline/words-page contract) + 45 vitest tests in `frontend/src/ondevice/` (parity, hold gate, probe) |
 | `out/best.pt` | Trained BIM model (~4 MB, tracked in git) |
 | `out/labels.json` | BIM class list + preprocessing constants (must match `best.pt`) |
 | `out/asl_best.pt`, `out/asl_labels.json` | ASL word model (~4 MB) + labels with calibrated `conf_min` |
@@ -135,19 +155,31 @@ venv/Scripts/python make_voice.py
 venv/Scripts/python prepare_asl.py    && venv/Scripts/python train_asl.py
 venv/Scripts/python prepare_spell.py  && venv/Scripts/python train_spell.py
 
-# run the test suite (offline, ~25 s)
+# run the test suite (offline, ~70 s)
 venv/Scripts/python -m pytest tests/
+
+# run the frontend on-device test suite (parity + hold gate + probe)
+cd frontend && npx vitest run src/ondevice/
 ```
 
 ### Web app behavior
 
 - `/`, `/how-it-works`, `/features`, `/community`, `/mission` are static
-  React showcase routes — no camera. Every page shares the cosmic navbar with
-  one unified **Launch Live Translator** CTA routing to `/demo`.
+  React showcase routes — no camera, no models. Every page shares the cosmic
+  navbar with one unified **Launch Live Translator** CTA routing to `/demo`.
+  All pages except Home load as lazy chunks (route-level code splitting), so
+  the landing pages never download the on-device/ONNX code.
+- `/words` ("Kamus") lists the entire recognition vocabulary (BIM 117 /
+  ASL 20 / Spell A–Z) read live from the label files via `GET /api/words`,
+  with search, variant grouping and per-word audio play buttons (pre-generated
+  `voice/*.mp3` via `POST /api/tts`). No camera, no models loaded.
 - `/demo` holds the full translator: live camera feed with the word HUD overlay
-  (current sign/letter + confidence + mode tag, polled from `GET /api/state`
-  every 200 ms), gloss chips, ILMU translation card, Malay TTS replay, and the
-  hearing-user mic reply (SpeechRecognition, `ms-MY`).
+  (current sign/letter + confidence + hold-progress bar + mode tag), gloss
+  chips, ILMU translation card, Malay TTS replay, and the
+  hearing-user mic reply (SpeechRecognition, `ms-MY`). On-device recognition
+  is the default when the browser supports it; a **runtime probe** measures
+  completed-result throughput and falls back to the server pipeline
+  automatically on slow devices ("Mod pelayan (peranti perlahan)").
 - The webcam starts when you enter `/demo` (or click **Launch Kamera**,
   `POST /api/start`), and is released automatically when you navigate away
   (`useEffect` cleanup + `navigator.sendBeacon("/api/camera/stop")` on
@@ -183,21 +215,26 @@ venv/Scripts/python -m pytest tests/
 ## Cloud deployment (Railway)
 
 The live app is deployed at
-**https://isyaratku-production.up.railway.app** — the visitor's own webcam
-does the recognition: the browser shows a zero-lag local `<video>` preview
-and captures downscaled 320×240 JPEG frames with `getUserMedia` + an
-offscreen canvas, posting them to `POST /api/predict_frame`
-(multipart/form-data, ~12–15 FPS, in-flight-gated with a monotonic `seq`).
-The server runs the ORIGINAL Python MediaPipe Holistic pipeline (demo.py's
-exact 258-keypoint extraction) + SignNet + ILMU translation on them, and
-returns lightweight 2D landmark points that the browser draws on a
-transparent overlay canvas — no ML runs in JavaScript. All three modes
-(BIM | ASL | Spell) and the neural Malay TTS endpoint work in cloud mode
-exactly as locally.
+**https://isyaratku-production.up.railway.app** — recognition runs
+**on-device in the visitor's browser by default** (MediaPipe tasks-vision +
+ONNX models self-hosted from `/models` + `/mediapipe`; only finished gloss
+lists POST to `/api/inject` for translation). HTTPS, which Railway provides,
+is required for `getUserMedia`. If the browser is too slow (a runtime
+throughput probe decides), `/demo` automatically falls back to the server
+pipeline: the browser captures 256×192 JPEG frames and streams them to
+`/ws/stream`, where the original Python MediaPipe Holistic pipeline +
+SignNet + ILMU translation run server-side, and lightweight 2D landmark
+points come back for the overlay canvas. All three modes
+(BIM | ASL | Spell) and the neural Malay TTS endpoint work in both modes.
+Static model/wasm assets are served with long immutable cache headers
+(content-hashed filenames for JS/CSS; a 30-day cache for
+`/models/*` and `/mediapipe/*`), so a returning visitor re-downloads none of
+the ~32 MB.
 
 - `Dockerfile` builds the whole stack (node stage compiles the React
   frontend; python stage serves FastAPI with `libgl1`/`libegl1`/`libgles2`
-  for MediaPipe's native GL dependencies and CPU-only torch).
+  for MediaPipe's native GL dependencies and CPU-only torch). The `voice/`
+  clips ship in the image (the `/words` play buttons need them).
 - `ISYARATKU_FRAME_SOURCE=browser` switches the server from its local webcam
   to the browser frame stream (`/api/predict_frame`); `/api/source` tells the
   frontend which mode to use. Unset (or `local`) keeps the desktop-webcam

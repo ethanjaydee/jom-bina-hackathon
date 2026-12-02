@@ -2,23 +2,22 @@
 
 This file is a full handoff document. Read it top to bottom before touching
 anything. It records the repo architecture, everything that was changed in
-the last two work sessions, the verification evidence, and — importantly —
-an UNRESOLVED performance discrepancy that needs assessment.
+each work session, the verification evidence, and the current release state.
 
 ## Quick orientation
 
 - **Stack**: FastAPI backend (`server.py`) + React/Vite frontend
-  (`frontend/`), live translator at `/demo`. Python venv at `venv/`
-  (Python 3.15.2, Windows).
+  (`frontend/`), live translator at `/demo`, vocabulary page at `/words`.
+  Python venv at `venv/` (Python 3.15.2, Windows).
 - **Models**: BIM SignNet (`out/best.pt`, 117 classes, (1,64,351) input),
   ASL SignNet (`out/asl_best.pt`, 20 classes, (1,30,351)), Spell MLP
   (`out/spell_best.pt`, (1,63)). **Never retrain or modify these.**
 - **Run**: `venv/Scripts/python -m uvicorn server:app --host 0.0.0.0
   --port 8000`, then open `http://localhost:8000/demo` (frontend must be
   built: `cd frontend && npm run build`). Desktop demo: `demo.py`.
-- **Tests**: `venv/Scripts/python -m pytest tests/ -q` (252 pass) and
-  `cd frontend && npx vitest run src/ondevice/` (41 pass: 17 parity + 10
-  probe + 14 hold). Both suites were green at the last commit.
+- **Tests**: `venv/Scripts/python -m pytest tests/ -q` (255 pass) and
+  `cd frontend && npx vitest run src/ondevice/` (45 pass: 17 parity + 10
+  probe + 18 hold). Both suites were green at the last commit.
 - **Spec**: `docs/ondevice_spec.md` is the single source of truth for the
   recognition pipeline (feature layout, left/right convention, thresholds,
   cadence, parity fixtures at `tests/fixtures/parity/`).
@@ -405,3 +404,86 @@ frontend rebuilt. Hold-evaluation sweep (see Session 5 note in
 docs/ondevice_spec.md §6 history or the evaluation table in the session
 log): 0.35 kept as default — 0.25 showed slightly more transition spurious
 hits, 0.5 added latency without removing spurious.
+
+## Session 6: release cleanup pass (branch backup/pre-release-cleanup, tag pre-release-cleanup)
+
+### Bugs found and fixed
+
+1. **On-device Spell mode was dead (casing bug)** — the UI posts mode
+   strings "BIM" | "ASL" | "Spell" (`Demo.jsx handleModeSwitch` →
+   `worker.postMessage({type:"mode", mode:"Spell"})`), but the recognizer
+   compared `this.mode === "SPELL"` (uppercase). Selecting Spell on-device
+   never entered the fingerspelling path: the sequence logic kept running
+   with `confMin["Spell"]` (undefined → 0 gate). Fixed by normalizing the
+   mode string to uppercase in `OnDeviceRecognizer.setMode()` and the
+   constructor. Regression test: hold.test.js "UI-cased mode strings
+   ('Spell') reach the fingerspelling path" (the sequence model throws if
+   it runs in Spell mode).
+2. **/words play buttons never rendered** — `groupGlosses()` grouped cards
+   never carried the raw gloss, so `voiceFiles.has(g.raw)` was always
+   false and `baseGloss` picked a variant tag (`beli_2`) instead of the
+   base word. Fixed: groups keep `raw`; `hasClip` checks the base gloss and
+   all variants. Verified in-browser: buttons appear for every BIM word
+   with a clip.
+3. **Stale docs/comments** — server.py FramePredictor docstring said
+   "inference every 3 frames, 12 hand-active frames, consistency gate of
+   2" (actually every frame / 6 frames / hold gate) and the constant
+   comments said "1.0s hold / 0.25s grace" (actually 0.35 s / 0.1 s);
+   the /words MODE_NOTES said "hold ~1 second" (now ~1/3 s).
+
+### Cleanup
+
+- Deleted (untracked debris): `prepare_asl.log`, `prepare_spell.log`,
+  `data/prof_frames2/` + `data/prof_frames3/` (3 MB profiling frame dumps,
+  no references), `.pytest_cache/`, `__pycache__/`, and locally
+  `out/best_legacy.pt` + `out/test_*.npy` (gitignored stale checkpoints).
+- Removed from git: `frontend/screen.png` (724 KB Stitch-era design
+  mockup, zero references), `.vscode/` (editor noise).
+- Dead code: unused imports in server.py (`re`, demo re-exports
+  `CONF_MIN`/`RAISE_FACTOR`/`SENTENCE_PAUSE`/`mp_holistic`; kept the
+  GLOSS_* re-exports because tests pin them as `server.<name>`), demo.py
+  (unused `pts` local), models.js (dead re-export of support.js symbols +
+  unused `softmax` import). Three f-string-without-placeholder cleanups.
+- **.dockerignore fixed**: it excluded `voice/` — the /words play buttons
+  would 404 in production. Now the Dockerfile COPYs `voice/` and the
+  ignore list also covers `data/`, `.vscode`, `*.log`, git metadata.
+- .gitignore: added `.vscode/`, `.idea/`, `data/prof_frames*/`,
+  `test-results/`, `coverage/`.
+- `out/best.pt`+labels, `out/cache/`, `Data/`, `voice/`,
+  `frontend/public/{models,mediapipe}/`, `.task` files, `venv/`, `.env`:
+  all untouched (forbidden list).
+
+### Optimizations
+
+- **Route-level code splitting** (App.jsx lazy imports): main JS bundle
+  258 KB → 194 KB raw (gzip 79.7 → 61.5 KB); `/demo` became a 41 KB chunk
+  (the on-device chunks load only when the camera starts); `/words` is a
+  6 KB chunk with no ONNX/MediaPipe imports. Verified in-browser: SPA
+  navigation Words → Demo works, no console errors.
+- **Long-cache headers**: `_HashedStaticFiles` (server.py) serves
+  `/assets/*`, `/models/*`, `/mediapipe/*` with
+  `Cache-Control: public, max-age=2592000, immutable`; the SPA shell keeps
+  `no-cache` so deploys appear immediately. Verified with curl.
+- Kept as-is (measured fine / already lazy): worker cold-start benchmarks
+  (the engine decision caches in localStorage where storage works and is
+  re-validated at runtime; benchmarks are already trimmed to 10/12 runs),
+  30-day vs 1-year model cache (models change rarely but a month bounds a
+  stale model after a deploy).
+
+### Verification (Session 6)
+
+- pytest **255 pass**, vitest **45 pass** (18 hold incl. the new Spell
+  regression test), `npm run build` clean.
+- Live check: all SPA routes + `/api/words` + `/api/words/voice` +
+  `/api/state` + `/api/source` + `/models/*.onnx` + `/mediapipe/*` (incl.
+  `/mediapipe/wasm1` alias) return 200 with correct Content-Type
+  (`application/wasm` for .wasm); missing assets 404 (never the SPA
+  shell); `/api/tts` returns audio/mpeg; `/api/inject` translates
+  (ILMU path live).
+- Browser GUI (in-app browser): /words tabs (BIM 107 words/117 glosses,
+  ASL 20, Spell 26 letters), search, variant chips, play buttons visible
+  after fix; /demo mobile viewport (390px) lays out correctly; camera
+  permission denied shows the recovery overlay (expected — the test
+  browser has no camera permission).
+- COOP/COEP confirmed OFF by default (no COI headers on any response;
+  `?coi=1` opt-in unchanged).

@@ -159,8 +159,6 @@ def draw_overlay(frame, res):
     are skipped, exactly like MediaPipe's draw_landmarks()."""
     pose = res.pose_landmarks
     if pose:
-        pts = [(l.x, l.y) for l in pose
-               if l.visibility is None or l.visibility >= 0.5]
         # index-stable: build a lookup from landmark index -> point
         lm_pts = {i: (l.x, l.y) for i, l in enumerate(pose)
                   if l.visibility is None or l.visibility >= 0.5}
