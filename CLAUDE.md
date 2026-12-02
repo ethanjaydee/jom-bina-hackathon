@@ -149,49 +149,117 @@ ops fall back to CPU on WebGPU.
   wasm` chip visible, debug table: Holistic 14.7 ms avg / 19 ms p95,
   features 0.1 ms, delegate=GPU, EP=wasm for all 3 models.
 
-## ⚠️ CURRENT PROBLEM — needs assessment
+## Session 3: the 2–3 FPS root cause + full instrumentation
 
-**The user reports still averaging 2–3 FPS** on their machine, despite the
-above work measuring 27–28 FPS in my test environment. What I know:
+### What the user's overlay told us (input to this session)
 
-1. My measurements came from the in-app embedded browser (IAB) driving the
-   user's real webcam. The user presumably tests in their normal
-   Chrome/Edge — different GPU/driver/codecs could behave very differently.
-2. Possible causes to investigate, roughly ordered:
-   - **The user may be on the OLD cached bundle**: the worker failed
-     silently in earlier builds (importScripts bug) and fell back to the
-     server path; a hard refresh / cache clear / new incognito window
-     would rule this out. Check the "On-device · wasm" chip is present.
-   - **`?debug=1` overlay missing** = no worker stats arriving = worker
-     init failed again on their browser (e.g. module workers disabled,
-     COOP/COEP breaking a cross-origin resource, or the EP benchmark
-     failing on their GPU driver).
-   - **Holistic GPU delegate failing** on their GPU → CPU delegate
-     fallback (~42 ms/frame ≈ 20 FPS floor, not 2-3).
-   - **The runtime fallback probe misfiring**: if on-device measured < 12
-     fps it silently switched to the server path; a slow server path
-     (server on a busy machine, WS latency) could then show 2-3 FPS. The
-     chip disappearing + "Mod pelayan (peranti perlahan)" flash indicates
-     this. The server path itself was measured at ~24-30 FPS local.
-   - **Camera itself delivering few frames** (driver/privacy software),
-     or the browser throttling rVFC in a background window.
-   - **WASM single-threaded** (COI not honored) would be slower but not
-     2-3 FPS given the measured 6.7 ms SignNet.
-3. **First diagnostic steps for Claude**:
-   - Have the user open `http://localhost:8000/demo?debug=1` in a normal
-     Chrome window (foreground, hard-refresh with cache bypass) and read
-     the overlay: fps, delegate (GPU vs CPU), chosen EP per model, COI,
-     onnx runs/s. If the overlay never appears, the worker is failing —
-     check the browser console for worker errors.
-   - Check the bottom-left chip: "On-device · wasm" present? If absent,
-     the runtime fallback switched to the server path — then profile the
-     SERVER (ISYARATKU_PROFILE=1, `curl /api/profile`) to see whether
-     server-side Holistic is the bottleneck.
-   - `window.__isyaratku` in the page console exposes the same stats
-     object the overlay reads.
+fps 2.3, onnx runs/s 0.53, frames 81, delegate: GPU, EP bim/asl/spell =
+wasm (benchmarks 3.76/2.1/0.06 ms), COI=true, SAB=true, SIMD=true,
+threads=16. Classifiers were NOT the bottleneck: at 2.3 fps each frame
+cost ~430 ms in landmark detection or the capture→worker→result chain,
+and the overlay had no per-stage timings to say which.
+
+### ROOT CAUSE (three compounding bugs, all in the worker init path)
+
+Found by instrumenting (Step 1) and an isolated worker repro page
+(`/repro.html`, since removed):
+
+1. **`benchEngine` never awaited `makeEngine()`** (models.js): the async
+   factory returned a Promise, `engine.detect()` threw TypeError, the
+   try/catch swallowed it, and **every engine "failed"** →
+   `loadOnDeviceModels` threw "no landmark engine available" → worker
+   initError → the main thread's catch switched to the SERVER path.
+   The server path then ran at 2–3 fps on the user's machine (server
+   Holistic on a busy machine). The 27–28 fps test-browser session in
+   Session 2 predated the engine-benchmark refactor, so it never hit this.
+2. **`init()` read `models.engine.name` but models.js returns
+   `engineName`** (recognizer.worker.js): after the benchmark fix landed,
+   state construction threw "Cannot read properties of undefined (reading
+   'name')" — worker init failed AGAIN, same silent server fallback. (The
+   user's GPU-delegate 430 ms/frame measurement also fits: with the GPU
+   path on a software/slow driver, live detect averaged far over budget.)
+3. **COOP/COEP (COI) breaks the worker import path in this IAB browser**:
+   with `?coi=1`, the module worker's dynamic imports fail instantly
+   (cache partitioning + module re-import semantics) → immediate server
+   fallback. The user's Chrome reported COI=true (headers were added in
+   Session 2). **COI is not needed for performance** (single-threaded WASM
+   SignNet = 6.7 ms; measured on vs off: COI off = on-device pipeline
+   works, COI on = worker fails) → **COI is now OFF by default**, opt-in
+   via `?coi=1` (per-request) or `ISYARATKU_COI=1` (process-wide). ONNX
+   stays at numThreads = 1 without COI, which is fine.
+4. **tasks-vision module-worker limitation** (pre-existing, now handled):
+   only ONE landmarker can be created per wasm module evaluation
+   ("ModuleFactory not set" on the second). The server now mounts
+   `/mediapipe/wasm1..wasm6` aliases of the same wasm directory so each
+   landmarker (GPU, CPU, pose, hand) gets a distinct import URL.
+5. **120 s worker-init timeout was too tight** for a cold start that
+   benchmarks 3 engines + 2 EPs × 3 models (~100 s+ measured) → raised to
+   300 s; benchmark run counts trimmed (14→10 runs, 30→12 runs, warmup
+   5→3).
+
+### What was built (all steps of the task)
+
+- **Step 1 instrumentation**: per-frame rolling avg/p95 for main thread
+  (rVFC interval, createImageBitmap fallback, postMessage, frames dropped
+  worker-busy), worker (queue wait, VideoFrame→canvas blit, Holistic
+  detect, 258-row+overlay build, ONNX+gloss, result postMessage, busy %),
+  and end-to-end latency (capture → result receipt, main-thread clock —
+  worker clocks have a different time origin and are never mixed). The
+  overlay also reports the **ACTUAL** WebGL backend via
+  `WEBGL_debug_renderer_info` (renderer string + software flag:
+  SwiftShader/llvmpipe/Basic Render) plus COI/SAB/SIMD/threads/
+  visibility. Everything lands in `window.__isyaratku` and is dumped via
+  `console.table` every 5 s when `?debug=1` (profiling.debugTables).
+- **Step 2**: `?coi=1` / `ISYARATKU_COI=1` opt-in (default off) + tests.
+- **Step 3**: engine selection by real-frame-path benchmark at the
+  256×192 inference size (VideoFrame-wrapped source, matching live
+  texture upload); software-GL renderer strings skip the GPU delegate
+  entirely; runtime re-validation swaps to the pre-built alternate engine
+  when live detect averages > 90 ms; the decision is cached in
+  localStorage keyed by renderer string (re-validated by the runtime
+  switch). A third engine option (Pose+Hand landmarkers, slots assigned
+  by wrist proximity per spec §1) is benchmarked and used only when it
+  wins; `pose_landmarker.task` (5.5 MB) is now self-hosted.
+- **Step 4**: the runtime probe now judges **completed-result
+  throughput + p50 e2e latency** (probeDecision() in profiling.js —
+  pure, unit-tested with simulated slow results) and RETRIES while
+  undecidable instead of deciding once at t=6 s. An engine switch grants
+  a grace window before judging the new engine. Live-verified: a stalled
+  on-device loop produced reason:"stalled" → the app switched to the
+  server path and showed "Mod pelayan (peranti perlahan)".
+- **Step 5**: the worker now blits frames at **256×192** (the same
+  inference size the server path uses — 6× fewer pixels than the old
+  640×480 worker blit; landmarks are normalized so parity is unaffected),
+  one frame in flight, stale frames closed, engine created once per
+  session (mode changes never re-create it).
+
+### Verification (Session 3)
+
+- pytest **235 pass** (231 + 4 new COI-header tests); vitest **27 pass**
+  (17 parity + 10 probe); frontend rebuilt; parity fixtures unchanged.
+- Isolated worker repro (all engines through the aliased filesets):
+  `holistic-GPU 12.1 ms · holistic-CPU 27.6 ms · pose+hand 60.8 ms` on
+  the test machine's AMD Radeon 780M, EP picks wasm (bim 6.8 ms,
+  asl 3.6 ms, spell 0.1 ms), GL renderer "ANGLE (AMD…)" software=false.
+- Full app (`/demo?debug=1`): worker ready=true, engine=holistic-GPU
+  (bench 15.9 ms), ONNX 5.8 ms, e2e 88.6 ms avg, worker busy 78 %,
+  latest-frame-wins dropping as designed at capacity. COI on → worker
+  import path fails → (via the fixed fallback) server mode. COI off
+  (default) → on-device mode runs.
+- The IAB's virtualized GL is not representative of a real Chrome GPU;
+  final per-machine numbers should be read from the user's own
+  `?debug=1` overlay (console.table output is pasteable).
 
 ## Repo-specific gotchas (learned the hard way)
 
+- **Worker clock domains**: `performance.now()` in a Web Worker has a
+  DIFFERENT time origin than the main thread — never subtract a
+  main-thread timestamp from a worker one. e2e latency is measured
+  main-thread-side (VideoFrame construction → result receipt).
+- **tasks-vision 0.10.35 module-worker limits**: one landmarker per wasm
+  module evaluation (needs the `/mediapipe/wasmN` alias mounts), and
+  `localStorage` is unavailable in workers (the engine cache helpers
+  catch and no-op there — the cache only works where storage exists).
 - `profiling.py` at the repo root **shadows stdlib cProfile** when the
   repo root is on sys.path — breaks torch.onnx export and anything dynamo
   imports. `export_onnx.py` loads modules by file path to avoid it.
@@ -208,13 +276,15 @@ above work measuring 27–28 FPS in my test environment. What I know:
   measurements were reconstructed from the cache by inverting
   `train.normalize()`.
 
-## Files touched across both sessions
+## Files touched across all sessions
 
 server.py, demo.py, tests/test_server.py, tests/test_left_right.py (new),
 tests/fixtures/parity/ (new), docs/ondevice_spec.md (new), export_onnx.py
 (new), frontend: index.html, vite.config.js, package.json (+deps:
 @mediapipe/tasks-vision@0.10.35, onnxruntime-web@1.22.0, vitest,
 onnxruntime-node dev), public/models/ (new, ONNX + labels),
-public/mediapipe/ (self-hosted wasm + .task incl. module variant),
-src/ondevice/* (new), src/components/DebugOverlay.jsx (new),
+public/mediapipe/ (self-hosted wasm + .task incl. module variant +
+pose_landmarker.task), src/ondevice/* (new; profiling.js, models.js,
+recognizer.worker.js, useOnDeviceCamera.js and probe.test.js heavily
+reworked in Session 3), src/components/DebugOverlay.jsx (new),
 src/pages/Demo.jsx, src/hooks/useBrowserCamera.js.

@@ -361,6 +361,33 @@ class TestSpaRoutes:
         assert a.status_code == 200
         assert "javascript" in a.headers["content-type"]
 
+
+class TestCrossOriginIsolationSwitch:
+    """COOP/COEP headers: OFF by default (Step-2 measurement - COI is not
+    needed for perf and can disturb MediaPipe's GPU-delegate WebGL path),
+    ON with ?coi=1 per request or ISYARATKU_COI=1 for the process."""
+
+    def test_coi_off_by_default(self, client):
+        r = client.get("/api/state")
+        assert "Cross-Origin-Opener-Policy" not in r.headers
+        assert "Cross-Origin-Embedder-Policy" not in r.headers
+
+    def test_coi_on_with_query_param(self, client):
+        r = client.get("/api/state?coi=1")
+        assert r.headers.get("Cross-Origin-Opener-Policy") == "same-origin"
+        assert r.headers.get("Cross-Origin-Embedder-Policy") == "require-corp"
+
+    def test_coi_query_zero_is_off(self, client):
+        r = client.get("/api/state?coi=0")
+        assert "Cross-Origin-Opener-Policy" not in r.headers
+        assert "Cross-Origin-Embedder-Policy" not in r.headers
+
+    def test_coi_on_with_env(self, client, monkeypatch):
+        monkeypatch.setenv("ISYARATKU_COI", "1")
+        r = client.get("/api/state")
+        assert r.headers.get("Cross-Origin-Opener-Policy") == "same-origin"
+        assert r.headers.get("Cross-Origin-Embedder-Policy") == "require-corp"
+
     @pytest.mark.usefixtures("spa_built")
     def test_unknown_page_falls_back_to_spa(self, client):
         """Deep links unknown to FastAPI fall back to the SPA shell."""

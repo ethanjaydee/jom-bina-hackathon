@@ -110,11 +110,25 @@ app = FastAPI(title="IsyaratKu")
 # asset this app loads is same-origin (self-hosted models/wasm under
 # /models and /mediapipe; the Google Fonts CSS in index.html is
 # crossorigin-anonymous), so require-corp does not break anything.
+#
+# Step-2 measurement result (see CLAUDE.md "Session 3"): COI is NOT needed
+# for performance - single-threaded WASM measured 6.7 ms for SignNet vs
+# 20.2 ms on WebGPU - and on some browser/GPU-driver combos isolation
+# changes the WebGL/ANGLE context path that MediaPipe's GPU delegate rides
+# (the 2-3 fps symptom). COI is therefore DISABLED by default; opt back in
+# with ?coi=1 (per-request) or ISYARATKU_COI=1 (env, whole process).
+def _coi_enabled(request) -> bool:
+    if os.getenv("ISYARATKU_COI", "").lower() in ("1", "true", "yes"):
+        return True
+    return "coi" in request.query_params and request.query_params["coi"] not in ("0", "false")
+
+
 @app.middleware("http")
 async def _cross_origin_isolation_headers(request, call_next):
     response = await call_next(request)
-    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
-    response.headers["Cross-Origin-Embedder-Policy"] = "require-corp"
+    if _coi_enabled(request):
+        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        response.headers["Cross-Origin-Embedder-Policy"] = "require-corp"
     return response
 
 
@@ -1132,9 +1146,12 @@ def _compact_landmarks(lm, native=None):
     """Overlay landmarks -> minimal wire shape: only pose/left_hand/
     right_hand 2D points, rounded to 3 decimals (pose face points are kept
     because demo.py's extract() needs the full 33; the payload drops
-    nothing the overlay draws). >80% smaller than the 4-decimal full set."""
+    nothing the overlay draws). >80% smaller than the 4-decimal full set.
+    Low-visibility pose slots arrive as None (index-stable nulls from
+    _pack_landmarks) - they stay None on the wire, never subscripted."""
     def _pts(points):
-        return [[round(p[0], 3), round(p[1], 3)] for p in (points or [])]
+        return [None if p is None else [round(p[0], 3), round(p[1], 3)]
+                for p in (points or [])]
     out = {
         "pose": _pts(lm.get("pose")),
         "left_hand": _pts(lm.get("left_hand")),
@@ -2895,6 +2912,19 @@ app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
 if (DIST / "models").is_dir():
     app.mount("/models", StaticFiles(directory=DIST / "models"), name="models")
 if (DIST / "mediapipe").is_dir():
+    # Module-worker wasm re-evaluation aliases (see frontend
+    # ondevice/models.js): tasks-vision 0.10.35 clears self.ModuleFactory
+    # after the first landmarker, so each additional landmarker needs a
+    # distinct import URL for the same wasm directory. StaticFiles mounts
+    # do NOT normalize "/wasm/../wasm" paths and query strings land inside
+    # the built path, so we expose /mediapipe/wasmN aliases of the same
+    # directory instead (N = 1..6: 3 benchmark engines x 2 landmarkers for
+    # pose+hand, plus margin). Registered BEFORE the parent /mediapipe
+    # mount, or the parent would swallow them.
+    for _n in range(1, 7):
+        app.mount(f"/mediapipe/wasm{_n}",
+                  StaticFiles(directory=DIST / "mediapipe" / "wasm"),
+                  name=f"mediapipe-wasm-{_n}")
     app.mount("/mediapipe", StaticFiles(directory=DIST / "mediapipe"),
               name="mediapipe")
 # Static asset extensions that must NEVER fall back to the SPA shell: a
@@ -2910,12 +2940,30 @@ _STATIC_ASSET_EXTS = (".wasm", ".task", ".js", ".css", ".json", ".png",
 async def _spa_fallback(request, exc):
     """Unknown non-API paths return the SPA shell (client-side routing) -
     EXCEPT static asset extensions (missing .wasm/.task/.js/...), which get
-    a plain 404 so clients see a real miss instead of HTML-as-binary."""
+    a plain 404 so clients see a real miss instead of HTML-as-binary.
+    A real file in frontend/dist (e.g. /repro.html debug pages) is served
+    before the SPA fallback kicks in."""
     path = request.url.path
     if path.startswith(("/api/", "/assets/", "/video_feed")):
         return JSONResponse({"detail": "Not Found"}, status_code=404)
+    # a REAL file in frontend/dist (debug pages, worker scripts) is served
+    # even for asset extensions; only a genuine MISS falls through to 404
+    candidate = (DIST / path.lstrip("/")).resolve()
+    try:
+        inside = candidate.is_relative_to(DIST.resolve())
+    except AttributeError:  # py<3.9 compat
+        inside = str(candidate).startswith(str(DIST.resolve()))
+    if inside and candidate.is_file():
+        return FileResponse(candidate, headers={"Cache-Control": "no-cache"})
     if any(path.endswith(ext) for ext in _STATIC_ASSET_EXTS):
         return JSONResponse({"detail": "Not Found"}, status_code=404)
+    candidate = (DIST / path.lstrip("/")).resolve()
+    try:
+        inside = candidate.is_relative_to(DIST.resolve())
+    except AttributeError:  # py<3.9 compat
+        inside = str(candidate).startswith(str(DIST.resolve()))
+    if inside and candidate.is_file():
+        return FileResponse(candidate, headers={"Cache-Control": "no-cache"})
     return _spa()
 
 

@@ -196,32 +196,75 @@ export default function Demo() {
   }, []);
 
   // ---- runtime performance fallback probe ---------------------------------
-  // Measure the on-device loop's fps over its first ~3 seconds: if the
-  // machine can't sustain a healthy rate (headroom below the old
-  // server-mode ~15-20 fps), switch THIS session to the server path
-  // automatically. A small label shows the active mode either way.
+  // Judge the on-device loop on COMPLETED-RESULT throughput (frames the
+  // worker has finished and RETURNED, not camera frames and not frames
+  // posted to a busy worker) plus p50 end-to-end latency. The decision
+  // logic is probeDecision() in ondevice/profiling.js (unit-tested with
+  // simulated slow results). The probe RETRIES while undecidable: the old
+  // one-shot t=6s timer silently passed on slow machines because fewer
+  // than 8 stats samples had arrived - exactly the machines that needed
+  // the fallback. It also gives the worker's runtime engine switch (GPU ->
+  // CPU delegate) a chance to rescue the session BEFORE giving up on
+  // on-device mode, and re-arms after a switch so the alternate engine is
+  // judged on its own numbers.
   const perfProbeRef = useRef(null);
+  const probeSustainRef = useRef(null);          // retry interval handle
+  const clearProbeTimers = useCallback(() => {
+    clearTimeout(perfProbeRef.current);
+    perfProbeRef.current = null;
+    clearInterval(probeSustainRef.current);
+    probeSustainRef.current = null;
+  }, []);
+  const startServerFallback = useCallback(() => {
+    try { onDeviceCamRef.current.stop(); } catch { /* already stopped */ }
+    onDeviceRef.current = false;
+    setOnDevice(false);
+    setCamActive(false);
+    clearProbeTimers();
+    post("/api/start?source=browser").then((r) => {
+      if (r && r.ok) {
+        browserCam.start();
+        setCamActive(true);
+        flashStatus("Mod pelayan (peranti perlahan)");
+      }
+    });
+  }, [browserCam, flashStatus, clearProbeTimers]);
   const schedulePerfProbe = useCallback(() => {
-    if (perfProbeRef.current) return;            // already scheduled
+    clearProbeTimers();
+    let switchAttempted = false;                 // requested one engine switch
+    let switchDeadline = 0;                      // grace window after a switch
+    const judge = () => {
+      if (stopRequested.current) { clearProbeTimers(); return; }
+      const cam = onDeviceCamRef.current;
+      const healthy = cam.measureInitialFps();
+      if (healthy === true) {
+        clearProbeTimers();                      // healthy: stop probing
+        return;
+      }
+      if (healthy === false && !stopRequested.current) {
+        // BEFORE giving up on on-device mode: force the worker's engine
+        // switch (GPU -> CPU delegate) once and judge the NEW engine with
+        // a ~6s grace window - the slow engine was the measured problem,
+        // the alternate may well sustain 15+ fps.
+        const now = performance.now();
+        if (!switchAttempted) {
+          switchAttempted = true;
+          if (cam.requestEngineSwitch && cam.requestEngineSwitch()) {
+            switchDeadline = now + 6000;         // judge the alternate engine
+            return;                              // keep the interval running
+          }
+        }
+        if (now < switchDeadline) return;        // still inside the grace window
+        startServerFallback();
+      }
+      // healthy === null: still measuring - the interval retries
+    };
     perfProbeRef.current = setTimeout(() => {
       perfProbeRef.current = null;
-      const healthy = onDeviceCamRef.current.measureInitialFps();
-      if (healthy === false && !stopRequested.current) {
-        // too slow on THIS device: fall back to the server pipeline
-        try { onDeviceCamRef.current.stop(); } catch { /* already stopped */ }
-        onDeviceRef.current = false;
-        setOnDevice(false);
-        setCamActive(false);
-        post("/api/start?source=browser").then((r) => {
-          if (r && r.ok) {
-            browserCam.start();
-            setCamActive(true);
-            flashStatus("Mod pelayan (peranti perlahan)");
-          }
-        });
-      }
-    }, 6000);                                    // ~6s: 2s warm-up + 2s judged + margin
-  }, [browserCam, flashStatus]);
+      judge();
+      probeSustainRef.current = setInterval(judge, 2500);
+    }, 5000);                                    // first attempt after warm-up
+  }, [clearProbeTimers, startServerFallback]);
 
   const startCamera = useCallback(async () => {
     if (toggleInFlight.current) return;           // overlap guard (precise)
@@ -232,7 +275,9 @@ export default function Demo() {
     try {
       const useOnDevice = await probeOnDevice();
       if (useOnDevice) {
-        // on-device: no server camera session, everything local
+        // on-device: no server camera session, everything local. NOTE:
+        // restarts re-use the SAME worker pipeline (the landmarker is
+        // created once per session; mode changes never re-create it).
         await cam.start();
         setCamActive(true);
         schedulePerfProbe();                      // runtime fallback probe
@@ -276,15 +321,16 @@ export default function Demo() {
     toggleInFlight.current = true;
     setIsToggling(true);
     stopRequested.current = true;           // we WANT off: no auto-retries
-    try {
-      setCamActive(false);                  // unmount local <video> FIRST
-      if (onDeviceRef.current) {
-        onDeviceCamRef.current.stop();      // releases camera + models
-      } else {
-        browserCam.stop();
-        await post("/api/camera/stop");
-      }
-    } finally {
+      try {
+        setCamActive(false);                  // unmount local <video> FIRST
+        if (onDeviceRef.current) {
+          clearProbeTimers();
+          onDeviceCamRef.current.stop();      // releases camera + models
+        } else {
+          browserCam.stop();
+          await post("/api/camera/stop");
+        }
+      } finally {
       toggleInFlight.current = false;
       clearTimeout(toggleCooldown.current);
       toggleCooldown.current = setTimeout(() => setIsToggling(false), 400);
@@ -309,6 +355,7 @@ export default function Demo() {
       window.removeEventListener("beforeunload", onLeave);
       clearTimeout(toggleCooldown.current);
       toggleCooldown.current = null;
+      clearProbeTimers();
       stopCamera();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
