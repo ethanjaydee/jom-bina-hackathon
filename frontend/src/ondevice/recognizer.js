@@ -181,7 +181,23 @@ export class OnDeviceRecognizer {
     const conf = probs[i];
     this.lastTop = { label, conf: Math.round(conf * 10000) / 10000 };
     this.onEvent({ type: "top1", label, conf, mode: this.mode });
-    const confMin = this.confMin[this.mode] || 0.5;
+    // NO confidence threshold for BIM/ASL: the top-1 match always goes
+    // through to the consistency gate (the same gloss twice in a row
+    // commits), which alone guards against single noisy spikes. Spell mode
+    // keeps its own conf gate (dwell-based letter tracker, not a match).
+    if (this.mode !== "SPELL") {
+      if (this.pending && this.pending.label === label) {
+        if (this.committed[this.committed.length - 1] !== label) {
+          this.committed.push(label);
+        }
+        this.pending = null;
+        this.onEvent({ type: "committed_word", label });
+      } else {
+        this.pending = { label, conf: this.lastTop.conf };
+      }
+      return this._status();
+    }
+    const confMin = this.confMin.SPELL;
     if (conf >= confMin) {
       if (this.pending && this.pending.label === label) {
         if (this.committed[this.committed.length - 1] !== label) {

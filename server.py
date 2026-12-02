@@ -858,21 +858,18 @@ class FramePredictor:
         if top is None:                    # funnel skipped: degrade, never crash
             with self.lock:
                 return self._sequence_status(now)
-        conf_min = worker.asl_conf_min if (mode == "ASL" and
-                                           worker.asl_model is not None) \
-            else worker.bim_conf_min
         sign, conf = top[0]
         with self.lock:
             self.last_top = (sign, round(float(conf), 4))
-            if conf >= conf_min:
-                # consistency gate: the same gloss twice in a row commits,
-                # so a single noisy spike cannot emit a word
-                if self.pending and self.pending[-1][0] == sign:
-                    if sign not in self.committed or self.committed[-1] != sign:
-                        self.committed.append(sign)
-                    self.pending = []
-                else:
-                    self.pending = [(sign, round(float(conf), 4))]
+            # NO confidence threshold: the top-1 match always goes through
+            # to the consistency gate (the same gloss twice in a row
+            # commits), which alone guards against single noisy spikes
+            if self.pending and self.pending[-1][0] == sign:
+                if sign not in self.committed or self.committed[-1] != sign:
+                    self.committed.append(sign)
+                self.pending = []
+            else:
+                self.pending = [(sign, round(float(conf), 4))]
             return self._sequence_status(now)
 
     def _sequence_status(self, now):
@@ -1300,21 +1297,19 @@ class KeypointPredictor:
         try:
             if mode == "ASL" and self.worker.asl_model is not None:
                 top = classify_asl(self.worker.asl_model, clip, self.worker.asl_classes)
-                conf_min = self.worker.asl_conf_min
             else:
                 top = classify(self.worker.model, clip, self.worker.classes)
-                conf_min = self.worker.bim_conf_min
             sign, conf = top[0]
             self.last_top = (sign, round(float(conf), 4))
-            if conf >= conf_min:
-                # consistency gate: the same gloss twice in a row commits,
-                # so a single noisy spike cannot emit a word
-                if self.pending and self.pending[-1][0] == sign:
-                    if sign not in self.committed or self.committed[-1] != sign:
-                        self.committed.append(sign)
-                    self.pending = []
-                else:
-                    self.pending = [(sign, round(float(conf), 4))]
+            # NO confidence threshold: the top-1 match always goes through
+            # to the consistency gate (the same gloss twice in a row
+            # commits), which alone guards against single noisy spikes
+            if self.pending and self.pending[-1][0] == sign:
+                if sign not in self.committed or self.committed[-1] != sign:
+                    self.committed.append(sign)
+                self.pending = []
+            else:
+                self.pending = [(sign, round(float(conf), 4))]
         except Exception as e:
             print(f"keypoint predictor: inference failed ({type(e).__name__}: {e})",
                   file=sys.stderr, flush=True)
