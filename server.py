@@ -69,6 +69,13 @@ STREAM_INFER_W = 256
 STREAM_INFER_H = 192
 STREAM_INFER_SIZE = (STREAM_INFER_W, STREAM_INFER_H)
 
+# Cap ATen's intra-op pool: SignNet inference is small (30x351 tensors), so
+# the default one-thread-per-core pool costs more in scheduler contention
+# than it saves (measured: classify p95 15.8 -> 15.2 ms, concurrent Holistic
+# p95 37.5 -> 34.3 ms with MediaPipe's XNNPACK pool running alongside).
+# Must be set before the first model load.
+torch.set_num_threads(int(os.getenv("ISYARATKU_TORCH_THREADS", "2")))
+
 # Minimum live confidence for a word/letter to be committed into the gloss
 # strip. Calibrated against the trained models' validation confidence
 # distributions (BIM val mean ~0.86, ASL val mean ~0.52, Spell val mean
