@@ -36,10 +36,12 @@ COPY requirements-deploy.txt ./
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements-deploy.txt
 
-# app code + model artifacts (voice/ clips are desktop-demo only - excluded)
+# app code + model artifacts. voice/ ships too: the /words page's play
+# buttons and the demo.py speech use the pre-generated clips (~1.7 MB).
 COPY server.py translator.py train.py train_asl.py train_spell.py \
      demo.py profiling.py ./
 COPY out/ out/
+COPY voice/ voice/
 COPY holistic_landmarker.task hand_landmarker.task ./
 
 # built SPA from stage 1
