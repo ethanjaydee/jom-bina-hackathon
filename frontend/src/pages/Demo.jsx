@@ -282,6 +282,15 @@ export default function Demo() {
   // coords, extracted server-side by the original Python MediaPipe Holistic
   // pipeline - no ML runs in the browser) and are drawn mirrored (x -> 1-x)
   // so the nodes sit 1:1 on the user's fingers in the mirrored preview.
+  //
+  // LOOK: this mirrors demo.py's drawing EXACTLY - the same MediaPipe
+  // draw_landmarks() default look: RED filled dots (one per landmark, with
+  // a thin WHITE ring) connected by thin WHITE lines, and ONLY the official
+  // MediaPipe connection topologies (POSE_LANDMARKS: 35 edges,
+  // HAND_CONNECTIONS: 21 edges). Landmarks the server reports below
+  // visibility 0.5 are skipped, exactly like draw_landmarks does. No teal,
+  // no body-trapezoid, no nose-fan: those came from a hand-written edge
+  // list that is gone now.
   useEffect(() => {
     if (!effectiveActive) return undefined;
     const canvas = overlayCanvasRef.current;
@@ -289,7 +298,16 @@ export default function Demo() {
     if (!canvas || !video) return undefined;
     const ctx = canvas.getContext("2d");
 
-    // MediaPipe hand skeleton topology (21 landmarks)
+    // MediaPipe POSE_LANDMARKS topology (35 edges) - identical to
+    // mp_vision.PoseLandmarksConnections.POSE_LANDMARKS that demo.py draws
+    const POSE_CONNECTIONS = [
+      [0, 1], [1, 2], [2, 3], [3, 7], [0, 4], [4, 5], [5, 6], [6, 8],
+      [9, 10], [11, 12], [11, 13], [13, 15], [15, 17], [15, 19], [15, 21],
+      [17, 19], [12, 14], [14, 16], [16, 18], [16, 20], [16, 22], [18, 20],
+      [11, 23], [12, 24], [23, 24], [23, 25], [24, 26], [25, 27], [26, 28],
+      [27, 29], [28, 30], [29, 31], [30, 32], [27, 31], [28, 32],
+    ];
+    // MediaPipe HAND_CONNECTIONS topology (21 edges)
     const HAND_CONNECTIONS = [
       [0, 1], [1, 2], [2, 3], [3, 4],
       [0, 5], [5, 6], [6, 7], [7, 8],
@@ -297,20 +315,15 @@ export default function Demo() {
       [9, 13], [13, 14], [14, 15], [15, 16],
       [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
     ];
-    // MediaPipe pose skeleton topology (subset of POSE_LANDMARKS, like
-    // demo.py draws: torso, arms, head) - the teal constellation is always
-    // visible on the body so tracking is obvious even before hands appear
-    const POSE_CONNECTIONS = [
-      [11, 12],                          // shoulders
-      [11, 23], [12, 24],                // torso
-      [23, 24],                          // hips
-      [11, 13], [13, 15], [12, 14], [14, 16],   // arms
-      [15, 17], [16, 18], [17, 19], [18, 20],   // wrists to hands
-      [19, 21], [20, 22], [9, 10],       // face sides + ears
-      [1, 2], [0, 1], [0, 2], [0, 3], [0, 4], [0, 5], [0, 6],   // head fan
-    ];
-    const handColor = "rgba(250, 204, 21, 0.95)";
-    const poseColor = "rgba(45, 212, 191, 0.85)";
+    // demo.py / draw_landmarks defaults: red dots + white lines. MediaPipe's
+    // WHITE is (224,224,224) BGR; a pure #ffffff reads the same at 2px.
+    const DOT_COLOR = "#ff0000";
+    const RING_COLOR = "#ffffff";
+    const LINE_COLOR = "#ffffff";
+    // demo.py draws radius-2 dots / thickness-2 lines on 640x480 video.
+    // Scale by canvas WIDTH so the look matches at any element size.
+    const dotRadius = () => Math.max(2, canvas.width / 320);
+    const lineWidth = () => Math.max(1.5, canvas.width / 320);
     // TIME-BASED smoothing: 0.65 of the remaining distance closed per 60 Hz
     // display frame, so the glide speed is identical on 60 / 120 / 144 Hz
     // screens (a fixed per-frame factor would run 2x faster at 120 Hz).
@@ -342,49 +355,38 @@ export default function Demo() {
       };
     };
 
-    const drawPose = (pts) => {
-      if (!pts || pts.length < 25) return;
-      // skeleton lines
-      ctx.strokeStyle = poseColor;
-      ctx.lineWidth = 2;
-      for (const [a, b] of POSE_CONNECTIONS) {
+    // One generic renderer for both pose and hand: draw the given edge
+    // topology as white lines, then red-filled dots (with white rings) on
+    // every supplied point - exactly the draw_landmarks() order and look.
+    const drawGroup = (pts, connections) => {
+      if (!pts || !pts.length) return;
+      // x is mirrored (1 - x): the <video> preview is CSS-mirrored
+      const px = (p) => (1 - pointX(p)) * canvas.width;
+      const py = (p) => pointY(p) * canvas.height;
+      const lw = lineWidth();
+      const r = dotRadius();
+      ctx.strokeStyle = LINE_COLOR;
+      ctx.lineWidth = lw;
+      for (const [a, b] of connections) {
         const pa = pts[a];
         const pb = pts[b];
         if (!isValidPoint(pa) || !isValidPoint(pb)) continue;
         ctx.beginPath();
-        ctx.moveTo((1 - pointX(pa)) * canvas.width, pointY(pa) * canvas.height);
-        ctx.lineTo((1 - pointX(pb)) * canvas.width, pointY(pb) * canvas.height);
+        ctx.moveTo(px(pa), py(pa));
+        ctx.lineTo(px(pb), py(pb));
         ctx.stroke();
       }
-      // node for every landmark (all 33)
-      ctx.fillStyle = poseColor;
+      // dots AFTER lines (aesthetically better - same as draw_landmarks):
+      // white ring at r*1.2 (min r+1), red fill at r
       for (const p of pts) {
         if (!isValidPoint(p)) continue;
         ctx.beginPath();
-        ctx.arc((1 - pointX(p)) * canvas.width, pointY(p) * canvas.height, 2.5, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    };
-
-    const drawHand = (pts) => {
-      if (!pts || pts.length < 21) return;
-      ctx.strokeStyle = handColor;
-      ctx.lineWidth = 2;
-      for (const [a, b] of HAND_CONNECTIONS) {
-        const pa = pts[a];
-        const pb = pts[b];
-        if (!isValidPoint(pa) || !isValidPoint(pb)) continue;
-        ctx.beginPath();
-        ctx.moveTo((1 - pointX(pa)) * canvas.width, pointY(pa) * canvas.height);
-        ctx.lineTo((1 - pointX(pb)) * canvas.width, pointY(pb) * canvas.height);
+        ctx.arc(px(p), py(p), Math.max(r + 1, r * 1.2), 0, Math.PI * 2);
+        ctx.strokeStyle = RING_COLOR;
         ctx.stroke();
-      }
-      // bright circular node for EVERY landmark (all 21)
-      ctx.fillStyle = handColor;
-      for (const p of pts) {
-        if (!isValidPoint(p)) continue;
         ctx.beginPath();
-        ctx.arc((1 - pointX(p)) * canvas.width, pointY(p) * canvas.height, 4, 0, Math.PI * 2);
+        ctx.arc(px(p), py(p), r, 0, Math.PI * 2);
+        ctx.fillStyle = DOT_COLOR;
         ctx.fill();
       }
     };
@@ -414,9 +416,9 @@ export default function Demo() {
       const prev = dispLmRef.current;
       dispLmRef.current = prev ? lerpLm(prev, lm, dtMs) : lm;
       const shown = dispLmRef.current;
-      drawPose(shown.pose);
-      drawHand(shown.left_hand || shown.leftHand);
-      drawHand(shown.right_hand || shown.rightHand);
+      drawGroup(shown.pose, POSE_CONNECTIONS);
+      drawGroup(shown.left_hand || shown.leftHand, HAND_CONNECTIONS);
+      drawGroup(shown.right_hand || shown.rightHand, HAND_CONNECTIONS);
     };
     draw();
     return () => {
@@ -576,16 +578,18 @@ export default function Demo() {
                   <span className="w-1 h-2 rounded-full" style={{ background: "#2dd4bf" }} />
                 </div>
 
-                {/* live latency/FPS readout — verified in real time */}
+                {/* live latency/FPS readout — bottom-left, clear of the
+                    top-left WordHud card and the bottom-right visualizer */}
                 {effectiveActive && browserCam.perf && (
                   <div
-                    className="absolute top-3 left-3 z-10 font-label-sm font-bold pointer-events-none"
+                    className="absolute bottom-3 left-3 z-10 font-label-sm font-bold pointer-events-none"
                     style={{
-                      color: "rgba(45,212,191,0.9)",
-                      background: "rgba(5,8,24,0.55)",
+                      color: "rgba(45,212,191,0.75)",
+                      background: "rgba(5,8,24,0.45)",
                       borderRadius: 999,
-                      padding: "0.25rem 0.6rem",
+                      padding: "0.2rem 0.55rem",
                       letterSpacing: "0.02em",
+                      opacity: 0.85,
                     }}
                   >
                     ~{browserCam.perf.fps} FPS • {browserCam.perf.latencyMs} ms

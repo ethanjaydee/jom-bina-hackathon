@@ -898,6 +898,35 @@ class TestBrowserFrameSource:
         assert src.read(timeout=0.1)[0] is True   # frame 1 discarded, frame 2 read
 
 
+class TestLandmarkVisibilityGate:
+    """demo.py's draw_landmarks() skips pose landmarks with visibility <
+    0.5; the server now applies the SAME gate before sending points, so the
+    website overlay draws exactly the points demo.py would have drawn."""
+
+    def test_low_visibility_pose_points_dropped(self):
+        from conftest import FakeLandmark
+        lms = [FakeLandmark(0.1 * i, 0.2, 0.0, 0.9) for i in range(33)]
+        lms[0].visibility = 0.4          # below threshold: dropped
+        lms[17].visibility = 0.499       # below threshold: dropped
+        lms[31].visibility = 0.5         # exactly at: kept (>= semantics)
+        packed = server._pack_landmarks(lms)
+        assert len(packed) == 31          # 33 - 2 dropped
+        assert packed[0] == [0.1, 0.2]    # landmark 0 dropped, 1 is first kept
+        assert [round(0.1 * 31, 4), 0.2] in packed  # boundary landmark 31 kept
+
+    def test_hand_landmarks_have_no_visibility(self):
+        """Hand landmarks carry no visibility attribute and always pass."""
+        from conftest import FakeLandmark
+        lms = [FakeLandmark(0.1 * i, 0.2, 0.0) for i in range(21)]
+        for l in lms:
+            l.visibility = None
+        assert len(server._pack_landmarks(lms)) == 21
+
+    def test_visibility_threshold_matches_mediapipe(self):
+        """The gate constant equals draw_landmarks' 0.5 cutoff."""
+        assert server._LM_VISIBILITY_THRESHOLD == 0.5
+
+
 class TestLatestFrameReader:
     """The local-mode capture thread: newest frame only, never a queue."""
 
@@ -1102,7 +1131,12 @@ class TestNoBrowserMediaPipe:
         """/demo draws the LIGHTWEIGHT 2D points returned by WS /ws/stream on
         the overlay canvas (60 FPS rAF loop with 0.65 lerp smoothing, canvas
         synced to videoWidth/videoHeight, mirrored draw of all 21 nodes) -
-        without running any ML in the browser."""
+        without running any ML in the browser.
+
+        The overlay reproduces demo.py's draw_landmarks() look exactly: RED
+        filled dots with thin WHITE rings, thin WHITE connection lines, and
+        ONLY the official MediaPipe connection topologies (POSE_LANDMARKS +
+        HAND_CONNECTIONS) - no teal, no hand-written extra edges."""
         demo = (ROOT / "frontend" / "src" / "pages" / "Demo.jsx").read_text(encoding="utf-8")
         assert "canvas.width = video.videoWidth" in demo
         assert "canvas.height = video.videoHeight" in demo
@@ -1110,12 +1144,27 @@ class TestNoBrowserMediaPipe:
         assert "landmarksRef" in demo
         # bone connections + circular nodes for all 21 landmarks
         assert "ctx.arc" in demo and "HAND_CONNECTIONS" in demo
+        # demo.py look: red dots, white rings/lines, official topologies
+        assert 'const DOT_COLOR = "#ff0000"' in demo
+        assert 'const RING_COLOR = "#ffffff"' in demo
+        assert 'const LINE_COLOR = "#ffffff"' in demo
+        # the exact MediaPipe POSE_LANDMARKS 35-edge topology (demo.py's
+        # draw set) - the hand-written teal body-trapezoid + nose-fan list
+        # is gone
+        assert "[15, 17], [15, 19], [15, 21]" in demo
+        assert "[0, 1], [1, 2], [2, 3], [3, 7], [0, 4], [4, 5], [5, 6], [6, 8]" in demo
+        assert "drawGroup" in demo and "POSE_CONNECTIONS" in demo
+        # dots drawn after lines, ring then fill (draw_landmarks order)
+        assert demo.index("for (const [a, b] of connections)") < demo.index("Math.max(r + 1, r * 1.2)")
         # 60 FPS lerp smoothing between the previous and latest landmarks
         # (TIME-BASED: frame-rate independent on 60/120/144 Hz displays)
         assert "const LERP_60 = 0.65" in demo
         assert "Math.pow(1 - LERP_60" in demo
         assert "dispLmRef" in demo and "prevLmRef" in demo
-        # live latency/FPS readout on the video card
+        # live latency/FPS readout: BOTTOM-LEFT corner of the feed (clear of
+        # the top-left WordHud card)
+        assert "bottom-3 left-3" in demo
+        assert "top-3 left-3" not in demo
         assert "FPS •" in demo and "latencyMs" in demo
 
 

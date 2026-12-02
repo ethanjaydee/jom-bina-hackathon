@@ -166,13 +166,25 @@ def _publish_landmarks(landmarks):
     STATE.landmarks = landmarks
 
 
+# Same visibility cutoff MediaPipe's draw_landmarks() applies before drawing
+# (demo.py's look): pose landmarks below it are not drawn at all.
+_LM_VISIBILITY_THRESHOLD = 0.5
+
+
 def _pack_landmarks(lms):
     """Landmark list -> fresh [[x, y], ...] (normalized, rounded). Reads the
     result immutably and allocates a new list, so one frame's landmarks can
-    never overwrite another mid-read."""
+    never overwrite another mid-read.
+
+    Visibility gate: landmarks with visibility < 0.5 are dropped, matching
+    demo.py's draw_landmarks() behavior (hand landmarks carry no visibility
+    and always pass). The client draws every point it receives, so the
+    website overlay shows exactly the points demo.py would have drawn."""
     if not lms:
         return []
-    return [[round(l.x, 4), round(l.y, 4)] for l in lms]
+    return [[round(l.x, 4), round(l.y, 4)] for l in lms
+            if getattr(l, "visibility", None) is None
+            or l.visibility >= _LM_VISIBILITY_THRESHOLD]
 
 
 def _landmarks_json(res, frame):
