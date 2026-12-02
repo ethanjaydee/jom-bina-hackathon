@@ -4,10 +4,16 @@
  *
  * Sequence modes (BIM/ASL): 30-frame sliding window over raw (258,) rows,
  * contiguous hand-present span as the clip, newest 30 kept, inference every
- * frame once MIN_ACTIVE_FRAMES hand frames are buffered, consistency gate
- * of 2 before a gloss commits, 1.6s hands-away pause ends the sentence.
+ * frame once MIN_ACTIVE_FRAMES hand frames are buffered, then a wall-clock
+ * hold gate (GLOSS_HOLD_SECONDS) before a gloss commits, 1.6s hands-away
+ * pause ends the sentence.
  *
- * Spell mode: dwell 1.0s, cooldown 0.6s, auto-commit 2.5s, conf_min 0.6.
+ * Spell mode: dwell 1.0s, cooldown 0.6s, auto-commit 2.5s, conf_min 0.6
+ * (Spell behavior is UNCHANGED - it already has its own 1s dwell).
+ *
+ * GLOSS_HOLD_SECONDS / GLOSS_HOLD_GRACE_SECONDS must stay in sync with
+ * demo.py's GLOSS_HOLD_SECONDS / GLOSS_HOLD_GRACE_SECONDS (Python mirror
+ * of this hold logic); hold.test.js fails if they diverge.
  */
 
 export const SEQ = {
@@ -16,6 +22,8 @@ export const SEQ = {
   INFER_EVERY: 1,
   FIXED_LEN: 30,
   PAUSE_S: 1.6,
+  GLOSS_HOLD_SECONDS: 1.0,
+  GLOSS_HOLD_GRACE_SECONDS: 0.25,
 };
 
 export const SPELL = {
@@ -71,7 +79,7 @@ export class OnDeviceRecognizer {
     this.active = 0;         // hand-present frames since reset
     this.frameCount = 0;
     this.lastTop = null;     // {label, conf}
-    this.pending = null;     // {label, conf} awaiting consistency
+    this.hold = new GlossHoldState();   // wall-clock hold gate (BIM/ASL)
     this.committed = [];
     this.lastHandsAt = null;
     this._pendingDone = null;
@@ -111,12 +119,14 @@ export class OnDeviceRecognizer {
         now - this.lastHandsAt >= SEQ.PAUSE_S) {
       this._pendingDone = this.committed.slice();
       this.committed = [];
-      this.pending = null;
       this.buffer = [];
       this.active = 0;
       this.frameCount = 0;
       this.lastHandsAt = null;
     }
+    // hands leaving the frame releases the active hold immediately (the
+    // hold gate's hands_left: a new sign needs its own full 1s hold)
+    if (!hands) this.hold.handsLeft();
 
     const infer = this.frameCount >= SEQ.INFER_EVERY &&
                   this.active >= SEQ.MIN_ACTIVE_FRAMES;
@@ -129,10 +139,11 @@ export class OnDeviceRecognizer {
   }
 
   /** Feed a frame WITHOUT running the model: the cadence layer calls this
-   * on skipped frames so the sliding buffer, active counter and pause
-   * clock stay in sync with the server pipeline's frame accounting. The
-   * model's lastTop is reused between cadence runs (unchanged output: the
-   * consistency gate only samples predictions at gate-check moments). */
+   * on skipped frames so the sliding buffer, active counter, pause clock
+   * and the hold gate's hands-left release stay in sync with the server
+   * pipeline's frame accounting. The model's lastTop is reused between
+   * cadence runs (the hold clock only advances on model-run moments, but
+   * hands leaving always releases the hold, even on a skipped frame). */
   async feedQuiet(row) {
     const now = this.now();
     this.buffer.push(row);
@@ -147,12 +158,12 @@ export class OnDeviceRecognizer {
         this.lastHandsAt !== null && now - this.lastHandsAt >= SEQ.PAUSE_S) {
       this._pendingDone = this.committed.slice();
       this.committed = [];
-      this.pending = null;
       this.buffer = [];
       this.active = 0;
       this.frameCount = 0;
       this.lastHandsAt = null;
     }
+    if (!handsPresent(row)) this.hold.handsLeft();
     return this._status();
   }
 
@@ -180,36 +191,20 @@ export class OnDeviceRecognizer {
     const label = labels[i];
     const conf = probs[i];
     this.lastTop = { label, conf: Math.round(conf * 10000) / 10000 };
-    this.onEvent({ type: "top1", label, conf, mode: this.mode });
-    // NO confidence threshold for BIM/ASL: the top-1 match always goes
-    // through to the consistency gate (the same gloss twice in a row
-    // commits), which alone guards against single noisy spikes. Spell mode
-    // keeps its own conf gate (dwell-based letter tracker, not a match).
-    if (this.mode !== "SPELL") {
-      if (this.pending && this.pending.label === label) {
-        if (this.committed[this.committed.length - 1] !== label) {
-          this.committed.push(label);
-        }
-        this.pending = null;
-        this.onEvent({ type: "committed_word", label });
-      } else {
-        this.pending = { label, conf: this.lastTop.conf };
-      }
-      return this._status();
-    }
-    const confMin = this.confMin.SPELL;
-    if (conf >= confMin) {
-      if (this.pending && this.pending.label === label) {
-        if (this.committed[this.committed.length - 1] !== label) {
-          this.committed.push(label);
-        }
-        this.pending = null;
-        this.onEvent({ type: "committed_word", label });
-      } else {
-        this.pending = { label, conf: this.lastTop.conf };
-      }
-    } else {
-      this.pending = null;
+    // top1 carries the hold window (seconds, this clock) so the HUD can
+    // draw the fill bar; the worker forwards it to the main thread as-is
+    this.onEvent({ type: "top1", label, conf, mode: this.mode,
+                   holdLabel: this.hold ? this.hold.label : null,
+                   holdSince: this.hold ? this.hold.since : 0, now });
+    // BIM/ASL: the wall-clock hold gate (a gloss commits only after being
+    // the qualifying top-1 for GLOSS_HOLD_SECONDS; conf >= confMin, with a
+    // GLOSS_HOLD_GRACE_SECONDS flicker tolerance). Spell mode keeps its
+    // own dwell-based letter tracker and never reaches this branch.
+    const confMin = this.confMin[this.mode] || 0;
+    const registered = this.hold.update(label, conf, confMin, now);
+    if (registered) {
+      this.committed.push(registered);
+      this.onEvent({ type: "committed_word", label: registered });
     }
     return this._status();
   }
@@ -269,6 +264,69 @@ export class OnDeviceRecognizer {
       this.onEvent({ type: "sentence", words: [word] });
     }
     return word;
+  }
+}
+
+/** Wall-clock hold gate for BIM/ASL glosses — the JS mirror of demo.py's
+ * GlossHoldTracker (same constants, same semantics; hold.test.js pins the
+ * constants together). A gloss registers only when the SAME top-1 label
+ * stayed qualifying (conf >= confMin) for GLOSS_HOLD_SECONDS; a flicker
+ * (label change or confidence dip) shorter than the grace is bridged, a
+ * longer one resets the hold. After registering, the label is locked until
+ * released (a different sign, or hands leaving the frame). */
+class GlossHoldState {
+  constructor() { this.reset(); }
+  reset() {
+    this.label = null;       // label under hold (null = no hold)
+    this.since = 0;          // wall time (s) the current hold started
+    this.flicker = null;     // wall time (s) a grace-window interruption began
+    this.locked = null;      // label that already registered (no repeats)
+    this.last = null;        // last registered label
+    this.lastAt = 0;         // wall time (s) it registered
+  }
+  _release() {
+    this.label = null;
+    this.since = 0;
+    this.flicker = null;
+    this.locked = null;
+  }
+  handsLeft() { this._release(); }
+
+  update(label, conf, confMin, now,
+         holdS = SEQ.GLOSS_HOLD_SECONDS, graceS = SEQ.GLOSS_HOLD_GRACE_SECONDS) {
+    const qualifying = label != null && conf != null && conf >= confMin;
+    if (this.flicker != null) {
+      if (now - this.flicker > graceS) {
+        this._release();               // interruption outlasted the grace
+      } else if (label === this.label && qualifying) {
+        this.flicker = null;           // bridged: the hold lives on
+      } else {
+        return null;                   // still inside the grace window
+      }
+    }
+    if (!qualifying) {
+      if (this.flicker == null) this.flicker = now;   // grace window opens
+      return null;
+    }
+    if (this.flicker != null) this.flicker = null;    // dip ended on a new label
+    if (this.label != null && label !== this.label) {
+      if (this.flicker == null) this.flicker = now;   // label change: grace opens
+      return null;
+    }
+    if (this.label == null) {
+      this.label = label;              // a fresh hold starts now
+      this.since = now;
+      return null;
+    }
+    if (now - this.since >= holdS && this.locked == null) {
+      if (label !== this.last || now - this.lastAt >= holdS) {
+        this.last = label;
+        this.lastAt = now;
+        this.locked = label;           // once: until released
+        return label;
+      }
+    }
+    return null;
   }
 }
 

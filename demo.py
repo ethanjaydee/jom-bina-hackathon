@@ -63,6 +63,12 @@ PRE_ROLL = 5           # frames kept from just before the sign started
 MIN_LEN = 10           # ignore clips shorter than this (accidental twitches)
 MAX_LEN = 150          # force-classify clips longer than this
 SENTENCE_PAUSE = 3.0   # seconds without signing that end a sentence
+GLOSS_HOLD_SECONDS = 1.0     # a BIM/ASL sign registers only after its top-1
+                             # prediction stays stable (conf >= conf_min)
+                             # for this long (wall-clock, not frame counts)
+GLOSS_HOLD_GRACE_SECONDS = 0.25   # brief flicker tolerance inside the hold:
+                                 # a prediction dip/change shorter than this
+                                 # never resets the hold timer
 SPEAK_MODE = "word"    # "word": say each word right after it is recognized
                        # "sentence": say all the words of the sentence when the pause ends
                        # "off": no sound
@@ -240,6 +246,102 @@ class SentenceBuilder:
             done, self.signs = self.signs, []
             return done
         return None
+
+
+class GlossHoldTracker:
+    """Wall-clock hold gate for BIM/ASL glosses (the JS mirror is the
+    OnDeviceRecognizer sequence path in frontend/src/ondevice/recognizer.js).
+
+    A gloss registers only when the SAME top-1 label has stayed the top
+    prediction with confidence >= conf_min for GLOSS_HOLD_SECONDS. Timers
+    are wall-clock (the ONNX/torch cadence runs every 3rd frame and fps
+    varies, so frame counts would lie). A brief flicker - the label changes
+    or confidence dips for less than GLOSS_HOLD_GRACE_SECONDS - is ignored
+    without resetting the hold; a longer one resets it.
+
+    Duplicate suppression: after a label registers, the SAME label cannot
+    register again until it is RELEASED (a different sign, or the hands
+    leaving the frame); a re-registration then needs its own full hold, so
+    a sign held for 5 seconds still registers exactly once.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.label = None        # label under hold (None = no hold)
+        self.since = 0.0         # wall time the current hold started
+        self.flicker = None      # wall time a grace-window interruption began
+        self.locked = None       # label that already registered (no repeats)
+        self.last = None         # last registered label
+        self.last_at = 0.0       # wall time it registered
+
+    def _release(self):
+        """Drop the current hold + flicker; the cooldown (last/last_at)
+        survives so a released sign still cannot re-register instantly."""
+        self.label = None
+        self.since = 0.0
+        self.flicker = None
+        self.locked = None
+
+    def update(self, label, conf, conf_min, now, hold_s=None, grace_s=None):
+        """Feed the latest top-1 prediction (hands present, post-inference).
+        Returns the registered label, or None while the hold continues.
+        Runs inside the caller's lock."""
+        hold = GLOSS_HOLD_SECONDS if hold_s is None else hold_s
+        grace = GLOSS_HOLD_GRACE_SECONDS if grace_s is None else grace_s
+        qualifying = label is not None and conf is not None and conf >= conf_min
+
+        if self.flicker is not None:
+            if now - self.flicker > grace:
+                self._release()           # flicker outlasted the grace
+            elif label == self.label and qualifying:
+                self.flicker = None       # interruption bridged: hold lives
+            else:
+                return None               # still inside the grace window
+                # NOTE: while the flicker window is open, a DIFFERENT label
+                # is treated as the potential new steady sign: if it stays
+                # past the grace, the release above restarts the hold from
+                # it; if the original label returns in time, the bridge
+                # keeps the hold alive. Either way nothing registers here.
+
+        if not qualifying:
+            # below the gate (label missing or conf < conf_min): open the
+            # grace window; if it outlasts the grace, the hold resets
+            if self.flicker is None:
+                self.flicker = now
+            return None
+        if self.flicker is not None:
+            # qualifying again while the flicker window is open: the bridge
+            # above only fired for the HELD label, so this qualifying label
+            # differs - a below-gate dip that ended on a NEW steady sign.
+            # If the dip already outlasted the grace the hold was released
+            # above; otherwise close the window and treat the new label as
+            # the interruption (same handling as a plain label change).
+            self.flicker = None
+
+        if self.label is not None and label != self.label:
+            if self.flicker is None:
+                self.flicker = now        # changed label: grace window opens
+            return None
+        if self.label is None:
+            self.label = label            # a fresh hold starts now
+            self.since = now
+            return None
+
+        # same qualifying label, no flicker: the hold clock runs
+        if now - self.since >= hold and self.locked is None:
+            if label != self.last or now - self.last_at >= hold:
+                self.last = label
+                self.last_at = now
+                self.locked = label       # once: until released
+                return label
+        return None
+
+    def hands_left(self):
+        """Hands left the frame: the hold releases immediately (a new hold
+        must build from scratch; the cooldown still guards repeats)."""
+        self._release()
 
 
 def clip_name(gloss):

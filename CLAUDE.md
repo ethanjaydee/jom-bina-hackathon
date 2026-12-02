@@ -16,9 +16,9 @@ an UNRESOLVED performance discrepancy that needs assessment.
 - **Run**: `venv/Scripts/python -m uvicorn server:app --host 0.0.0.0
   --port 8000`, then open `http://localhost:8000/demo` (frontend must be
   built: `cd frontend && npm run build`). Desktop demo: `demo.py`.
-- **Tests**: `venv/Scripts/python -m pytest tests/ -q` (231 pass) and
-  `cd frontend && npx vitest run src/ondevice/parity.test.js` (17 pass).
-  Both suites were green at the last commit.
+- **Tests**: `venv/Scripts/python -m pytest tests/ -q` (252 pass) and
+  `cd frontend && npx vitest run src/ondevice/` (41 pass: 17 parity + 10
+  probe + 14 hold). Both suites were green at the last commit.
 - **Spec**: `docs/ondevice_spec.md` is the single source of truth for the
   recognition pipeline (feature layout, left/right convention, thresholds,
   cadence, parity fixtures at `tests/fixtures/parity/`).
@@ -288,3 +288,79 @@ pose_landmarker.task), src/ondevice/* (new; profiling.js, models.js,
 recognizer.worker.js, useOnDeviceCamera.js and probe.test.js heavily
 reworked in Session 3), src/components/DebugOverlay.jsx (new),
 src/pages/Demo.jsx, src/hooks/useBrowserCamera.js.
+
+## Session 4: gloss hold gate + /words vocabulary page
+
+### Task A — a sign must be HELD ~1 s before it registers
+
+**Why**: the old 2-in-a-row consistency gate committed a gloss on the
+second qualifying frame (~66 ms at 30 FPS) — transitional predictions
+between signs became words. The replacement is a wall-clock hold gate.
+
+**Constants (shared, docs/ondevice_spec.md §6)**:
+`GLOSS_HOLD_SECONDS = 1.0` and `GLOSS_HOLD_GRACE_SECONDS = 0.25`, defined
+in demo.py (imported by server.py) and mirrored as
+`SEQ.GLOSS_HOLD_SECONDS` / `SEQ.GLOSS_HOLD_GRACE_SECONDS` in
+frontend/src/ondevice/recognizer.js. Tests pin them from BOTH sides
+(pytest `test_constants_match_the_js_mirror`, vitest hold.test.js).
+
+**Logic (`GlossHoldTracker` in demo.py, `GlossHoldState` in recognizer.js
+— exact mirrors)**: a gloss registers only when the SAME top-1 label stays
+the top prediction with `conf >= conf_min` for 1.0 s of wall-clock time
+(never frame counts — ONNX runs every 3rd frame and fps varies). A label
+change or confidence dip opens a 0.25 s grace window: the held label
+returning inside it bridges the interruption (hold continues); an
+interruption past the grace resets the hold. Hands leaving the frame
+releases the hold immediately. After a gloss registers it is LOCKED — the
+same gloss cannot register again until released (different sign or hands
+away) plus a fresh full hold, so a 5 s hold registers exactly once.
+
+**Applied everywhere**: FramePredictor (`_infer_and_apply`) — which
+StreamPredictor/`/ws/stream` and `/api/predict_frame` share —
+KeypointPredictor (`/api/predict_keypoints`), and the browser worker's
+OnDeviceRecognizer (`_applyTop`; `feedQuiet` also releases on
+hands-away). The CameraWorker local-cam path (segmenter based, clip-level
+classification) is inherently a hold — untouched. Spell mode untouched
+(own 1 s dwell). `CONSISTENT_NEEDED` stays as a documented legacy
+constant. Confidence thresholds, models, left/right convention unchanged.
+
+**Hold progress UI**: WordHud gains a thin bar under the current word
+filling over 1 s (cyan fill, solid gold + glow when registered). rAF +
+refs only — no per-frame React state. The recognizer's `top1` event now
+carries `holdLabel`/`holdSince`/`now` (seconds, recognizer clock); only
+the fill FRACTION is computed from them, so worker/main clock origins are
+never mixed. On-device only (server path: the bar idles).
+
+**Verification**: 252 pytest (12 new GlossHoldTracker scenarios with
+simulated timestamps + the constants-sync test) + 41 vitest (14 new
+hold.test.js: 1.2 s registers / 0.6 s doesn't / 100 ms flicker bridged /
+400 ms change resets / hands-left resets / 5 s once / two signs in
+sequence / 150 ms low-fps / ASL gate / Spell unchanged / constants vs
+demo.py). parity.test.js committed-gloss assertions updated for the hold
+(tensor/probability/label assertions untouched — those outputs are
+gate-independent). Frontend rebuilt; the hold logic costs one timestamp
+compare per inference (negligible vs the 5.8 ms ONNX run).
+
+### Task B — /words vocabulary page ("Kamus")
+
+* Route `/words` (React Router + navbar "Words" + "See all words" chip on
+  /demo by the mode toggle); SPA fallback serves it via SPA_ROUTES like
+  the other pages. No camera, no ONNX, no MediaPipe on this page.
+* Data: `GET /api/words` reads the label files (out/labels.json,
+  out/asl_labels.json, out/spell_labels.json) at request time — BIM 117 /
+  ASL 20 / Spell 26 — so the lists track the labels automatically.
+  `GET /api/words/voice` exposes the voice/*.mp3 manifest for the play
+  buttons (hidden when no clip exists; playback via POST /api/tts).
+* UI: three tabs (BIM | ASL | Spell (A–Z)), live search, responsive grid
+  of glass cards in the cosmic theme, alphabetical, per-tab note
+  ("hold ~1 s"; ASL cites the README accuracy numbers only: 46% Top-1
+  test / 66% val vs BIM 95.4%).
+* Display-name conventions assumed (documented in Words.jsx + spec §12):
+  trailing `_<number>` = variant tag with grouping ("beli_2" → "beli" +
+  "variant 2" chip, raw gloss in the tooltip); other underscores are
+  multi-word glosses shown with spaces ("apa_khabar" → "apa khabar");
+  ASL keeps its own casing ("thank you").
+* Tests: TestWordsApi (5) — API matches the label files byte-for-byte,
+  page source uses the API with no hand-typed lists, page never touches
+  camera/ONNX, /words in SPA_ROUTES (also in SPA_ALL_ROUTES), voice
+  manifest lists real clips. /words serves 200 over HTTP (verified).

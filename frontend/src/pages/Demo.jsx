@@ -6,6 +6,7 @@ import useLiveState from "../hooks/useLiveState";
 import useBrowserCamera from "../hooks/useBrowserCamera";
 import useOnDeviceCamera from "../ondevice/useOnDeviceCamera";
 import { onDeviceSupported } from "../ondevice/support";
+import { SEQ } from "../ondevice/recognizer";
 import DebugOverlay from "../components/DebugOverlay";
 
 const STATUS_TEXT = {
@@ -129,6 +130,17 @@ export default function Demo() {
     if (ev.type === "top1") {
       onDeviceSpellRef.current.letter = null;
       setHudSign({ gloss: ev.label, confidence: ev.conf });
+      // hold progress (WordHud rAF reads this ref; no React state churn):
+      // the recognizer reports the hold window in SECONDS (its own clock);
+      // only the fill FRACTION matters, so clock origins never mix
+      const holdApi = holdUiRef.current;
+      if (holdApi && ev.mode !== "SPELL") {
+        const since = ev.holdLabel === ev.label && ev.holdSince ? ev.holdSince : 0;
+        holdApi.setHold(ev.label && since
+          ? { label: ev.label, since,
+              fraction: Math.max(0, Math.min((ev.now - since) / SEQ.GLOSS_HOLD_SECONDS, 1)) }
+          : null);
+      }
       return;
     }
     if (ev.type === "committed_word") {
@@ -154,6 +166,7 @@ export default function Demo() {
     }
   }, []);
   const [hudSign, setHudSign] = useState(null);   // local (on-device) current sign
+  const holdUiRef = useRef(null);                 // WordHud hold-progress API
 
   const browserCam = useBrowserCamera(false, handlePrediction); // server fallback path
   // on-device loop: idle until start(); the heavy MediaPipe/ONNX bundle is
@@ -701,7 +714,7 @@ export default function Demo() {
     <section className="w-full py-6 lg:py-10 relative">
       {showDebug && <DebugOverlay />}
       {/* Mode toggle (BIM | ASL | Spell) */}
-      <div className="flex justify-center mb-6">
+      <div className="flex justify-center items-center gap-3 mb-6 flex-wrap">
         <div
           className="inline-flex items-center gap-1 p-1.5 rounded-full"
           role="tablist"
@@ -729,6 +742,10 @@ export default function Demo() {
             </button>
           ))}
         </div>
+        <Link to="/words" className="ik-chip-btn" style={{ textDecoration: "none" }}>
+          <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#facc15" }}>menu_book</span>
+          See all words
+        </Link>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter lg:gap-10 items-start">
@@ -835,6 +852,7 @@ export default function Demo() {
                   status={live.status}
                   spellLetter={spellLetterLive}
                   spelledWord={spelledWordLive}
+                  onHoldRef={holdUiRef}
                 />
 
                 {(browserCam.status === "error" || onDeviceCamStatus === "error") && (

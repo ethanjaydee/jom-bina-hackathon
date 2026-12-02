@@ -8,6 +8,7 @@ import Features from "./pages/Features";
 import Community from "./pages/Community";
 import Mission from "./pages/Mission";
 import Demo from "./pages/Demo";
+import Words from "./pages/Words";
 
 export default function App() {
   return (
@@ -23,6 +24,7 @@ export default function App() {
             <Route path="/community" element={<Community />} />
             <Route path="/mission" element={<Mission />} />
             <Route path="/demo" element={<Demo />} />
+            <Route path="/words" element={<Words />} />
           </Routes>
         </div>
       </main>

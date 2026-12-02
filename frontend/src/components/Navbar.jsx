@@ -5,6 +5,7 @@ const NAV_LINKS = [
   { to: "/", label: "Home", end: true },
   { to: "/how-it-works", label: "How it works" },
   { to: "/features", label: "Features" },
+  { to: "/words", label: "Words" },
   { to: "/community", label: "Community & Accessibility" },
   { to: "/mission", label: "Our mission" },
 ];

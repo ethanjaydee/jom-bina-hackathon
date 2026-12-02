@@ -44,9 +44,11 @@ from pydantic import BaseModel
 
 import translator
 import profiling
-from demo import (CONF_MIN, RAISE_FACTOR, SENTENCE_PAUSE, TASK_MODEL,
-                  SignSegmenter, SentenceBuilder, classify, draw_overlay,
-                  extract, hands_raised, mp_draw, mp_hand_conn, mp_holistic)
+from demo import (CONF_MIN, GLOSS_HOLD_GRACE_SECONDS, GLOSS_HOLD_SECONDS,
+                  RAISE_FACTOR, SENTENCE_PAUSE, TASK_MODEL,
+                  GlossHoldTracker, SignSegmenter, SentenceBuilder, classify,
+                  draw_overlay, extract, hands_raised, mp_draw, mp_hand_conn,
+                  mp_holistic)
 from train import SignNet, normalize as normalize_258, resample
 from train_asl import ASLDataset  # noqa: F401  (kept importable for tests)
 from train_spell import SpellMLP
@@ -544,8 +546,11 @@ class FramePredictor:
     BUFFER_MAXLEN = 120        # ~2s at 60 FPS; the active span decides length
     FIXED_LEN = 30             # (30,258) resample target (ASL contract;
                                # classify() resamples BIM to 64 internally)
-    CONSISTENT_NEEDED = 2      # consecutive consistent predictions that
-                               # commit a word into the gloss strip
+    CONSISTENT_NEEDED = 2      # legacy constant, kept for API compat: the
+                               # wall-clock hold gate (GlossHoldTracker) is
+                               # what commits a word now
+    GLOSS_HOLD_S = GLOSS_HOLD_SECONDS        # 1.0s stable hold to register
+    GLOSS_HOLD_GRACE_S = GLOSS_HOLD_GRACE_SECONDS  # 0.25s flicker tolerance
     PAUSE_S = 1.6              # hands-away pause that ends the sentence
 
     def __init__(self, worker):
@@ -571,7 +576,7 @@ class FramePredictor:
         self.active = 0        # frames with a visible hand, since last reset
         self.frame_count = 0   # frames since the last inference
         self.last_top = None   # (sign, conf) of the last model output
-        self.pending = []      # recent qualifying predictions [(sign, conf)]
+        self.hold = GlossHoldTracker()   # wall-clock gloss hold gate
         self.committed = []    # words committed to the current sentence
         self.last_hands_at = None   # wall time of the last hand-present frame
         self.spell = SpellTracker()
@@ -782,17 +787,23 @@ class FramePredictor:
             self.last_hands_at = now
         self.frame_count += 1
 
+        # hands leaving the frame releases the active hold immediately (a
+        # new sign needs its own full GLOSS_HOLD_S hold; the tracker's
+        # cooldown still guards duplicates)
+        if not hands:
+            self.hold.hands_left()
+
         # end-of-sign pause: advances ONLY while hands are away - a large dt
         # between two frames (network jitter) must never end a sentence
         if self.committed and not hands and self.last_hands_at is not None \
                 and now - self.last_hands_at >= self.PAUSE_S:
             done = list(self.committed)
             self.committed = []
-            self.pending = []
             self.buffer.clear()
             self.active = 0
             self.frame_count = 0
             self.last_hands_at = None
+            self.hold.reset()
             self._pending_done = done
 
     def _spell_from_vector(self, vec, now):
@@ -840,7 +851,9 @@ class FramePredictor:
     def _infer_and_apply(self, clip, now):
         """Sequence inference result application (under infer_lock, NEVER
         under self.lock across the torch funnel): run BIM/ASL classification
-        on the main thread, then apply the consistency gate under self.lock."""
+        on the main thread, then apply the wall-clock hold gate
+        (GlossHoldTracker) under self.lock - a gloss commits only after
+        being the stable top-1 (conf >= conf_min) for GLOSS_HOLD_S."""
         mode = self._mode()
         worker = self.worker
 
@@ -861,15 +874,11 @@ class FramePredictor:
         sign, conf = top[0]
         with self.lock:
             self.last_top = (sign, round(float(conf), 4))
-            # NO confidence threshold: the top-1 match always goes through
-            # to the consistency gate (the same gloss twice in a row
-            # commits), which alone guards against single noisy spikes
-            if self.pending and self.pending[-1][0] == sign:
-                if sign not in self.committed or self.committed[-1] != sign:
-                    self.committed.append(sign)
-                self.pending = []
-            else:
-                self.pending = [(sign, round(float(conf), 4))]
+            conf_min = (worker.asl_conf_min if mode == "ASL"
+                        and worker.asl_model is not None else worker.bim_conf_min)
+            registered = self.hold.update(sign, float(conf), conf_min, now)
+            if registered:
+                self.committed.append(registered)
             return self._sequence_status(now)
 
     def _sequence_status(self, now):
@@ -1213,8 +1222,11 @@ class KeypointPredictor:
     BUFFER_MAXLEN = 90         # ~4s at 22 FPS; the active span decides length
     FIXED_LEN = 30             # (30, 258) resample target (ASL contract;
                                # classify() resamples BIM to 64 internally)
-    CONSISTENT_NEEDED = 2      # consecutive consistent predictions that
-                               # commit a word into the gloss strip
+    CONSISTENT_NEEDED = 2      # legacy constant, kept for API compat: the
+                               # wall-clock hold gate (GlossHoldTracker) is
+                               # what commits a word now
+    GLOSS_HOLD_S = GLOSS_HOLD_SECONDS        # 1.0s stable hold to register
+    GLOSS_HOLD_GRACE_S = GLOSS_HOLD_GRACE_SECONDS  # 0.25s flicker tolerance
     PAUSE_S = 1.6              # hands-away pause that ends the sentence
 
     def __init__(self, worker):
@@ -1223,7 +1235,7 @@ class KeypointPredictor:
         self.active = 0        # frames with a visible hand, since last reset
         self.frame_count = 0   # frames since the last inference
         self.last_top = None   # (sign, conf) of the last model output
-        self.pending = []      # recent qualifying predictions [(sign, conf)]
+        self.hold = GlossHoldTracker()   # wall-clock gloss hold gate
         self.committed = []    # words committed to the current sentence
         self.last_hands_at = None   # wall time of the last hand-present frame
         self.spell = SpellTracker()  # dwell/commit tracker for Spell mode
@@ -1233,7 +1245,7 @@ class KeypointPredictor:
         self.active = 0
         self.frame_count = 0
         self.last_top = None
-        self.pending = []
+        self.hold.reset()
         self.committed = []
         self.last_hands_at = None
         self.spell.reset()
@@ -1260,6 +1272,10 @@ class KeypointPredictor:
             self.last_hands_at = now
         self.frame_count += 1
 
+        # hands leaving the frame releases the active hold immediately
+        if not hands:
+            self.hold.hands_left()
+
         # end-of-sign pause: advances ONLY while hands are away - a large
         # dt between two frames (network jitter) must never end a sentence
         done = None
@@ -1267,10 +1283,10 @@ class KeypointPredictor:
                 and now - self.last_hands_at >= self.PAUSE_S:
             done = list(self.committed)
             self.committed = []
-            self.pending = []
             self.buffer.clear()
             self.active = 0
             self.frame_count = 0
+            self.hold.reset()
 
         # inference cadence: every INFER_EVERY frames while hands are (or
         # were recently) visible, gated by the minimum active-frame count
@@ -1279,7 +1295,7 @@ class KeypointPredictor:
             self.frame_count = 0
             clip = self._active_clip()
             if clip is not None:
-                self._infer(clip)
+                self._infer(clip, now)
 
         return self._status(now, ok=True, done=done)
 
@@ -1292,24 +1308,22 @@ class KeypointPredictor:
             return None
         return np.stack(frames).astype(np.float32)
 
-    def _infer(self, clip):
+    def _infer(self, clip, now):
         mode = self._mode()
         try:
             if mode == "ASL" and self.worker.asl_model is not None:
                 top = classify_asl(self.worker.asl_model, clip, self.worker.asl_classes)
+                conf_min = self.worker.asl_conf_min
             else:
                 top = classify(self.worker.model, clip, self.worker.classes)
+                conf_min = self.worker.bim_conf_min
             sign, conf = top[0]
             self.last_top = (sign, round(float(conf), 4))
-            # NO confidence threshold: the top-1 match always goes through
-            # to the consistency gate (the same gloss twice in a row
-            # commits), which alone guards against single noisy spikes
-            if self.pending and self.pending[-1][0] == sign:
-                if sign not in self.committed or self.committed[-1] != sign:
-                    self.committed.append(sign)
-                self.pending = []
-            else:
-                self.pending = [(sign, round(float(conf), 4))]
+            # wall-clock hold gate: a gloss commits only after the SAME
+            # top-1 stays qualifying (conf >= conf_min) for GLOSS_HOLD_S
+            registered = self.hold.update(sign, float(conf), conf_min, now)
+            if registered:
+                self.committed.append(registered)
         except Exception as e:
             print(f"keypoint predictor: inference failed ({type(e).__name__}: {e})",
                   file=sys.stderr, flush=True)
@@ -2039,7 +2053,8 @@ app.router.lifespan_context = lifespan
 # Endpoints
 # ----------------------------------------------------------------------------
 # SPA routes served from frontend/dist (built via `npm run build` in frontend/).
-SPA_ROUTES = ("/", "/demo", "/how-it-works", "/features", "/community", "/mission")
+SPA_ROUTES = ("/", "/demo", "/how-it-works", "/features", "/community",
+              "/mission", "/words")
 DIST = Path(__file__).parent / "frontend" / "dist"
 
 
@@ -2061,9 +2076,51 @@ def _spa(route_path="/"):
 @app.get("/features")
 @app.get("/community")
 @app.get("/mission")
+@app.get("/words")
 def spa_page():
     """React Router pages share one index.html; the client router picks the view."""
     return _spa()
+
+
+# ----------------------------------------------------------------------------
+# GET /api/words: the full recognition vocabulary (the /words page data)
+# ----------------------------------------------------------------------------
+@app.get("/api/words")
+def words():
+    """Every gloss the app can recognize, grouped per mode - sourced
+    DIRECTLY from the label files (out/labels.json, out/asl_labels.json,
+    out/spell_labels.json), never hand-typed, so the list updates
+    automatically when the labels change.
+
+    Response: {"bim": [...], "asl": [...], "spell": [...]} where each entry
+    is the raw gloss/letter string. The /words page derives display names,
+    variant grouping and counts from these lists.
+    """
+    def _classes(path, key):
+        try:
+            meta = json.load(open(path, encoding="utf-8"))
+            return list(meta.get(key) or [])
+        except (OSError, ValueError):
+            return []
+
+    return {
+        "bim": _classes(LABELS_PATH, "classes"),
+        "asl": _classes(ASL_LABELS_PATH, "classes"),
+        "spell": _classes(SPELL_LABELS_PATH, "letters"),
+    }
+
+
+@app.get("/api/words/voice")
+def words_voice():
+    """Which pre-generated voice clips exist for the /words page play
+    buttons: the stem of every voice/<gloss>.mp3 asset (make_voice.py's
+    clip_name() convention, i.e. non-word chars collapsed to "_"). The page
+    HIDES the play button for words without a clip rather than serving a
+    broken one."""
+    voice_dir = Path("voice")
+    if not voice_dir.is_dir():
+        return {"files": []}
+    return {"files": [p.stem for p in voice_dir.glob("*.mp3")]}
 
 
 class ModeBody(BaseModel):

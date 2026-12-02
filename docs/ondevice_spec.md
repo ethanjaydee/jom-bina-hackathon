@@ -159,8 +159,20 @@ Constants (FramePredictor, the /api/predict_frame + /ws/stream path):
 | `MIN_ACTIVE_FRAMES` | 6 | hand-present frames before first inference |
 | `INFER_EVERY` | 1 | run the model on EVERY incoming frame |
 | `FIXED_LEN` (window) | 30 | max frames per clip (newest 30 kept) |
-| `CONSISTENT_NEEDED` | 2 | same gloss twice in a row to commit |
+| `GLOSS_HOLD_SECONDS` | 1.0 s | a gloss registers only after the SAME top-1 has been the top prediction (conf ≥ conf_min) this long — WALL-CLOCK, never frame counts (ONNX runs every 3rd frame on-device and fps varies) |
+| `GLOSS_HOLD_GRACE_SECONDS` | 0.25 s | flicker tolerance: a label change or confidence dip shorter than this never resets the hold timer |
+| `CONSISTENT_NEEDED` | 2 | legacy (unused): superseded by the hold gate |
 | `PAUSE_S` | 1.6 s | hands-away pause that ends the sentence |
+
+The two hold constants are shared across ALL paths: demo.py
+(`GLOSS_HOLD_SECONDS` / `GLOSS_HOLD_GRACE_SECONDS`, the `GlossHoldTracker`
+class), server.py (imports them from demo.py; FramePredictor,
+StreamPredictor via FramePredictor, and KeypointPredictor all run the same
+tracker) and the browser worker (`SEQ.GLOSS_HOLD_SECONDS` /
+`SEQ.GLOSS_HOLD_GRACE_SECONDS` in `recognizer.js`, the `GlossHoldState`
+class). Cross-implementation sync is pinned by tests from BOTH sides:
+`tests/test_server.py::TestGlossHoldTracker::test_constants_match_the_js_mirror`
+and `frontend/src/ondevice/hold.test.js`.
 
 Behavior:
 
@@ -171,15 +183,34 @@ Behavior:
    `active >= MIN_ACTIVE_FRAMES`. The clip = **the contiguous hand-present
    frames** of the buffer (frames without hands dropped), newest 30 max.
    If fewer than 2 hand frames, no inference.
-3. Consistency gate: the top-1 gloss (pre-threshold) is published to the
-   HUD every frame; it commits into the sentence only when `conf ≥ conf_min`
-   **and** the same gloss was the top-1 on the previous qualifying frame
-   (pending → commit; different gloss resets pending).
-4. Sentence end: when words are committed and hands have been away for
+3. **Hold gate** (replaced the old 2-in-a-row consistency gate): the top-1
+   gloss is published to the HUD every inference; it commits into the
+   sentence only when the SAME label has stayed the top prediction with
+   `conf ≥ conf_min` for `GLOSS_HOLD_SECONDS` of wall-clock time. A flicker
+   — the label changes or confidence dips below the gate — opens a grace
+   window: if the held label returns within
+   `GLOSS_HOLD_GRACE_SECONDS` the hold continues uninterrupted; if the
+   interruption outlasts the grace the hold resets (a fresh full 1 s hold
+   is required for whatever sign follows). Hands leaving the frame
+   releases the hold immediately.
+4. Duplicate suppression: after a gloss registers it is locked — the SAME
+   gloss cannot register again until it is released (a different sign, or
+   hands leaving) AND a fresh full hold passes. A sign held for 5 s
+   registers exactly once.
+5. Sentence end: when words are committed and hands have been away for
    `PAUSE_S` (wall-clock advances only while hands are away — a network
    jitter gap never ends a sentence), the committed list is dispatched to
    translation and all buffers reset.
-5. Mode switch (`POST /api/mode`) or camera start resets every buffer.
+6. Mode switch (`POST /api/mode`) or camera start resets every buffer.
+7. Spell mode is UNCHANGED (its own 1 s dwell in the SpellTracker).
+
+Hold progress UI (BIM/ASL): the WordHud shows a thin progress bar under
+the current word that fills over `GLOSS_HOLD_SECONDS` and turns solid
+gold when the sign registers. It is rendered via rAF + DOM refs (never
+per-frame React state), driven by the `top1` event's hold window
+(`holdLabel`/`holdSince`, seconds on the recognizer's clock — only the
+fill fraction crosses the worker boundary, so the two clock origins are
+never mixed).
 
 ### Confidence thresholds
 
@@ -276,3 +307,35 @@ Known risks: low-end devices without WebGPU fall back to WASM (ONNX ~2.4 ms
 is fine; Holistic on CPU delegate may drop below 15 FPS); the 32 MB
 first-load cost is cached by the browser afterwards; browsers without
 rVFC fall back to rAF.
+
+---
+
+## 12. /words vocabulary page (Kamus)
+
+A static vocabulary page listing everything the app can recognize — BIM
+(117 glosses), ASL (20 glosses) and Spell (A–Z). It never starts the
+camera and never loads the ONNX models.
+
+* Route: `/words` (React Router; served by the FastAPI SPA fallback
+  exactly like `/how-it-works` — `SPA_ROUTES` in server.py). Navbar link
+  "Words" + a "See all words" chip on `/demo` next to the mode toggle.
+* Data source: `GET /api/words` returns `{bim, asl, spell}` lists read
+  DIRECTLY from `out/labels.json` / `out/asl_labels.json` /
+  `out/spell_labels.json` at request time — never hand-typed, so the lists
+  update automatically when the labels change. A pytest
+  (`TestWordsApi::test_words_matches_the_label_files`) pins the API to the
+  label files, and another pins the page source to the API (no literal
+  gloss arrays in the frontend).
+* Display names: a trailing `_<number>` is a variant tag ("beli_2" →
+  display "beli" + a small "variant 2" chip; variants of the same word
+  grouped under one card, raw gloss in the tooltip). Any other underscore
+  is a multi-word gloss rendered with spaces ("apa_khabar" → "apa
+  khabar"). ASL keeps its own casing ("thank you"); Spell is the literal
+  letter list.
+* Audio: each BIM word shows a play button only when a pre-generated
+  `voice/<gloss>.mp3` clip exists (manifest: `GET /api/words/voice`); the
+  button is hidden — never broken — otherwise, and playback uses
+  `POST /api/tts` (ms-MY-YasminNeural).
+* The per-tab note tells users how recognition works ("hold the sign for
+  about 1 second"); the ASL note uses the README accuracy numbers only
+  (46% Top-1 test / 66% val for ASL vs 95.4% for BIM).

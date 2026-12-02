@@ -156,7 +156,7 @@ describe("ONNX inference parity (onnxruntime-node, same .onnx files)", () => {
 });
 
 describe("recognizer logic parity (window + gates)", () => {
-  it("commits a gloss only after the consistency gate of 2", async () => {
+  it("commits a gloss only after the 1s hold gate", async () => {
     const { OnDeviceRecognizer } = await import("./recognizer");
     const labels = ["a", "b"];
     let calls = 0;
@@ -177,11 +177,12 @@ describe("recognizer logic parity (window + gates)", () => {
       row[i * 4] = 0.5; row[i * 4 + 1] = 0.3; row[i * 4 + 3] = 0.9;
     }
     for (let i = 0; i < 63; i++) row[132 + i] = 0.45;
-    // 8 frames: MIN_ACTIVE_FRAMES=6 reached on frame 6 (pending set), the
-    // 7th qualifying frame repeats 'a' -> the consistency gate commits
-    for (let i = 0; i < 8; i++) await recog.feed(row.slice());
+    // hold gate: the SAME top-1 must persist GLOSS_HOLD_SECONDS (1.0s) of
+    // wall-clock time before it commits - the OLD consistency gate of 2
+    // frames was replaced (docs/ondevice_spec.md §6), so the feed count
+    // below spans the 1s hold plus the MIN_ACTIVE_FRAMES warm-up.
+    for (let i = 0; i < 30; i++) await recog.feed(row.slice());
     expect(calls).toBeGreaterThanOrEqual(1);
-    // 'a' at 0.9 twice in a row -> committed
     expect(recog.committed).toEqual(["a"]);
     expect(events.some((e) => e.type === "committed_word")).toBe(true);
   });
@@ -198,7 +199,9 @@ describe("recognizer logic parity (window + gates)", () => {
     });
     const handRow = new Float32Array(258);
     for (let i = 0; i < 63; i++) handRow[132 + i] = 0.45;
-    for (let i = 0; i < 8; i++) { await recog.feed(handRow.slice()); t += 0.05; }
+    // 30 frames x 0.05s = 1.5s: clears the 1s hold gate (was 8 frames
+    // under the old 2-in-a-row consistency gate)
+    for (let i = 0; i < 30; i++) { await recog.feed(handRow.slice()); t += 0.05; }
     expect(recog.committed).toEqual(["a"]);
     // hands away 1.6s+
     t += 2.0;
