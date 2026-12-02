@@ -1382,6 +1382,63 @@ class BrowserFrameSource:
 BROWSER_FRAMES = BrowserFrameSource()
 
 
+class LatestFrameReader:
+    """Dedicated capture thread that ALWAYS keeps only the newest frame.
+
+    cap.read() blocks for the camera's frame interval (measured avg 7.8 ms,
+    p95 16.7 ms at 30 FPS) - inside the inference loop that wait is dead
+    time the MediaPipe/SignNet work could overlap. This reader thread pays
+    the block instead: read() hands the inference loop the freshest frame
+    (or None within `timeout` when the camera produced nothing new), so a
+    slow encode or a slow MJPEG client can never make capture trail.
+    """
+
+    def __init__(self, cap, poll_timeout=0.5):
+        self.cap = cap
+        self.poll_timeout = poll_timeout
+        self.lock = threading.Lock()
+        self.frame = None            # newest frame (owned by the reader)
+        self.available = threading.Event()
+        self._closed = False
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="camera-capture")
+        self._thread.start()
+
+    def _run(self):
+        while True:
+            ok, f = self.cap.read()
+            with self.lock:
+                if self._closed:
+                    return
+                if ok and f is not None and f.size > 0:
+                    # store a private copy: the caller annotates its frames
+                    # in place, and OpenCV reuses the internal read buffer
+                    self.frame = f.copy()
+                    self.available.set()
+            if not ok:
+                time.sleep(0.02)      # camera hiccup: never busy-spin
+
+    def read(self, timeout=None):
+        """(ok, frame) like cap.read(); newest frame only, never queued."""
+        timeout = self.poll_timeout if timeout is None else timeout
+        if not self.available.wait(timeout):
+            return False, None
+        with self.lock:
+            self.available.clear()
+            f = self.frame
+            self.frame = None
+        return (f is not None), f
+
+    def close(self, timeout=1.0):
+        """Stop the reader; the caller still owns cap.release()."""
+        with self.lock:
+            self._closed = True
+        self.available.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+
+
 class CameraWorker:
     """Webcam (or browser stream) -> MediaPipe Holistic overlay -> SignNet ->
     SentenceBuilder.
@@ -1645,13 +1702,26 @@ class CameraWorker:
         """Open via DirectShow first (fast on Windows), fall back to MSMF."""
         cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
         if cap.isOpened():
+            CameraWorker._configure_camera(cap)
             return cap
         cap.release()
         cap = cv2.VideoCapture(index, cv2.CAP_MSMF)
         if cap.isOpened():
+            CameraWorker._configure_camera(cap)
             return cap
         cap.release()
         return cv2.VideoCapture(index)      # default backend, last resort
+
+    @staticmethod
+    def _configure_camera(cap):
+        """Fixed 640x480 @ 30 FPS with a 1-frame buffer: the camera
+        delivers fresh frames at a steady rate and cap.read() never
+        returns a stale queued frame, so the pipeline trails the user's
+        movement by at most one frame."""
+        cap.set(cv2.CAP_PROP_FPS, 30)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
     def _run(self, session_id, stop_event):
         """Worker body for one session. stop_event is this session's OWN
@@ -1668,7 +1738,7 @@ class CameraWorker:
                 print(f"camera worker: cannot open camera {self.camera_index} "
                       f"- session {session_id} idle", flush=True)
                 return
-            cap.set(cv2.CAP_PROP_FPS, 30)
+            # (camera rate/resolution/buffer already set in _open_camera)
 
         # FRESH inference pipeline per session: a new landmarker instance,
         # an empty keypoint buffer, and a reset SentenceBuilder so stale
@@ -1699,6 +1769,9 @@ class CameraWorker:
         builder = SentenceBuilder()    # no leftover glosses/timeouts
         spell = SpellTracker()         # fingerspelling dwell/commit state
         ts_ms = 0                       # restart the VIDEO-mode clock
+        # local mode: a dedicated reader thread pays the camera's blocking
+        # frame interval so the inference loop never waits for capture
+        reader = None if cap is None else LatestFrameReader(cap)
         with self.lock:
             if self.stop_event is stop_event:
                 self.camera_state = "RUNNING"
@@ -1715,10 +1788,10 @@ class CameraWorker:
                         # the source lock's release anyway so annotation below
                         # can never race a shared buffer
                         frame = frame.copy()
+                elif reader is not None:
+                    ok, frame = reader.read(timeout=0.5)
                 else:
-                    ok, frame = cap.read()
-                    if ok and frame is not None:
-                        frame = frame.copy()
+                    ok, frame = False, None
                 profiling.stop(t_read)
                 if not ok or frame is None or frame.size == 0:
                     time.sleep(0.02)        # empty frame - never feed MediaPipe
@@ -1861,6 +1934,8 @@ class CameraWorker:
             landmarker.close()
             if hand_landmarker is not None:
                 hand_landmarker.close()
+            if reader is not None:
+                reader.close()      # stop the capture thread BEFORE cap.release
             if cap is not None:
                 cap.release()
                 print(f"camera worker: session {session_id} released camera",

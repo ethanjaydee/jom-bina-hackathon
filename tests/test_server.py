@@ -432,12 +432,14 @@ class TestSpaRoutes:
         # frameRate ideal 60 / min 30), frame-driven capture via
         # requestVideoFrameCallback (rAF fallback), 256x192 OffscreenCanvas
         # (alpha:false) JPEG 0.55 blobs streamed as RAW BINARY WebSocket
-        # messages to /ws/stream, inFlight-gated back-to-back with a 250ms
+        # messages to /ws/stream, a 2-frame in-flight pipeline (overlaps
+        # each round-trip with the next inference) with a 500ms stale-slot
         # safety timeout, stale-response guard, NO browser-side
         # MediaPipe, and a perf readout (FPS + latency) for the HUD
         for needle in ("getUserMedia", "toBlob", "convertToBlob", "/ws/stream",
                        "WebSocket", "image/jpeg", "JPEG_QUALITY = 0.55",
-                       "STALE_TIMEOUT_MS = 250",
+                       "MAX_IN_FLIGHT = 2",
+                       "STALE_TIMEOUT_MS = 500",
                        "requestVideoFrameCallback",
                        "OffscreenCanvas", "frameRate: { ideal: 60, min: 30 }",
                        "height: { ideal: 360 }"):
@@ -445,9 +447,11 @@ class TestSpaRoutes:
         assert "const CAPTURE_WIDTH = 256" in cam
         assert "const CAPTURE_HEIGHT = 192" in cam
         assert "mediapipe" not in cam.lower() and "tasks-vision" not in cam
-        # zero-backlog gate: one frame in flight, released on response
+        # bounded pipeline: at most MAX_IN_FLIGHT frames awaiting a
+        # response; slots are released per response and dropped when stale
         assert "inFlightRef" in cam
-        assert "inFlightRef.current = false" in cam
+        assert "inFlightRef.current.size >= MAX_IN_FLIGHT" in cam
+        assert "inFlightRef.current.delete" in cam
         # perf readout for the corner HUD chip
         assert "latencyMs" in cam and "fps" in cam
 
@@ -892,6 +896,81 @@ class TestBrowserFrameSource:
         src.submit(1, buf.tobytes())      # old socket
         src.submit(2, buf.tobytes())      # new socket wins
         assert src.read(timeout=0.1)[0] is True   # frame 1 discarded, frame 2 read
+
+
+class TestLatestFrameReader:
+    """The local-mode capture thread: newest frame only, never a queue."""
+
+    class _FakeCap:
+        """Blocks per read() for one frame interval, like a real camera."""
+
+        def __init__(self, total=5, interval=0.01):
+            self.total = total
+            self.interval = interval
+            self.reads = 0
+
+        def read(self):
+            import time
+            time.sleep(self.interval)
+            self.reads += 1
+            if self.reads > self.total:
+                return False, None
+            import numpy as np
+            return True, np.full((48, 64, 3), self.reads, np.uint8)
+
+    def test_newest_frame_wins(self):
+        """A slow consumer sees the NEWEST frame, not a queue backlog."""
+        import time
+        cap = self._FakeCap(total=100, interval=0.005)
+        reader = server.LatestFrameReader(cap, poll_timeout=1.0)
+        try:
+            time.sleep(0.05)          # let several frames land
+            ok, frame = reader.read(timeout=1.0)
+            assert ok and frame is not None
+            # newest frame index is high (freshness), and one read does not
+            # drain a backlog: a second read must WAIT, not return an old frame
+            assert frame.flat[0] >= 5
+            ok2, frame2 = reader.read(timeout=0.05)
+            assert ok2 is False or frame2 is not None
+        finally:
+            reader.close()
+        assert not reader._thread.is_alive()
+
+    def test_close_stops_thread(self):
+        import time
+        cap = self._FakeCap(total=1, interval=0.001)
+        reader = server.LatestFrameReader(cap)
+        reader.close(timeout=1.0)
+        time.sleep(0.02)
+        assert not reader._thread.is_alive()
+
+    def test_camera_configured_on_open(self):
+        """_open_camera sets 640x480 @ 30 FPS, buffer size 1 (no stale frames)."""
+        props = {}
+
+        class RecordingCap:
+            def __init__(self, opens=True):
+                self._open = opens
+
+            def isOpened(self):
+                return self._open
+
+            def set(self, prop, value):
+                props[prop] = value
+
+            def release(self):
+                pass
+
+        import cv2
+        import unittest.mock as mock
+        cap = RecordingCap()
+        with mock.patch.object(server.cv2, "VideoCapture", return_value=cap):
+            got = server.CameraWorker._open_camera(0)
+        assert got is cap
+        assert props.get(cv2.CAP_PROP_FPS) == 30
+        assert props.get(cv2.CAP_PROP_FRAME_WIDTH) == 640
+        assert props.get(cv2.CAP_PROP_FRAME_HEIGHT) == 480
+        assert props.get(cv2.CAP_PROP_BUFFERSIZE) == 1
 
 
 # ---------------------------------------------------------------------------

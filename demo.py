@@ -360,6 +360,9 @@ def main():
     if not cap.isOpened():
         raise SystemExit("Could not open the webcam. Try CAMERA = 1, and close other apps using it.")
     cap.set(cv2.CAP_PROP_FPS, 30)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)   # fixed 640x480: 2x cheaper RGB
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)  # conversion + drawing than 1280x720
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)      # always grab the freshest frame
 
     seg = SignSegmenter()
     builder = SentenceBuilder()
