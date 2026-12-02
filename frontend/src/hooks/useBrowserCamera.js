@@ -13,11 +13,14 @@
  * opaque 2D context) and sent as JPEG 0.55 binary WebSocket messages to
  * WS /ws/stream.
  *
- * Zero backlog: the loop is strictly gated by inFlightRef - the next frame is
- * captured and sent ONLY after the previous response arrives (back-to-back
- * at maximum network speed), with a 250ms safety timeout that releases a
- * lost response so the stream always self-heals. Responses older than the
- * newest applied one are discarded so a late packet can never rewind the HUD.
+ * Pipeline depth: up to MAX_IN_FLIGHT frames may be awaiting a response.
+ * With one in flight the loop rate is capped at 1/latency (measured
+ * ~44ms round-trip -> ~22 FPS); two in flight overlaps each round-trip
+ * with the next inference, riding the server's ~35ms Holistic floor.
+ * In-flight slots are released per response (matched by seq) or by the
+ * STALE_TIMEOUT_MS safety timer if a response is lost, so the stream
+ * always self-heals. Responses older than the newest applied one are
+ * discarded so a late packet can never rewind the HUD.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -26,7 +29,8 @@ const CAPTURE_WIDTH = 256;    // inference size: matches the server's fast-path
 const CAPTURE_HEIGHT = 192;
 const JPEG_QUALITY = 0.55;    // landmarks survive 0.55 comfortably; ~45%
                              // smaller payload than 0.8 -> faster toBlob + send
-const STALE_TIMEOUT_MS = 250; // safety: release the gate if a response is lost
+const MAX_IN_FLIGHT = 2;      // frames awaiting a response at once
+const STALE_TIMEOUT_MS = 500; // safety: release slots if responses are lost
 
 function makeOffscreenCanvas() {
   // OffscreenCanvas decouples capture from the DOM/compositor: the JPEG
@@ -51,8 +55,7 @@ export default function useBrowserCamera(active, onPrediction) {
   const timerRef = useRef(null);      // rAF fallback handle
   const vfcIdRef = useRef(null);      // requestVideoFrameCallback handle
   const seqRef = useRef(0);           // monotonic message counter
-  const inFlightRef = useRef(false);  // one frame at a time, never queue
-  const inFlightAtRef = useRef(0);    // when the current frame was sent
+  const inFlightRef = useRef(new Map()); // seq -> {sentAt} awaiting response
   const loopActiveRef = useRef(false);
   const lastAppliedSeqRef = useRef(0); // discard responses older than this
   const onPredictionRef = useRef(onPrediction);
@@ -122,24 +125,34 @@ export default function useBrowserCamera(active, onPrediction) {
 
       let frameCount = 0;               // perf counters (kept on this closure)
       let lastFrameAt = 0;
-      let pendingSeq = 0;               // seq/latency of the in-flight frame
-      let pendingSentAt = 0;
 
-      const handleResponse = (raw, sentAt, seq) => {
+      const releaseSlot = (seq) => {
+        if (seq != null) inFlightRef.current.delete(seq);
+        else inFlightRef.current.clear();
+      };
+
+      const handleResponse = (raw) => {
         let body = null;
         try { body = JSON.parse(raw); } catch { return; }
+        // responses arrive per submitted frame; drop the OLDEST slot (the
+        // server processes submissions strictly in order)
+        const oldest = inFlightRef.current.keys().next();
+        const seq = oldest.done ? null : oldest.value;
+        const slot = seq != null ? inFlightRef.current.get(seq) : null;
+        releaseSlot(seq);
         // stale response guard: a late packet must never rewind the HUD
-        if (!body || (typeof seq === "number" && seq < lastAppliedSeqRef.current)) {
+        if (!body) return;
+        if (typeof seq === "number" && seq < lastAppliedSeqRef.current) {
           return;
         }
         if (typeof seq === "number") lastAppliedSeqRef.current = seq;
         frameCount += 1;
         const now = performance.now();
-        if (lastFrameAt) {
+        if (lastFrameAt && slot) {
           const dt = (now - lastFrameAt) / 1000;   // seconds between responses
           setPerf({
             fps: Math.round(1 / Math.max(dt, 0.001)),
-            latencyMs: Math.round(now - sentAt),
+            latencyMs: Math.round(now - slot.sentAt),
           });
         }
         lastFrameAt = now;
@@ -151,23 +164,20 @@ export default function useBrowserCamera(active, onPrediction) {
       };
 
       const sendFrame = () => {
-        if (inFlightRef.current) {
-          // 250ms safety timeout: a lost response must never stall the
-          // stream - release the gate and keep sending.
-          if (performance.now() - inFlightAtRef.current < STALE_TIMEOUT_MS) {
-            return;
-          }
-          inFlightRef.current = false;
+        // drop slots whose responses were lost (server down / GC pause):
+        // bounded staleness, never a stalled stream
+        const now = performance.now();
+        for (const [s, slot] of inFlightRef.current) {
+          if (now - slot.sentAt > STALE_TIMEOUT_MS) inFlightRef.current.delete(s);
         }
+        if (inFlightRef.current.size >= MAX_IN_FLIGHT) return;
         const v2 = videoRef.current;
         const canvas2 = captureRef.current;
         if (!canvas2 || !v2 || !v2.videoWidth || ws.readyState !== 1) return;
-        inFlightRef.current = true;
-        inFlightAtRef.current = performance.now();
         seqRef.current += 1;
-        pendingSeq = seqRef.current;
+        const seq = seqRef.current;
         const sentAt = performance.now();
-        pendingSentAt = sentAt;
+        inFlightRef.current.set(seq, { sentAt });
         // preserve the camera aspect inside the 256x192 inference frame
         const ch = Math.round(canvas2.width * v2.videoHeight / v2.videoWidth);
         if (canvas2.height !== ch) canvas2.height = ch;
@@ -178,21 +188,20 @@ export default function useBrowserCamera(active, onPrediction) {
               canvas2.toBlob(resolve, "image/jpeg", JPEG_QUALITY));
         encode().then((blob) => {
           if (!blob || ws.readyState !== 1) {
-            inFlightRef.current = false;    // socket died mid-capture
+            releaseSlot(seq);             // socket died mid-capture
             return;
           }
           blob.arrayBuffer().then((buf) => {
             ws.send(buf);
-          }).catch(() => { inFlightRef.current = false; });
-        }).catch(() => { inFlightRef.current = false; });
+          }).catch(() => { releaseSlot(seq); });
+        }).catch(() => { releaseSlot(seq); });
       };
 
       ws.onmessage = (ev) => {
-        inFlightRef.current = false;        // response arrived: release gate
-        handleResponse(ev.data, pendingSentAt, pendingSeq);
+        handleResponse(ev.data);
       };
-      ws.onerror = () => { inFlightRef.current = false; };
-      ws.onclose = () => { inFlightRef.current = false; };
+      ws.onerror = () => { inFlightRef.current.clear(); };
+      ws.onclose = () => { inFlightRef.current.clear(); };
 
       // Capture driver: requestVideoFrameCallback wakes exactly once per
       // camera frame (no duplicate captures, no missed frames between rAF
