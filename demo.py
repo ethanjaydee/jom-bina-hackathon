@@ -106,6 +106,74 @@ def hands_raised(res) -> bool:
     return min(wrists) < shoulder_y + RAISE_FACTOR * width
 
 
+# Arm-anchored overlay drawing: the SAME MediaPipe draw_landmarks() look
+# (red dots, white connections), but hands are anchored to the SAME-SIDE
+# pose wrist (15 = left, 16 = right) instead of floating, and the pose
+# skeleton is the minimal arm-focused set (nose->shoulder fan, shoulder
+# line, arms 11-13-15 / 12-14-16). A hand wrist is never connected to the
+# opposite-side shoulder/elbow. Left/right slots are the raw MediaPipe
+# anatomical slots (left_hand_landmarks pairs with pose wrist 15) - the
+# exact convention the 258-feature training layout uses (verified on the
+# validation split: left-hand block sits ~0.08 shoulder-widths from pose
+# landmark 15, right-hand block ~0.08 from landmark 16).
+_POSE_ARM_EDGES = [
+    (0, 11), (0, 12),           # nose -> each shoulder
+    (11, 12),                   # shoulder line
+    (11, 13), (13, 15),         # left arm
+    (12, 14), (14, 16),         # right arm
+]
+
+
+def draw_overlay(frame, res):
+    """Draw the arm-focused landmark overlay onto frame (unmirrored; the
+    caller mirrors for display AFTER this). Hand landmarks carry no
+    visibility, so all 21 points draw; pose points below visibility 0.5
+    are skipped, exactly like MediaPipe's draw_landmarks()."""
+    pose = res.pose_landmarks
+    if pose:
+        pts = [(l.x, l.y) for l in pose
+               if l.visibility is None or l.visibility >= 0.5]
+        # index-stable: build a lookup from landmark index -> point
+        lm_pts = {i: (l.x, l.y) for i, l in enumerate(pose)
+                  if l.visibility is None or l.visibility >= 0.5}
+        h, w = frame.shape[:2]
+        for a, b in _POSE_ARM_EDGES:
+            if a in lm_pts and b in lm_pts:
+                cv2.line(frame, (int(lm_pts[a][0] * w), int(lm_pts[a][1] * h)),
+                         (int(lm_pts[b][0] * w), int(lm_pts[b][1] * h)),
+                         (224, 224, 224), 2)
+        for i, (x, y) in lm_pts.items():
+            cv2.circle(frame, (int(x * w), int(y * h)), 2, (0, 0, 255), -1)
+            cv2.circle(frame, (int(x * w), int(y * h)), 3, (255, 255, 255), 1)
+
+    def hand(h, wrist_idx):
+        if not h or not pose:
+            return
+        # anchor the hand wrist to the same-side pose wrist
+        pw = pose[wrist_idx]
+        if pw.visibility is None or pw.visibility >= 0.5:
+            cv2.line(frame, (int(pw.x * frame.shape[1]), int(pw.y * frame.shape[0])),
+                     (int(h[0].x * frame.shape[1]), int(h[0].y * frame.shape[0])),
+                     (224, 224, 224), 2)
+        pts = [(l.x, l.y) for l in h]
+        hp = {i: p for i, p in enumerate(pts)}
+        for conn in mp_hand_conn:
+            a, b = conn.start, conn.end
+            if a in hp and b in hp:
+                cv2.line(frame,
+                         (int(hp[a][0] * frame.shape[1]), int(hp[a][1] * frame.shape[0])),
+                         (int(hp[b][0] * frame.shape[1]), int(hp[b][1] * frame.shape[0])),
+                         (224, 224, 224), 2)
+        for x, y in pts:
+            cv2.circle(frame, (int(x * frame.shape[1]), int(y * frame.shape[0])),
+                       2, (0, 0, 255), -1)
+            cv2.circle(frame, (int(x * frame.shape[1]), int(y * frame.shape[0])),
+                       3, (255, 255, 255), 1)
+
+    hand(res.left_hand_landmarks, 15)
+    hand(res.right_hand_landmarks, 16)
+
+
 # ----------------------------------------------------------------------------
 # Sign start/end detection
 # ----------------------------------------------------------------------------
@@ -425,9 +493,7 @@ def main():
 
             # Draw on the frame, then mirror it for display only.
             t_draw = profiling.start("draw_landmarks")
-            mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_holistic.POSE_LANDMARKS)
-            mp_draw.draw_landmarks(frame, res.left_hand_landmarks, mp_hand_conn)
-            mp_draw.draw_landmarks(frame, res.right_hand_landmarks, mp_hand_conn)
+            draw_overlay(frame, res)
             disp = cv2.flip(frame, 1)
             profiling.stop(t_draw)
 

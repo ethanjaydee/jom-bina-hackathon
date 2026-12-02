@@ -45,8 +45,8 @@ from pydantic import BaseModel
 import translator
 import profiling
 from demo import (CONF_MIN, RAISE_FACTOR, SENTENCE_PAUSE, TASK_MODEL,
-                  SignSegmenter, SentenceBuilder, classify, extract,
-                  hands_raised, mp_draw, mp_hand_conn, mp_holistic)
+                  SignSegmenter, SentenceBuilder, classify, draw_overlay,
+                  extract, hands_raised, mp_draw, mp_hand_conn, mp_holistic)
 from train import SignNet, normalize as normalize_258, resample
 from train_asl import ASLDataset  # noqa: F401  (kept importable for tests)
 from train_spell import SpellMLP
@@ -176,15 +176,19 @@ def _pack_landmarks(lms):
     result immutably and allocates a new list, so one frame's landmarks can
     never overwrite another mid-read.
 
-    Visibility gate: landmarks with visibility < 0.5 are dropped, matching
-    demo.py's draw_landmarks() behavior (hand landmarks carry no visibility
-    and always pass). The client draws every point it receives, so the
-    website overlay shows exactly the points demo.py would have drawn."""
+    Visibility gate: landmarks with visibility < 0.5 become null (None)
+    placeholders, matching demo.py's draw_landmarks() behavior of not
+    drawing them (hand landmarks carry no visibility and always pass).
+    IMPORTANT: dropped points stay as null slots so the list INDEX still
+    equals the landmark INDEX - the client connects landmarks by index
+    (arm 11-13-15 / 12-14-16), and any compaction would shift indices and
+    connect a wrist to the wrong joint (the left/right overlay bug)."""
     if not lms:
         return []
-    return [[round(l.x, 4), round(l.y, 4)] for l in lms
+    return [[round(l.x, 4), round(l.y, 4)]
             if getattr(l, "visibility", None) is None
-            or l.visibility >= _LM_VISIBILITY_THRESHOLD]
+            or l.visibility >= _LM_VISIBILITY_THRESHOLD else None
+            for l in lms]
 
 
 def _landmarks_json(res, frame):
@@ -202,7 +206,8 @@ def _landmarks_from_keypoints(kp):
     """Browser-side 258-float keypoint vector -> overlay JSON, the inverse of
     demo.py extract(): pose 33x(x,y,z,vis) + left hand 21x(x,y,z) + right hand
     21x(x,y,z). Missing hands (all zeros) map to empty lists so the overlay
-    draws nothing for them, exactly like the server-side detector's output."""
+    draws nothing for them, exactly like the server-side detector's output.
+    Pose landmarks keep index-stable null slots (see _pack_landmarks)."""
     kp = np.asarray(kp, dtype=np.float32).ravel()
     pose = kp[:132].reshape(-1, 4)
     pose_present = bool(np.abs(pose).sum() > 1e-6)
@@ -215,7 +220,8 @@ def _landmarks_from_keypoints(kp):
 
     return {
         "pose": [[round(float(x), 4), round(float(y), 4)]
-                 for x, y, _, _ in pose] if pose_present else [],
+                 if v >= _LM_VISIBILITY_THRESHOLD else None
+                 for x, y, _, v in pose] if pose_present else [],
         "left_hand": _hand(lh),
         "right_hand": _hand(rh),
     }
@@ -1861,7 +1867,8 @@ class CameraWorker:
                             _dispatch_sentence(done)
 
                     # annotate hand landmarks + spelled-word overlay
-                    mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_holistic.POSE_LANDMARKS)
+                    # (draw_overlay: arm-anchored hands, same left/right fix)
+                    draw_overlay(frame, res)
                     for hl in getattr(hres, "hand_landmarks", []) or []:
                         mp_draw.draw_landmarks(frame, hl, mp_hand_conn)
                     with STATE.lock:
@@ -1924,9 +1931,7 @@ class CameraWorker:
                 # published (hands or not), so the feed never stalls while
                 # inference/segmentation runs.
                 t_draw = profiling.start("draw_landmarks")
-                mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_holistic.POSE_LANDMARKS)
-                mp_draw.draw_landmarks(frame, res.left_hand_landmarks, mp_hand_conn)
-                mp_draw.draw_landmarks(frame, res.right_hand_landmarks, mp_hand_conn)
+                draw_overlay(frame, res)   # arm-anchored, left/right fixed
                 disp = cv2.flip(frame, 1)
                 profiling.stop(t_draw)
                 t_jpg = profiling.start("jpeg_encode_publish")
@@ -2867,6 +2872,16 @@ _PLACEHOLDER_JPEG = _make_placeholder_jpeg()
 # back to the SPA index so React Router handles client-side deep links.
 app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
 
+# On-device mode assets, self-hosted from frontend/public (copied into
+# frontend/dist by vite build): the MediaPipe wasm/.task files and the ONNX
+# models + label JSONs the browser fetches. Must 404 as real files (never
+# the SPA shell) so a fetch() never parses HTML as binary.
+if (DIST / "models").is_dir():
+    app.mount("/models", StaticFiles(directory=DIST / "models"), name="models")
+if (DIST / "mediapipe").is_dir():
+    app.mount("/mediapipe", StaticFiles(directory=DIST / "mediapipe"),
+              name="mediapipe")
+
 
 # Static asset extensions that must NEVER fall back to the SPA shell: a
 # missing model/wasm/bundle request returning index.html makes the browser
@@ -2874,7 +2889,7 @@ app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
 # "failed to execute 'compile' on WebAssembly.Module" style error.
 _STATIC_ASSET_EXTS = (".wasm", ".task", ".js", ".css", ".json", ".png",
                       ".jpg", ".jpeg", ".svg", ".webp", ".ico", ".woff",
-                      ".woff2", ".ttf", ".map")
+                      ".woff2", ".ttf", ".map", ".onnx")
 
 
 @app.exception_handler(404)

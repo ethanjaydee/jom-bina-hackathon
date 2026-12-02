@@ -1,0 +1,29 @@
+{
+  "mode": "ASL",
+  "fixed_len": 30,
+  "labels": [
+    "doctor",
+    "eat",
+    "help",
+    "hospital",
+    "how",
+    "medicine",
+    "name",
+    "no",
+    "pain",
+    "please",
+    "sick",
+    "sorry",
+    "thank you",
+    "want",
+    "water",
+    "what",
+    "when",
+    "where",
+    "who",
+    "yes"
+  ],
+  "expected_gloss": "doctor",
+  "expected_conf": 0.5095,
+  "n_frames": 30
+}

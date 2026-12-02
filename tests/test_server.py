@@ -442,7 +442,7 @@ class TestSpaRoutes:
                        "STALE_TIMEOUT_MS = 500",
                        "requestVideoFrameCallback",
                        "OffscreenCanvas", "frameRate: { ideal: 60, min: 30 }",
-                       "height: { ideal: 360 }"):
+                       "height: { ideal: 480 }"):
             assert needle in cam, needle
         assert "const CAPTURE_WIDTH = 256" in cam
         assert "const CAPTURE_HEIGHT = 192" in cam
@@ -900,19 +900,23 @@ class TestBrowserFrameSource:
 
 class TestLandmarkVisibilityGate:
     """demo.py's draw_landmarks() skips pose landmarks with visibility <
-    0.5; the server now applies the SAME gate before sending points, so the
-    website overlay draws exactly the points demo.py would have drawn."""
+    0.5; the server applies the SAME gate, but low-visibility points become
+    NULL SLOTS (index-preserving) instead of being removed. The client
+    connects landmarks by index (arm 11-13-15 / 12-14-16), so compaction
+    would shift indices and connect a wrist to the wrong joint - that was
+    the left/right overlay bug."""
 
-    def test_low_visibility_pose_points_dropped(self):
+    def test_low_visibility_pose_points_become_null_slots(self):
         from conftest import FakeLandmark
         lms = [FakeLandmark(0.1 * i, 0.2, 0.0, 0.9) for i in range(33)]
-        lms[0].visibility = 0.4          # below threshold: dropped
-        lms[17].visibility = 0.499       # below threshold: dropped
+        lms[0].visibility = 0.4          # below threshold: null slot
+        lms[17].visibility = 0.499       # below threshold: null slot
         lms[31].visibility = 0.5         # exactly at: kept (>= semantics)
         packed = server._pack_landmarks(lms)
-        assert len(packed) == 31          # 33 - 2 dropped
-        assert packed[0] == [0.1, 0.2]    # landmark 0 dropped, 1 is first kept
-        assert [round(0.1 * 31, 4), 0.2] in packed  # boundary landmark 31 kept
+        assert len(packed) == 33         # LENGTH STABLE: no index shift
+        assert packed[0] is None and packed[17] is None
+        assert packed[31] == [round(0.1 * 31, 4), 0.2]  # boundary kept
+        assert packed[1] == [0.1, 0.2]   # index 1 still landmark 1
 
     def test_hand_landmarks_have_no_visibility(self):
         """Hand landmarks carry no visibility attribute and always pass."""
@@ -921,6 +925,7 @@ class TestLandmarkVisibilityGate:
         for l in lms:
             l.visibility = None
         assert len(server._pack_landmarks(lms)) == 21
+        assert all(p is not None for p in server._pack_landmarks(lms))
 
     def test_visibility_threshold_matches_mediapipe(self):
         """The gate constant equals draw_landmarks' 0.5 cutoff."""
@@ -1091,41 +1096,58 @@ class TestPredictSeq:
 
 
 # ---------------------------------------------------------------------------
-# Server-side MediaPipe: no browser landmarkers, no /mediapipe static assets
+# On-device mode assets (Phase: browser-side recognition) - the browser NOW
+# runs MediaPipe + ONNX by design; the assets are SELF-HOSTED (no CDN) and
+# the landmark overlay pipeline is unchanged.
 # ---------------------------------------------------------------------------
 class TestNoBrowserMediaPipe:
-    """Phase 1 contract: the browser never runs MediaPipe - no tasks-vision
-    dependency, no tracker hook, no /mediapipe static mount, and no extra
-    "Hands: 0/1/2" / "Tracking Ready" debug indicator on /demo."""
+    """Browser recognition contract: @mediapipe/tasks-vision is pinned and
+    self-hosted (frontend/public/mediapipe: wasm + .task files), the onnx
+    models live in frontend/public/models, and Demo.jsx wires the on-device
+    loop with the server /ws/stream path as fallback. The old Phase-1 rule
+    (no browser MediaPipe) is superseded by the on-device architecture."""
 
-    def test_tasks_vision_dependency_removed(self):
+    def test_tasks_vision_dependency_pinned(self):
         pkg = json.loads((ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
-        assert "@mediapipe/tasks-vision" not in pkg.get("dependencies", {})
+        assert "@mediapipe/tasks-vision" in pkg.get("dependencies", {})
+        assert "onnxruntime-web" in pkg.get("dependencies", {})
 
-    def test_tracker_hook_deleted(self):
-        assert not (ROOT / "frontend" / "src" / "hooks" /
-                    "useMediaPipeTracker.js").exists()
+    def test_mediapipe_assets_self_hosted(self):
+        mp = ROOT / "frontend" / "public" / "mediapipe"
+        assert (mp / "holistic_landmarker.task").is_file()
+        assert (mp / "hand_landmarker.task").is_file()
+        assert (mp / "wasm" / "vision_wasm_internal.wasm").is_file()
 
-    def test_demo_has_no_browser_landmarkers(self):
-        demo = (ROOT / "frontend" / "src" / "pages" / "Demo.jsx").read_text(encoding="utf-8")
-        for banned in ("useMediaPipeTracker", "HandLandmarker", "PoseLandmarker",
-                       "mediapipe", "Tracking Ready", "Hands:"):
-            assert banned not in demo, banned
+    def test_onnx_models_self_hosted(self):
+        models = ROOT / "frontend" / "public" / "models"
+        for f in ("bim.onnx", "asl.onnx", "spell.onnx",
+                  "bim_labels.json", "asl_labels.json", "spell_labels.json"):
+            assert (models / f).is_file(), f
 
-    def test_no_mediapipe_static_mount(self):
-        """The /mediapipe route is no longer mounted (no wasm/task assets)."""
-        assert "mediapipe" not in {getattr(r, "name", "") or ""
-                                   for r in server.app.routes}
+    def test_on_device_pipeline_sources_exist(self):
+        ondevice = ROOT / "frontend" / "src" / "ondevice"
+        for f in ("preprocess.js", "landmarks.js", "recognizer.js",
+                  "models.js", "useOnDeviceCamera.js", "parity.test.js"):
+            assert (ondevice / f).is_file(), f
 
-    def test_missing_mediapipe_assets_are_404_not_html(self, client):
-        """Old asset URLs now 404 as JSON - never the SPA shell (a browser
-        must not parse HTML as a binary .wasm/.task)."""
-        for path in ("/mediapipe/models/hand_landmarker.task",
-                     "/mediapipe/wasm/vision_wasm_internal.wasm"):
+    def test_mediapipe_assets_mounted_as_static(self):
+        """The /mediapipe and /models static mounts exist (self-hosted
+        browser assets), distinct from the SPA routes."""
+        names = {getattr(r, "name", "") or "" for r in server.app.routes}
+        assert "mediapipe" in names
+        assert "models" in names
+
+    def test_mediapipe_assets_serve_as_files(self, client):
+        """The self-hosted wasm/.task/.onnx assets serve with real bytes
+        (200) - a browser fetch() must never receive the SPA shell for
+        binary assets."""
+        for path, min_size in (
+                ("/mediapipe/holistic_landmarker.task", 1_000_000),
+                ("/models/bim.onnx", 1_000_000),
+                ("/models/spell_labels.json", 100)):
             r = client.get(path)
-            assert r.status_code == 404, path
-            assert "text/html" not in r.headers.get("content-type", "")
-            assert "<div id=\"root\">" not in r.text
+            assert r.status_code == 200, path
+            assert len(r.content) >= min_size, path
 
     def test_demo_page_wires_server_landmark_overlay(self):
         """/demo draws the LIGHTWEIGHT 2D points returned by WS /ws/stream on
@@ -1133,10 +1155,12 @@ class TestNoBrowserMediaPipe:
         synced to videoWidth/videoHeight, mirrored draw of all 21 nodes) -
         without running any ML in the browser.
 
-        The overlay reproduces demo.py's draw_landmarks() look exactly: RED
-        filled dots with thin WHITE rings, thin WHITE connection lines, and
-        ONLY the official MediaPipe connection topologies (POSE_LANDMARKS +
-        HAND_CONNECTIONS) - no teal, no hand-written extra edges."""
+        The overlay reproduces demo.py's draw_landmarks() look: RED filled
+        dots with thin WHITE rings, thin WHITE connection lines. The pose
+        skeleton is ARM-FOCUSED (nose->shoulder fan, shoulder line, arms
+        11-13-15 / 12-14-16) and each hand is anchored to the SAME-SIDE pose
+        wrist (15/16) - never the opposite-side shoulder (the left/right
+        overlay bug). Landmarks connect BY INDEX over null-preserved slots."""
         demo = (ROOT / "frontend" / "src" / "pages" / "Demo.jsx").read_text(encoding="utf-8")
         assert "canvas.width = video.videoWidth" in demo
         assert "canvas.height = video.videoHeight" in demo
@@ -1144,23 +1168,28 @@ class TestNoBrowserMediaPipe:
         assert "landmarksRef" in demo
         # bone connections + circular nodes for all 21 landmarks
         assert "ctx.arc" in demo and "HAND_CONNECTIONS" in demo
-        # demo.py look: red dots, white rings/lines, official topologies
+        # demo.py look: red dots, white rings/lines
         assert 'const DOT_COLOR = "#ff0000"' in demo
         assert 'const RING_COLOR = "#ffffff"' in demo
         assert 'const LINE_COLOR = "#ffffff"' in demo
-        # the exact MediaPipe POSE_LANDMARKS 35-edge topology (demo.py's
-        # draw set) - the hand-written teal body-trapezoid + nose-fan list
-        # is gone
-        assert "[15, 17], [15, 19], [15, 21]" in demo
-        assert "[0, 1], [1, 2], [2, 3], [3, 7], [0, 4], [4, 5], [5, 6], [6, 8]" in demo
+        # ARM-FOCUSED pose topology: nose->shoulder fan, shoulder line,
+        # left arm 11-13-15, right arm 12-14-16 - no face/leg clusters
+        assert "[11, 13], [13, 15]" in demo
+        assert "[12, 14], [14, 16]" in demo
+        assert "[15, 17], [15, 19], [15, 21]" not in demo   # old topology gone
         assert "drawGroup" in demo and "POSE_CONNECTIONS" in demo
+        # hands anchored to the SAME-SIDE pose wrist (15 left / 16 right)
+        assert "drawHandsWithArmAnchor" in demo
+        assert "drawHand(lh, 15)" in demo and "drawHand(rh, 16)" in demo
         # dots drawn after lines, ring then fill (draw_landmarks order)
         assert demo.index("for (const [a, b] of connections)") < demo.index("Math.max(r + 1, r * 1.2)")
         # 60 FPS lerp smoothing between the previous and latest landmarks
-        # (TIME-BASED: frame-rate independent on 60/120/144 Hz displays)
+        # (TIME-BASED: frame-rate independent on 60/120/144 Hz displays),
+        # with null slots preserved so indices stay stable
         assert "const LERP_60 = 0.65" in demo
         assert "Math.pow(1 - LERP_60" in demo
         assert "dispLmRef" in demo and "prevLmRef" in demo
+        assert "null slot stays null" in demo
         # live latency/FPS readout: BOTTOM-LEFT corner of the feed (clear of
         # the top-left WordHud card)
         assert "bottom-3 left-3" in demo
@@ -1212,17 +1241,25 @@ class TestPredictKeypoints:
 
     def test_landmarks_from_keypoints_roundtrip(self):
         """_landmarks_from_keypoints is the inverse of demo.py extract():
-        pose(33x4)+hands(21x3) unpack to the same normalized coordinates."""
+        pose(33x4)+hands(21x3) unpack to the same normalized coordinates
+        (visibility >= 0.5 passes the index-stable gate; below -> null)."""
         import numpy as np
         from server import _landmarks_from_keypoints
         kp = np.zeros(258, np.float32)
         kp[:132] = np.linspace(0.1, 0.5, 132)
+        # set every 4th (visibility) column above the gate
+        kp[:132].reshape(33, 4)[:, 3] = 0.9
         lm = _landmarks_from_keypoints(kp)
         assert lm["pose"][0] == [round(float(kp[0]), 4), round(float(kp[1]), 4)]
         # landmark 32's (x, y) live at flat offsets 128/129 (32*4, 32*4+1)
         assert lm["pose"][32] == [round(float(kp[128]), 4), round(float(kp[129]), 4)]
         # all-zero hands -> empty lists (draw nothing)
         assert lm["left_hand"] == [] and lm["right_hand"] == []
+        # visibility below the gate -> null slot (index preserved)
+        kp2 = kp.copy()
+        kp2[:132].reshape(33, 4)[15, 3] = 0.3
+        lm2 = _landmarks_from_keypoints(kp2)
+        assert lm2["pose"][15] is None and len(lm2["pose"]) == 33
 
 
 

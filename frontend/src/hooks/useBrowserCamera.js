@@ -95,13 +95,17 @@ export default function useBrowserCamera(active, onPrediction) {
       return;
     }
     try {
-      // 60 FPS capture constraints: the browser delivers camera frames as
-      // soon as the sensor produces them (rVFC wakes per frame), so the
-      // preview and the inference stream both ride the camera's full rate.
+      // 30 FPS 640x480 (4:3) capture constraints: the browser delivers camera
+      // frames as soon as the sensor produces them (rVFC wakes per frame), so
+      // the preview and the inference stream both ride the camera's full rate.
+      // 4:3 (not 16:9): the capture canvas is 256x192 (4:3) - requesting a
+      // 16:9 stream would drawImage-stretch every frame horizontally, and
+      // stretched geometry measurably degrades landmark quality (the training
+      // data is 4:3 webcam video, e.g. WLASL).
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           width: { ideal: 640 },
-          height: { ideal: 360 },
+          height: { ideal: 480 },
           frameRate: { ideal: 60, min: 30 },
         },
         audio: false,
@@ -178,7 +182,6 @@ export default function useBrowserCamera(active, onPrediction) {
         const seq = seqRef.current;
         const sentAt = performance.now();
         inFlightRef.current.set(seq, { sentAt });
-        // preserve the camera aspect inside the 256x192 inference frame
         const ch = Math.round(canvas2.width * v2.videoHeight / v2.videoWidth);
         if (canvas2.height !== ch) canvas2.height = ch;
         drawCtx.drawImage(v2, 0, 0, canvas2.width, canvas2.height);
