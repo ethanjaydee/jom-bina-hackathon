@@ -44,7 +44,9 @@ from pydantic import BaseModel
 
 import translator
 import profiling
-from demo import (CONF_MIN, GLOSS_HOLD_GRACE_SECONDS, GLOSS_HOLD_SECONDS,
+from demo import (CONF_MIN, GLOSS_FAST_CONF, GLOSS_HOLD_FAST_SECONDS,
+                  GLOSS_HOLD_GRACE_SECONDS, GLOSS_HOLD_SECONDS,
+                  GLOSS_MIN_AGREE, GLOSS_SWITCH_LOCKOUT_SECONDS,
                   RAISE_FACTOR, SENTENCE_PAUSE, TASK_MODEL,
                   GlossHoldTracker, SignSegmenter, SentenceBuilder, classify,
                   draw_overlay, extract, hands_raised, mp_draw, mp_hand_conn,

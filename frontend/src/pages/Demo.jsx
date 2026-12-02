@@ -136,9 +136,12 @@ export default function Demo() {
       const holdApi = holdUiRef.current;
       if (holdApi && ev.mode !== "SPELL") {
         const since = ev.holdLabel === ev.label && ev.holdSince ? ev.holdSince : 0;
+        // holdTarget is the hold the current streak races (the confidence
+        // fast path shortens it); predictions below the agreement floor
+        // send since=0 -> the bar stays empty (no flicker at this short hold)
         holdApi.setHold(ev.label && since
           ? { label: ev.label, since,
-              fraction: Math.max(0, Math.min((ev.now - since) / SEQ.GLOSS_HOLD_SECONDS, 1)) }
+              fraction: Math.max(0, Math.min((ev.now - since) / (ev.holdTarget || SEQ.GLOSS_HOLD_SECONDS), 1)) }
           : null);
       }
       return;

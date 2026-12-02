@@ -648,67 +648,90 @@ class TestGlossHoldTracker:
     """Simulated-timestamp scenarios mirroring frontend
     src/ondevice/hold.test.js - the JS and Python implementations must stay
     in lockstep (a JS constants test pins the constants; these pin the
-    behavior)."""
+    behavior). The gate needs BOTH: >= GLOSS_MIN_AGREE (3) consecutive
+    qualifying runs of the same top-1 AND GLOSS_HOLD_SECONDS (0.35 s) of
+    wall-clock time since the streak started (fast path: 0.25 s when the
+    agreeing runs average >= 0.85 confidence)."""
 
     def _feed(self, t, steps):
         return [x for x in (t.update(*s) for s in steps) if x]
 
-    def test_hold_1_2s_registers_once(self):
+    def test_held_0_4s_registers_once(self):
         t = server.GlossHoldTracker()
         out = self._feed(t, [("saya", 0.9, 0.5, 100.0 + i * 0.1)
-                             for i in range(13)])
+                             for i in range(5)])
         assert out == ["saya"]
 
-    def test_hold_0_6s_does_not_register(self):
+    def test_held_0_2s_does_not_register(self):
         t = server.GlossHoldTracker()
         out = self._feed(t, [("saya", 0.9, 0.5, 100.0 + i * 0.1)
-                             for i in range(7)])
+                             for i in range(3)])
         assert out == []
 
-    def test_100ms_label_flicker_inside_grace_still_registers(self):
+    def test_single_high_confidence_blip_does_not_register(self):
+        """One qualifying run (even at 0.99) can never register: the
+        agreement floor needs 3 consecutive runs."""
         t = server.GlossHoldTracker()
-        seq = [("x", 0.9, 0.5, 100.0 + i * 0.1) for i in range(8)]
-        seq.append(("y", 0.9, 0.5, 100.8))   # flicker away 100ms
-        seq.append(("x", 0.8, 0.5, 100.9))   # back
-        seq += [("x", 0.9, 0.5, 100.9 + i * 0.1) for i in range(4)]
-        assert self._feed(t, seq) == ["x"]
+        assert t.update("x", 0.99, 0.5, 100.0) is None
+        assert t.update("y", 0.99, 0.5, 105.0) is None   # 5 s later, still 1 run
+        assert t.update("x", 0.99, 0.5, 110.0) is None
+        assert self._feed(t, [("x", 0.99, 0.5, 110.0 + i * 0.01)
+                              for i in range(2)]) == []
 
-    def test_100ms_conf_flicker_inside_grace_still_registers(self):
+    def test_high_confidence_3_runs_register_at_fast_hold(self):
+        """3 agreeing runs at 0.9 avg confidence unlock the 0.25 s fast
+        path: registration lands at ~0.25 s (the 3rd run), not 0.35 s."""
         t = server.GlossHoldTracker()
-        seq = [("x", 0.9, 0.5, 100.0 + i * 0.1) for i in range(8)]
-        seq.append(("x", 0.2, 0.5, 100.8))   # below the gate 100ms
-        seq.append(("x", 0.9, 0.5, 100.9))
-        seq += [("x", 0.9, 0.5, 100.9 + i * 0.1) for i in range(4)]
-        assert self._feed(t, seq) == ["x"]
+        out = self._feed(t, [("x", 0.9, 0.5, 100.0 + i * 0.1)
+                             for i in range(3)])
+        assert out == []
+        out = self._feed(t, [("x", 0.9, 0.5, 100.25)])
+        assert out == ["x"]
+        assert t.last_at - 100.0 < 0.30
 
-    def test_400ms_label_change_resets_timer(self):
+    def test_mid_confidence_3_runs_wait_for_full_hold(self):
+        """3 agreeing runs at 0.6 avg confidence stay on the normal 0.35 s
+        hold (below the 0.85 fast-path average)."""
         t = server.GlossHoldTracker()
-        seq = [("x", 0.9, 0.5, 100.0 + i * 0.1) for i in range(8)]
-        seq += [("y", 0.9, 0.5, 100.8 + i * 0.1) for i in range(5)]
-        seq += [("y", 0.9, 0.5, 101.25)]
-        seq += [("y", 0.9, 0.5, 101.3 + i * 0.1) for i in range(10)]
-        assert self._feed(t, seq) == ["y"]
-        # y's own full 1s hold: y's hold starts ~0.25s past the change
-        # (the grace), registers ~1.25s after it
-        assert t.last_at >= 102.05
+        out = self._feed(t, [("x", 0.6, 0.5, 100.0 + i * 0.1)
+                             for i in range(4)])
+        assert out == []                        # 0.3 s: fast hold passed but
+                                                # 0.6 avg < 0.85, full hold not
+        out = self._feed(t, [("x", 0.6, 0.5, 100.4)])
+        assert out == ["x"]
+        assert t.last_at >= 100.35
 
-    def test_long_conf_dip_resets_timer(self):
+    def test_150ms_interruption_resets_timer(self):
+        """A 150 ms flicker outlasts the 0.1 s grace: the hold resets and
+        the next registration needs a fresh full streak + hold."""
         t = server.GlossHoldTracker()
-        seq = [("x", 0.9, 0.5, 100.0 + i * 0.1) for i in range(8)]
-        seq += [("x", 0.2, 0.5, 100.8 + i * 0.1) for i in range(5)]  # 0.5s dip
-        seq += [("x", 0.9, 0.5, 101.3 + i * 0.1) for i in range(12)]
+        seq = [("x", 0.9, 0.5, 100.0 + i * 0.1) for i in range(3)]
+        seq.append(("y", 0.9, 0.5, 100.3))      # flicker away
+        seq += [("x", 0.9, 0.5, 100.45 + i * 0.1) for i in range(4)]
         assert self._feed(t, seq) == ["x"]
-        assert t.last_at >= 102.3    # a full fresh hold after the reset
+        # x re-held from 100.45 (streak reset): it cannot register before
+        # 100.45 + 0.25 (fast) - a surviving streak would have registered
+        # at 100.45 itself
+        assert t.last_at >= 100.70
+
+    def test_90ms_interruption_does_not_reset_timer(self):
+        """A 90 ms flicker is inside the 0.1 s grace: bridged, the hold
+        survives and x registers as if uninterrupted."""
+        t = server.GlossHoldTracker()
+        seq = [("x", 0.9, 0.5, 100.0 + i * 0.1) for i in range(4)]
+        seq.append(("y", 0.9, 0.5, 100.3))      # flicker away 90 ms
+        seq += [("x", 0.9, 0.5, 100.39 + i * 0.1) for i in range(3)]
+        assert self._feed(t, seq) == ["x"]
 
     def test_hands_leaving_resets_hold(self):
         t = server.GlossHoldTracker()
-        self._feed(t, [("x", 0.9, 0.5, 100.0 + i * 0.1) for i in range(8)])
+        self._feed(t, [("x", 0.9, 0.5, 100.0 + i * 0.1) for i in range(3)])
         t.hands_left()
-        # a new hold must rebuild from scratch (a full 1s again)
+        # a new hold must rebuild from scratch (a full 0.35 s again)
         out = self._feed(t, [("x", 0.9, 0.5, 102.0 + i * 0.05)
-                             for i in range(25)])
+                             for i in range(12)])
         assert out == ["x"]
-        assert t.last_at >= 103.0
+        assert t.last_at >= 102.2    # 3 runs + fast hold at the earliest
 
     def test_same_sign_5s_registers_once(self):
         t = server.GlossHoldTracker()
@@ -718,16 +741,36 @@ class TestGlossHoldTracker:
 
     def test_two_signs_in_sequence_each_register(self):
         t = server.GlossHoldTracker()
-        seq = [("a", 0.9, 0.5, 100.0 + i * 0.1) for i in range(12)]
-        seq += [("b", 0.9, 0.5, 101.2 + i * 0.1) for i in range(16)]
+        seq = [("a", 0.9, 0.5, 100.0 + i * 0.1) for i in range(6)]
+        seq += [("b", 0.9, 0.5, 100.6 + i * 0.1) for i in range(6)]
         assert self._feed(t, seq) == ["a", "b"]
 
-    def test_low_fps_150ms_predictions_register_at_1s(self):
+    def test_switch_lockout_blocks_immediate_carry_over(self):
+        """Right after a registration the sliding window still carries the
+        old sign: an immediate different-label prediction inside the 0.2 s
+        lockout is ignored; the same label held past the lockout registers
+        normally."""
+        t = server.GlossHoldTracker()
+        self._feed(t, [("a", 0.9, 0.5, 100.0 + i * 0.1) for i in range(4)])
+        assert t.last == "a" and t.last_at == 100.3
+        # carry-over blips of the OLD sign right after the commit: ignored
+        for i in range(4):
+            assert t.update("a", 0.9, 0.5, 100.3 + 0.01 + i * 0.05) is None
+        # a genuinely different sign held past the lockout registers fine:
+        # b's first prediction opens a grace window (label change), the
+        # streak + hold rebuild from it, and b registers on its own merit
+        out = self._feed(t, [("b", 0.9, 0.5, 100.51 + i * 0.1)
+                             for i in range(6)])
+        assert out == ["b"]
+
+    def test_low_fps_150ms_predictions_register(self):
+        """A prediction every 150 ms: the wall-clock hold passes on the 3rd
+        run (~0.3 s elapsed) because 3 consecutive agreeing runs exist."""
         t = server.GlossHoldTracker()
         out = self._feed(t, [("x", 0.9, 0.5, 100.0 + i * 0.15)
-                             for i in range(10)])
+                             for i in range(4)])
         assert out == ["x"]
-        assert t.last_at >= 101.0    # registered on wall-clock, not frames
+        assert t.last_at - 100.0 >= 0.25   # registered on the wall clock
 
     def test_below_conf_min_never_registers(self):
         t = server.GlossHoldTracker()
@@ -735,18 +778,30 @@ class TestGlossHoldTracker:
                              for i in range(30)])
         assert out == []
 
+    def test_grace_must_be_shorter_than_holds(self):
+        """The grace can never be >= a hold time: asserted at import."""
+        assert server.GLOSS_HOLD_GRACE_SECONDS < server.GLOSS_HOLD_SECONDS
+        assert server.GLOSS_HOLD_GRACE_SECONDS < server.GLOSS_HOLD_FAST_SECONDS
+
     def test_constants_match_the_js_mirror(self):
-        """GLOSS_HOLD_SECONDS / GLOSS_HOLD_GRACE_SECONDS must equal the JS
-        constants in frontend/src/ondevice/recognizer.js - the vitest suite
+        """All five hold constants must equal the JS ones in
+        frontend/src/ondevice/recognizer.js - the vitest suite
         (hold.test.js) checks the same from the other side."""
         import re
         js = (ROOT / "frontend" / "src" / "ondevice" / "recognizer.js"
               ).read_text(encoding="utf-8")
-        m_hold = re.search(r"GLOSS_HOLD_SECONDS:\s*([\d.]+)", js)
-        m_grace = re.search(r"GLOSS_HOLD_GRACE_SECONDS:\s*([\d.]+)", js)
-        assert m_hold and m_grace, "JS hold constants not found"
-        assert server.GLOSS_HOLD_SECONDS == float(m_hold.group(1))
-        assert server.GLOSS_HOLD_GRACE_SECONDS == float(m_grace.group(1))
+        pairs = [
+            ("GLOSS_HOLD_SECONDS", server.GLOSS_HOLD_SECONDS),
+            ("GLOSS_HOLD_GRACE_SECONDS", server.GLOSS_HOLD_GRACE_SECONDS),
+            ("GLOSS_MIN_AGREE", server.GLOSS_MIN_AGREE),
+            ("GLOSS_HOLD_FAST_SECONDS", server.GLOSS_HOLD_FAST_SECONDS),
+            ("GLOSS_FAST_CONF", server.GLOSS_FAST_CONF),
+            ("GLOSS_SWITCH_LOCKOUT_SECONDS", server.GLOSS_SWITCH_LOCKOUT_SECONDS),
+        ]
+        for name, py_val in pairs:
+            m = re.search(rf"{name}:\s*([\d.]+)", js)
+            assert m, f"JS constant {name} not found"
+            assert py_val == float(m.group(1)), f"{name} diverged from JS"
 
 
 # ---------------------------------------------------------------------------

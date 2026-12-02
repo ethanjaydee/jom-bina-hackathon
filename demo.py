@@ -63,12 +63,34 @@ PRE_ROLL = 5           # frames kept from just before the sign started
 MIN_LEN = 10           # ignore clips shorter than this (accidental twitches)
 MAX_LEN = 150          # force-classify clips longer than this
 SENTENCE_PAUSE = 3.0   # seconds without signing that end a sentence
-GLOSS_HOLD_SECONDS = 1.0     # a BIM/ASL sign registers only after its top-1
+GLOSS_HOLD_SECONDS = 0.35    # a BIM/ASL sign registers only after its top-1
                              # prediction stays stable (conf >= conf_min)
                              # for this long (wall-clock, not frame counts)
-GLOSS_HOLD_GRACE_SECONDS = 0.25   # brief flicker tolerance inside the hold:
+GLOSS_HOLD_GRACE_SECONDS = 0.1    # brief flicker tolerance inside the hold:
                                  # a prediction dip/change shorter than this
-                                 # never resets the hold timer
+                                 # never resets the hold timer (~1 missed run)
+GLOSS_MIN_AGREE = 3          # the same top-1 must also have been the top
+                             # prediction in at least this many CONSECUTIVE
+                             # classifier runs (ONNX runs every 3rd frame ->
+                             # ~0.3 s at 30 FPS) before it can register
+GLOSS_HOLD_FAST_SECONDS = 0.25   # confidence-aware fast path: when the
+                                 # agreeing runs' average confidence is
+                                 # >= GLOSS_FAST_CONF the sign may register
+                                 # after this (shorter) hold instead
+GLOSS_FAST_CONF = 0.85       # average confidence over the agreeing runs that
+                             # unlocks the GLOSS_HOLD_FAST_SECONDS fast path
+GLOSS_SWITCH_LOCKOUT_SECONDS = 0.2   # after a gloss registers, every
+                                     # prediction is ignored for this long:
+                                     # the sliding window carries the old
+                                     # sign over and can briefly output it
+                                     # (or a blend) right after a commit
+
+# the grace must always be shorter than the hold it protects (and shorter
+# than the fast hold) - an assertion, not a convention
+assert GLOSS_HOLD_GRACE_SECONDS < GLOSS_HOLD_SECONDS, \
+    "GLOSS_HOLD_GRACE_SECONDS must be < GLOSS_HOLD_SECONDS"
+assert GLOSS_HOLD_GRACE_SECONDS < GLOSS_HOLD_FAST_SECONDS, \
+    "GLOSS_HOLD_GRACE_SECONDS must be < GLOSS_HOLD_FAST_SECONDS"
 SPEAK_MODE = "word"    # "word": say each word right after it is recognized
                        # "sentence": say all the words of the sentence when the pause ends
                        # "off": no sound
@@ -252,12 +274,36 @@ class GlossHoldTracker:
     """Wall-clock hold gate for BIM/ASL glosses (the JS mirror is the
     OnDeviceRecognizer sequence path in frontend/src/ondevice/recognizer.js).
 
-    A gloss registers only when the SAME top-1 label has stayed the top
-    prediction with confidence >= conf_min for GLOSS_HOLD_SECONDS. Timers
-    are wall-clock (the ONNX/torch cadence runs every 3rd frame and fps
-    varies, so frame counts would lie). A brief flicker - the label changes
-    or confidence dips for less than GLOSS_HOLD_GRACE_SECONDS - is ignored
-    without resetting the hold; a longer one resets it.
+    A gloss registers only when BOTH conditions hold:
+
+    1. the SAME top-1 label has been the top prediction with
+       confidence >= conf_min in at least GLOSS_MIN_AGREE consecutive runs
+       (ONNX runs every 3rd frame -> at 30 FPS this alone is ~0.3 s, but the
+       wall-clock condition below is what actually gates at odd fps), AND
+    2. GLOSS_HOLD_SECONDS of wall-clock time have passed since the run that
+       started the agreeing streak.
+
+    The agreement count makes single-prediction blips impossible to register
+    even at very low fps (where one prediction can span the whole hold), and
+    the wall-clock floor makes blips impossible at high fps (where three runs
+    pass in a few milliseconds).
+
+    Confidence-aware fast path: when the average confidence over the
+    agreeing runs is >= GLOSS_FAST_CONF, the sign may register after
+    GLOSS_HOLD_FAST_SECONDS of wall-clock time instead of the full
+    GLOSS_HOLD_SECONDS. Below that average the normal hold applies.
+
+    Flicker tolerance: a brief interruption - the label changes or the
+    confidence dips - shorter than GLOSS_HOLD_GRACE_SECONDS is bridged
+    without resetting the streak; a longer one resets it. The grace is
+    asserted < hold at import time.
+
+    Transition protection: after a gloss registers, ALL predictions are
+    ignored for GLOSS_SWITCH_LOCKOUT_SECONDS - the sliding window carries
+    the previous sign over and can briefly output the old sign or a blend
+    right after a commit. A genuinely different sign held past the lockout
+    registers normally (its own streak + hold). The duplicate-suppression
+    cooldown for the same gloss is unchanged.
 
     Duplicate suppression: after a label registers, the SAME label cannot
     register again until it is RELEASED (a different sign, or the hands
@@ -270,26 +316,37 @@ class GlossHoldTracker:
 
     def reset(self):
         self.label = None        # label under hold (None = no hold)
-        self.since = 0.0         # wall time the current hold started
+        self.since = 0.0         # wall time the agreeing streak started
+        self.agree = 0           # consecutive qualifying runs of self.label
+        self.conf_sum = 0.0      # confidence sum over the agreeing runs
         self.flicker = None      # wall time a grace-window interruption began
         self.locked = None       # label that already registered (no repeats)
         self.last = None         # last registered label
         self.last_at = 0.0       # wall time it registered
+        self.lockout_until = 0.0  # ignore every prediction until this time
 
     def _release(self):
         """Drop the current hold + flicker; the cooldown (last/last_at)
         survives so a released sign still cannot re-register instantly."""
         self.label = None
         self.since = 0.0
+        self.agree = 0
+        self.conf_sum = 0.0
         self.flicker = None
         self.locked = None
 
-    def update(self, label, conf, conf_min, now, hold_s=None, grace_s=None):
+    def update(self, label, conf, conf_min, now, hold_s=None, grace_s=None,
+               fast_s=None):
         """Feed the latest top-1 prediction (hands present, post-inference).
         Returns the registered label, or None while the hold continues.
         Runs inside the caller's lock."""
         hold = GLOSS_HOLD_SECONDS if hold_s is None else hold_s
         grace = GLOSS_HOLD_GRACE_SECONDS if grace_s is None else grace_s
+        fast = GLOSS_HOLD_FAST_SECONDS if fast_s is None else fast_s
+
+        if now < self.lockout_until:
+            return None          # post-registration carry-over: ignored
+
         qualifying = label is not None and conf is not None and conf >= conf_min
 
         if self.flicker is not None:
@@ -324,18 +381,34 @@ class GlossHoldTracker:
             if self.flicker is None:
                 self.flicker = now        # changed label: grace window opens
             return None
-        if self.label is None:
-            self.label = label            # a fresh hold starts now
+
+        if self.label is None or label != self.label:
+            # a fresh hold starts now (the label switch above is handled by
+            # the grace path, so label == self.label here)
+            self.label = label
             self.since = now
+            self.agree = 1
+            self.conf_sum = float(conf)
             return None
 
-        # same qualifying label, no flicker: the hold clock runs
-        if now - self.since >= hold and self.locked is None:
-            if label != self.last or now - self.last_at >= hold:
-                self.last = label
-                self.last_at = now
-                self.locked = label       # once: until released
-                return label
+        # same qualifying label, no flicker: the streak and clock grow
+        self.agree += 1
+        self.conf_sum += float(conf)
+        if self.agree < GLOSS_MIN_AGREE:
+            return None           # not enough consecutive agreeing runs yet
+        if now - self.since < hold and not (
+                now - self.since >= fast and
+                self.conf_sum / self.agree >= GLOSS_FAST_CONF):
+            return None
+
+        if self.locked is None and (
+                label != self.last or now - self.last_at >= hold):
+            self.last = label
+            self.last_at = now
+            self.locked = label           # once: until released
+            # transition protection: swallow the sliding-window carry-over
+            self.lockout_until = now + GLOSS_SWITCH_LOCKOUT_SECONDS
+            return label
         return None
 
     def hands_left(self):

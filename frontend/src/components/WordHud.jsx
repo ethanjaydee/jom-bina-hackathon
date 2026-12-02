@@ -46,7 +46,10 @@ export default function WordHud({ currentSign, mode, status, spellLetter, spelle
       }
       // main-thread performance.now()/1000 clock == the worker's now()
       // source modulo origin; the recognizer sends wall-clock seconds, so
-      // the fraction is computed from the event's own timestamps.
+      // the fraction is computed from the event's own timestamps. The
+      // rAF tick interpolates between events so the short hold (0.25-0.35s)
+      // fills smoothly instead of stepping every 3rd frame; a CSS
+      // transition smooths the residual per-event jumps (no flash).
       const frac = Math.min(Math.max((info.fraction != null
         ? info.fraction + (info.live ? dt : 0)
         : 0), 0), 1);
@@ -133,7 +136,7 @@ export default function WordHud({ currentSign, mode, status, spellLetter, spelle
               style={{
                 height: "100%", width: "100%", transformOrigin: "left center",
                 transform: "scaleX(0)", background: "#22d3ee",
-                transition: "none", borderRadius: 999,
+                transition: "transform 90ms linear", borderRadius: 999,
               }}
             />
           </div>

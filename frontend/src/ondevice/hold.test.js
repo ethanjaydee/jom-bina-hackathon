@@ -1,17 +1,23 @@
 /**
  * Gloss hold-gate unit tests (docs/ondevice_spec.md §6):
- * a BIM/ASL gloss registers only after the SAME top-1 prediction stays
- * qualifying (conf >= confMin) for GLOSS_HOLD_SECONDS of WALL-CLOCK time
- * (ONNX runs every 3rd frame and fps varies - frame counts would lie).
+ * a BIM/ASL gloss registers only when BOTH conditions hold - the SAME
+ * top-1 prediction has been the qualifying (conf >= confMin) top-1 in >=
+ * GLOSS_MIN_AGREE (3) consecutive runs AND GLOSS_HOLD_SECONDS (0.35 s) of
+ * WALL-CLOCK time passed since the streak started (ONNX runs every 3rd
+ * frame and fps varies - frame counts would lie). The confidence-aware
+ * fast path registers at GLOSS_HOLD_FAST_SECONDS (0.25 s) when the
+ * agreeing runs average >= GLOSS_FAST_CONF (0.85).
  *
  * The scenarios run with a simulated clock (the recognizer's `now` option)
- * and cover: 1.2s hold, 0.6s no-hold, 100ms flicker inside the grace,
- * 400ms change reset, hands-left reset, 5s single registration, two signs
- * in sequence, and a low-fps (150ms predictions) case.
+ * and cover: 0.4 s hold, 0.2 s no-hold, high-confidence blips, fast vs
+ * normal registration by average confidence, 150 ms flicker reset, 90 ms
+ * flicker bridged, hands-left reset, 5 s single registration, two signs in
+ * sequence, the 0.2 s switch lockout, and a low-fps (150 ms predictions)
+ * case.
  *
  * The last block pins the constants to demo.py's Python mirror
- * (GLOSS_HOLD_SECONDS / GLOSS_HOLD_GRACE_SECONDS) - it fails if either
- * implementation drifts.
+ * (GLOSS_* constants) - it fails if either implementation drifts - and
+ * asserts the grace < hold relationship from the JS side too.
  *
  * Run:  cd frontend && npx vitest run src/ondevice/hold.test.js
  */
@@ -34,12 +40,16 @@ function handRow() {
   return row;
 }
 
-/** Drive the recognizer with [label, conf, timeSec] prediction steps;
- * one inference runs per feed, taking the next queued prediction. */
+/** Drive the recognizer with [label, conf, timeSec] prediction steps.
+ * Five warm feeds (below MIN_ACTIVE_FRAMES, no inference) precede the
+ * steps, so inference fires exactly ON the first step's feed and each
+ * step's prediction is applied at its own timestamp - the hold clock
+ * starts at steps[0].t, mirroring the Python GlossHoldTracker tests. */
 async function driveTimes(steps) {
-  let t = 100;
+  const t0 = steps[0][2];
+  let t = t0 - 0.25;                       // 5 warm feeds, 50 ms apart
   const events = [];
-  const queue = steps.map((s) => ({ label: s[0], conf: s[1], t: 100 + s[2] }));
+  const queue = steps.map((s) => ({ label: s[0], conf: s[1], t: t0 + s[2] }));
   const row = handRow();
   const recog = new OnDeviceRecognizer({
     mode: "BIM",
@@ -51,138 +61,157 @@ async function driveTimes(steps) {
     now: () => t,
     confMin: { BIM: 0.5 },
   });
+  for (let i = 0; i < 5; i++) { t = t0 - 0.25 + i * 0.05; await recog.feed(row.slice()); }
   for (const s of steps) {
-    t = 100 + s[2];
+    t = t0 + s[2];
     await recog.feed(row.slice());
   }
   return { recog, events };
 }
 
 describe("gloss hold gate (BIM/ASL)", () => {
-  // NOTE: the first MIN_ACTIVE_FRAMES (6) feeds only fill the buffer - the
-  // hold clock starts on the 7th feed. Step schedules therefore span ~0.5s
-  // more than the hold being tested.
-  it("held 1.2s registers once", async () => {
+  it("held 0.40s registers once", async () => {
     const steps = [];
-    for (let i = 0; i < 18; i++) steps.push(["saya", 0.9, i * 0.1]);
+    for (let i = 0; i < 5; i++) steps.push(["saya", 0.9, i * 0.1]);
     const { recog, events } = await driveTimes(steps);
     expect(recog.committed).toEqual(["saya"]);
     expect(events.some((e) => e.type === "committed_word")).toBe(true);
   });
 
-  it("held 0.6s does not register", async () => {
+  it("held 0.20s does not register", async () => {
     const steps = [];
-    for (let i = 0; i < 7; i++) steps.push(["saya", 0.9, i * 0.1]);
+    for (let i = 0; i < 3; i++) steps.push(["saya", 0.9, i * 0.1]);
     const { recog } = await driveTimes(steps);
     expect(recog.committed).toEqual([]);
   });
 
-  it("a 100ms label flicker inside the grace still registers", async () => {
-    const steps = [];
-    for (let i = 0; i < 14; i++) steps.push(["x", 0.9, i * 0.1]);
-    steps.push(["y", 0.9, 1.4]);           // flicker away
-    steps.push(["x", 0.8, 1.5]);           // back after 100ms
-    for (let i = 0; i < 4; i++) steps.push(["x", 0.9, 1.5 + i * 0.1]);
+  it("a single high-confidence blip does not register (fewer than 3 agreeing runs)", async () => {
+    // each prediction is separated by more than the grace, so every one
+    // starts a fresh 1-run streak: the agreement floor is never reached
+    const steps = [
+      ["x", 0.99, 0.0], ["y", 0.99, 5.0], ["x", 0.99, 10.0],
+      ["y", 0.99, 10.01], ["x", 0.99, 10.02], ["y", 0.99, 15.0],
+    ];
     const { recog } = await driveTimes(steps);
-    expect(recog.committed).toEqual(["x"]);
+    expect(recog.committed).toEqual([]);
   });
 
-  it("a 100ms confidence flicker inside the grace still registers", async () => {
+  it("3 agreeing runs at 0.9 avg confidence register at ~0.25s (fast path)", async () => {
     const steps = [];
-    for (let i = 0; i < 14; i++) steps.push(["x", 0.9, i * 0.1]);
-    steps.push(["x", 0.2, 1.4]);           // below the conf gate
-    steps.push(["x", 0.9, 1.5]);
-    for (let i = 0; i < 4; i++) steps.push(["x", 0.9, 1.5 + i * 0.1]);
+    for (let i = 0; i < 4; i++) steps.push(["x", 0.9, i * 0.1]);
     const { recog } = await driveTimes(steps);
     expect(recog.committed).toEqual(["x"]);
+    // the fast path (elapsed >= 0.25, avg 0.9 >= 0.85) fired before the
+    // normal 0.35 s hold would have allowed
+    expect(recog.hold.lastAt - recog.hold.since).toBeGreaterThanOrEqual(0.25 - 1e-9);
+    expect(recog.hold.lastAt - recog.hold.since).toBeLessThan(0.35);
   });
 
-  it("a 400ms label change resets the timer (full new hold)", async () => {
-    // x holds only 0.4s (no registration), then y for 400ms+ (past the
-    // grace): the hold releases and y needs a full 1s hold of its own ->
-    // only y registers, ~1.25s after the change.
+  it("3 runs at 0.6 avg confidence wait until 0.35s (no fast path)", async () => {
     const steps = [];
-    for (let i = 0; i < 10; i++) steps.push(["x", 0.9, i * 0.1]);
-    for (let i = 0; i < 20; i++) steps.push(["y", 0.9, 1.0 + i * 0.1]);
-    const { recog } = await driveTimes(steps);
-    expect(recog.committed).toEqual(["y"]);
-    const lastAt = recog.hold.lastAt - 100;
-    expect(lastAt).toBeGreaterThanOrEqual(1.0 + 0.9 - 1e-9);
-  });
-
-  it("a long confidence dip resets the timer", async () => {
-    const steps = [];
-    for (let i = 0; i < 10; i++) steps.push(["x", 0.9, i * 0.1]);  // 0.4s of hold
-    for (let i = 0; i < 5; i++) steps.push(["x", 0.2, 1.0 + i * 0.1]);  // 0.5s below gate
-    for (let i = 0; i < 20; i++) steps.push(["x", 0.9, 1.5 + i * 0.1]);
+    for (let i = 0; i < 5; i++) steps.push(["x", 0.6, i * 0.1]);
     const { recog } = await driveTimes(steps);
     expect(recog.committed).toEqual(["x"]);
-    expect(recog.hold.lastAt - 100).toBeGreaterThanOrEqual(1.5 + 1.0 - 1e-9);
+    // the fast path is closed (avg 0.6 < 0.85): registration cannot land
+    // before the full 0.35 s hold
+    expect(recog.hold.lastAt - recog.hold.since).toBeGreaterThanOrEqual(0.35 - 1e-9);
+  });
+
+  it("a 150ms interruption resets the timer (full new hold)", async () => {
+    const steps = [];
+    for (let i = 0; i < 3; i++) steps.push(["x", 0.9, i * 0.1]);
+    steps.push(["y", 0.9, 0.3]);             // flicker away
+    for (let i = 0; i < 4; i++) steps.push(["x", 0.9, 0.45 + i * 0.1]);
+    const { recog } = await driveTimes(steps);
+    expect(recog.committed).toEqual(["x"]);
+    // the interruption (150 ms) outlasted the 0.1 s grace: x's streak
+    // restarted at 0.45 s, so it cannot register before 0.45 + 0.25 (fast
+    // floor); a surviving streak would have registered by ~0.55
+    expect(recog.hold.lastAt - recog.hold.since).toBeGreaterThanOrEqual(0.25 - 1e-9);
+    expect(recog.hold.since).toBeGreaterThanOrEqual(0.45 - 1e-9);
+  });
+
+  it("a 90ms interruption does not reset the timer (inside the grace)", async () => {
+    const steps = [];
+    for (let i = 0; i < 3; i++) steps.push(["x", 0.9, i * 0.1]);
+    steps.push(["y", 0.9, 0.3]);             // flicker away 90 ms
+    steps.push(["x", 0.9, 0.39]);            // back within the grace
+    steps.push(["x", 0.9, 0.5], ["x", 0.9, 0.6]);
+    const { recog } = await driveTimes(steps);
+    expect(recog.committed).toEqual(["x"]);
+    // bridged: the hold clock never reset (since stayed at the first run,
+    // steps[0].t = 100)
+    expect(recog.hold.since).toBeCloseTo(0, 6);
   });
 
   it("hands leaving resets the hold (a new hold must fully rebuild)", async () => {
-    const steps = [];
-    for (let i = 0; i < 9; i++) steps.push(["x", 0.9, i * 0.1]);  // 0.8s (no commit yet)
     let t = 100;
-    const events = [];
-    const queue = steps.map((s) => ({ label: s[0], conf: s[1], t: 100 + s[2] }));
     const row = handRow();
     const recog = new OnDeviceRecognizer({
       mode: "BIM",
-      infer: async () => {
-        const p = queue.shift();
-        return { labels: [p.label, "other"], probs: [p.conf, 1 - p.conf] };
-      },
-      onEvent: (ev) => events.push(ev),
+      infer: async () => ({ labels: ["x", "other"], probs: [0.9, 0.1] }),
+      onEvent: () => {},
       now: () => t,
       confMin: { BIM: 0.5 },
     });
-    for (const s of steps) {
-      t = 100 + s[2];
-      await recog.feed(row.slice());
-    }
-    expect(recog.committed).toEqual([]);   // 0.8s: not registered yet
+    // register once (3 runs + fast hold at 50 ms spacing)
+    for (let i = 0; i < 20; i++) { t = 100 + i * 0.05; await recog.feed(row.slice()); }
+    expect(recog.committed).toEqual(["x"]);
     // hands away (feedQuiet advances the hands-left release)
     t = 102.0;
     await recog.feedQuiet(new Float32Array(258));
-    // same sign again from scratch: needs its own full 1s
-    for (let i = 0; i < 31; i++) {
-      queue.push({ label: "x", conf: 0.9, t: 102.5 + i * 0.05 });
-      t = 102.5 + i * 0.05;
-      await recog.feed(row.slice());
-    }
-    expect(recog.committed).toEqual(["x"]);
-    expect(recog.hold.lastAt).toBeGreaterThanOrEqual(102.5 + 1.0 - 1e-9);
+    // same sign again from scratch: needs its own 3 runs + hold
+    for (let i = 0; i < 12; i++) { t = 102.5 + i * 0.05; await recog.feed(row.slice()); }
+    expect(recog.committed).toEqual(["x", "x"]);
+    expect(recog.hold.lastAt).toBeGreaterThanOrEqual(102.5 + 0.25 - 1e-9);
   });
 
   it("same sign held 5s registers once", async () => {
     const steps = [];
-    for (let i = 0; i < 110; i++) steps.push(["x", 0.9, i * 0.05]);
+    for (let i = 0; i < 101; i++) steps.push(["x", 0.9, i * 0.05]);
     const { recog } = await driveTimes(steps);
     expect(recog.committed).toEqual(["x"]);
   });
 
   it("two different signs in sequence each register after their own hold", async () => {
     const steps = [];
-    for (let i = 0; i < 18; i++) steps.push(["a", 0.9, i * 0.1]);
-    for (let i = 0; i < 25; i++) steps.push(["b", 0.9, 1.8 + i * 0.1]);
+    for (let i = 0; i < 11; i++) steps.push(["a", 0.9, i * 0.05]);
+    for (let i = 0; i < 9; i++) steps.push(["b", 0.9, 0.80 + i * 0.05]);
     const { recog } = await driveTimes(steps);
     expect(recog.committed).toEqual(["a", "b"]);
   });
 
-  it("low-fps case (predictions every 150ms) still registers at ~1s", async () => {
+  it("the 0.2s switch lockout blocks an immediate carry-over prediction of the old sign", async () => {
+    // "a" registers (~0.50), then the sliding-window carry-over re-emits
+    // "a" and a blend right after the commit: inside the 0.2 s lockout
+    // nothing registers; "b" held past the lockout registers normally.
     const steps = [];
-    for (let i = 0; i < 14; i++) steps.push(["x", 0.9, i * 0.15]);
+    for (let i = 0; i < 11; i++) steps.push(["a", 0.9, i * 0.05]);
+    steps.push(["a", 0.9, 0.55], ["a", 0.9, 0.60], ["ab", 0.9, 0.65]);
+    for (let i = 0; i < 9; i++) steps.push(["b", 0.9, 0.80 + i * 0.05]);
+    const { recog } = await driveTimes(steps);
+    expect(recog.committed).toEqual(["a", "b"]);
+    // the carry-over blips did NOT produce a second "a" registration
+    expect(recog.committed.filter((w) => w === "a").length).toBe(1);
+  });
+
+  it("low-fps case (predictions every 150ms) still registers", async () => {
+    const steps = [];
+    for (let i = 0; i < 6; i++) steps.push(["x", 0.9, i * 0.15]);
     const { recog } = await driveTimes(steps);
     expect(recog.committed).toEqual(["x"]);
-    expect(recog.hold.lastAt - 100).toBeGreaterThanOrEqual(1.0 - 1e-9);
+    // 3 consecutive agreeing runs at 150 ms spacing: ~0.30 s elapsed,
+    // past the fast floor - registered on the wall clock, not frame counts
+    expect(recog.hold.lastAt - recog.hold.since).toBeGreaterThanOrEqual(0.25 - 1e-9);
   });
 
   it("ASL mode uses the same hold gate (its own conf_min)", async () => {
+    const { recog } = await driveAsl([]);
+    void recog;
     const steps = [];
-    for (let i = 0; i < 18; i++) steps.push(["help", 0.6, i * 0.1]);
-    const { recog } = await driveAsl(steps);
-    expect(recog.committed).toEqual(["help"]);
+    for (let i = 0; i < 5; i++) steps.push(["help", 0.6, i * 0.1]);
+    const asl = await driveAsl(steps);
+    expect(asl.recog.committed).toEqual(["help"]);
   });
 
   it("Spell mode is unchanged (1s dwell, not the hold gate)", async () => {
@@ -204,9 +233,10 @@ describe("gloss hold gate (BIM/ASL)", () => {
 });
 
 async function driveAsl(steps) {
-  let t = 100;
+  const t0 = steps.length ? steps[0][2] : 0;
+  let t = t0 - 0.25;
   const events = [];
-  const queue = steps.map((s) => ({ label: s[0], conf: s[1], t: 100 + s[2] }));
+  const queue = steps.map((s) => ({ label: s[0], conf: s[1], t: t0 + s[2] }));
   const row = handRow();
   const recog = new OnDeviceRecognizer({
     mode: "ASL",
@@ -218,28 +248,40 @@ async function driveAsl(steps) {
     now: () => t,
     confMin: { ASL: 0.3435 },
   });
+  for (let i = 0; i < 5; i++) { t = t0 - 0.25 + i * 0.05; await recog.feed(row.slice()); }
   for (const s of steps) {
-    t = 100 + s[2];
+    t = t0 + s[2];
     await recog.feed(row.slice());
   }
   return { recog, events };
 }
 
 describe("hold constants stay in sync with demo.py (Python mirror)", () => {
-  it("GLOSS_HOLD_SECONDS / GRACE match demo.py", () => {
+  const NAMES = ["GLOSS_HOLD_SECONDS", "GLOSS_HOLD_GRACE_SECONDS",
+                 "GLOSS_MIN_AGREE", "GLOSS_HOLD_FAST_SECONDS",
+                 "GLOSS_FAST_CONF", "GLOSS_SWITCH_LOCKOUT_SECONDS"];
+  it("all GLOSS_* constants match demo.py", () => {
     const demoSrc = fs.readFileSync(path.join(ROOT, "demo.py"), "utf-8");
-    const pyHold = demoSrc.match(/GLOSS_HOLD_SECONDS\s*=\s*([\d.]+)/);
-    const pyGrace = demoSrc.match(/GLOSS_HOLD_GRACE_SECONDS\s*=\s*([\d.]+)/);
-    expect(pyHold).not.toBeNull();
-    expect(pyGrace).not.toBeNull();
-    // the JS constants must equal the Python ones (both sides of the
-    // recognizer contract - see docs/ondevice_spec.md §6)
-    expect(SEQ.GLOSS_HOLD_SECONDS).toBeCloseTo(parseFloat(pyHold[1]), 10);
-    expect(SEQ.GLOSS_HOLD_GRACE_SECONDS).toBeCloseTo(parseFloat(pyGrace[1]), 10);
+    for (const name of NAMES) {
+      const m = demoSrc.match(new RegExp(`${name}\\s*=\\s*([\\d.]+)`));
+      expect(m, `${name} not found in demo.py`).not.toBeNull();
+      expect(SEQ[name]).toBeCloseTo(parseFloat(m[1]), 10);
+    }
+  });
+
+  it("the grace can never be >= a hold time (JS-side assertion)", () => {
+    expect(SEQ.GLOSS_HOLD_GRACE_SECONDS).toBeLessThan(SEQ.GLOSS_HOLD_SECONDS);
+    expect(SEQ.GLOSS_HOLD_GRACE_SECONDS).toBeLessThan(SEQ.GLOSS_HOLD_FAST_SECONDS);
+    expect(SEQ.GLOSS_MIN_AGREE).toBeGreaterThanOrEqual(2);
+    expect(SEQ.GLOSS_HOLD_FAST_SECONDS).toBeLessThanOrEqual(SEQ.GLOSS_HOLD_SECONDS);
   });
 
   it("the recognizer emits hold info in the top1 event (HUD progress)", () => {
-    expect(SEQ.GLOSS_HOLD_SECONDS).toBe(1.0);
-    expect(SEQ.GLOSS_HOLD_GRACE_SECONDS).toBe(0.25);
+    expect(SEQ.GLOSS_HOLD_SECONDS).toBe(0.35);
+    expect(SEQ.GLOSS_HOLD_GRACE_SECONDS).toBe(0.1);
+    expect(SEQ.GLOSS_MIN_AGREE).toBe(3);
+    expect(SEQ.GLOSS_HOLD_FAST_SECONDS).toBe(0.25);
+    expect(SEQ.GLOSS_FAST_CONF).toBe(0.85);
+    expect(SEQ.GLOSS_SWITCH_LOCKOUT_SECONDS).toBe(0.2);
   });
 });

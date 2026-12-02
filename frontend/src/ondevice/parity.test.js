@@ -156,7 +156,7 @@ describe("ONNX inference parity (onnxruntime-node, same .onnx files)", () => {
 });
 
 describe("recognizer logic parity (window + gates)", () => {
-  it("commits a gloss only after the 1s hold gate", async () => {
+  it("commits a gloss only after the hold gate (3 agreeing runs + 0.35s)", async () => {
     const { OnDeviceRecognizer } = await import("./recognizer");
     const labels = ["a", "b"];
     let calls = 0;
@@ -177,11 +177,11 @@ describe("recognizer logic parity (window + gates)", () => {
       row[i * 4] = 0.5; row[i * 4 + 1] = 0.3; row[i * 4 + 3] = 0.9;
     }
     for (let i = 0; i < 63; i++) row[132 + i] = 0.45;
-    // hold gate: the SAME top-1 must persist GLOSS_HOLD_SECONDS (1.0s) of
-    // wall-clock time before it commits - the OLD consistency gate of 2
-    // frames was replaced (docs/ondevice_spec.md §6), so the feed count
-    // below spans the 1s hold plus the MIN_ACTIVE_FRAMES warm-up.
-    for (let i = 0; i < 30; i++) await recog.feed(row.slice());
+    // hold gate: the SAME top-1 must persist GLOSS_MIN_AGREE (3) runs AND
+    // GLOSS_HOLD_SECONDS (0.35s) of wall-clock time (fast path: 0.25s at
+    // avg conf >= 0.85) before it commits - docs/ondevice_spec.md §6.
+    // Feed count spans the hold + the MIN_ACTIVE_FRAMES warm-up.
+    for (let i = 0; i < 20; i++) await recog.feed(row.slice());
     expect(calls).toBeGreaterThanOrEqual(1);
     expect(recog.committed).toEqual(["a"]);
     expect(events.some((e) => e.type === "committed_word")).toBe(true);
@@ -199,9 +199,9 @@ describe("recognizer logic parity (window + gates)", () => {
     });
     const handRow = new Float32Array(258);
     for (let i = 0; i < 63; i++) handRow[132 + i] = 0.45;
-    // 30 frames x 0.05s = 1.5s: clears the 1s hold gate (was 8 frames
-    // under the old 2-in-a-row consistency gate)
-    for (let i = 0; i < 30; i++) { await recog.feed(handRow.slice()); t += 0.05; }
+    // 20 frames x 0.05s = 1.0s: clears the hold gate (3 agreeing runs +
+    // the fast path at avg 0.9 confidence) long before this point
+    for (let i = 0; i < 20; i++) { await recog.feed(handRow.slice()); t += 0.05; }
     expect(recog.committed).toEqual(["a"]);
     // hands away 1.6s+
     t += 2.0;

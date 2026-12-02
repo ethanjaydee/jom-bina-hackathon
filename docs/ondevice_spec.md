@@ -159,20 +159,26 @@ Constants (FramePredictor, the /api/predict_frame + /ws/stream path):
 | `MIN_ACTIVE_FRAMES` | 6 | hand-present frames before first inference |
 | `INFER_EVERY` | 1 | run the model on EVERY incoming frame |
 | `FIXED_LEN` (window) | 30 | max frames per clip (newest 30 kept) |
-| `GLOSS_HOLD_SECONDS` | 1.0 s | a gloss registers only after the SAME top-1 has been the top prediction (conf ≥ conf_min) this long — WALL-CLOCK, never frame counts (ONNX runs every 3rd frame on-device and fps varies) |
-| `GLOSS_HOLD_GRACE_SECONDS` | 0.25 s | flicker tolerance: a label change or confidence dip shorter than this never resets the hold timer |
+| `GLOSS_HOLD_SECONDS` | 0.35 s | a gloss registers only after the SAME top-1 has been the top prediction (conf ≥ conf_min) this long — WALL-CLOCK, never frame counts (ONNX runs every 3rd frame on-device and fps varies) |
+| `GLOSS_HOLD_GRACE_SECONDS` | 0.1 s | flicker tolerance: a label change or confidence dip shorter than this never resets the hold timer (~1 missed prediction) |
+| `GLOSS_MIN_AGREE` | 3 | the same top-1 must ALSO have been the top prediction in ≥ this many consecutive classifier runs (ONNX runs every 3rd frame → ~0.3 s at 30 FPS). BOTH the streak and the wall-clock hold must hold, so very low fps can't register on a single prediction and high fps can't register on a blip |
+| `GLOSS_HOLD_FAST_SECONDS` | 0.25 s | confidence-aware fast path: when the agreeing runs' AVERAGE confidence ≥ `GLOSS_FAST_CONF`, the sign may register after this (shorter) hold instead |
+| `GLOSS_FAST_CONF` | 0.85 | average confidence over the agreeing runs that unlocks the fast path (below it the normal 0.35 s hold applies) |
+| `GLOSS_SWITCH_LOCKOUT_SECONDS` | 0.2 s | after a gloss registers, ALL predictions are ignored this long — the sliding window carries the previous sign over and can briefly output the old sign or a blend; a genuinely different sign held past the lockout registers normally. The existing duplicate-suppression/cooldown for the same gloss is unchanged |
 | `CONSISTENT_NEEDED` | 2 | legacy (unused): superseded by the hold gate |
 | `PAUSE_S` | 1.6 s | hands-away pause that ends the sentence |
 
-The two hold constants are shared across ALL paths: demo.py
-(`GLOSS_HOLD_SECONDS` / `GLOSS_HOLD_GRACE_SECONDS`, the `GlossHoldTracker`
-class), server.py (imports them from demo.py; FramePredictor,
-StreamPredictor via FramePredictor, and KeypointPredictor all run the same
-tracker) and the browser worker (`SEQ.GLOSS_HOLD_SECONDS` /
-`SEQ.GLOSS_HOLD_GRACE_SECONDS` in `recognizer.js`, the `GlossHoldState`
+The grace is asserted < both hold times at import/module load (Python
+`assert` in demo.py, a module-load check + vitest test in the JS mirror).
+
+The hold constants are shared across ALL paths: demo.py
+(the `GLOSS_*` constants, the `GlossHoldTracker` class), server.py (imports
+them from demo.py; FramePredictor, StreamPredictor via FramePredictor, and
+KeypointPredictor all run the same tracker) and the browser worker
+(the `SEQ.GLOSS_*` constants in `recognizer.js`, the `GlossHoldState`
 class). Cross-implementation sync is pinned by tests from BOTH sides:
 `tests/test_server.py::TestGlossHoldTracker::test_constants_match_the_js_mirror`
-and `frontend/src/ondevice/hold.test.js`.
+(all six constants) and `frontend/src/ondevice/hold.test.js`.
 
 Behavior:
 
@@ -185,32 +191,40 @@ Behavior:
    If fewer than 2 hand frames, no inference.
 3. **Hold gate** (replaced the old 2-in-a-row consistency gate): the top-1
    gloss is published to the HUD every inference; it commits into the
-   sentence only when the SAME label has stayed the top prediction with
-   `conf ≥ conf_min` for `GLOSS_HOLD_SECONDS` of wall-clock time. A flicker
-   — the label changes or confidence dips below the gate — opens a grace
-   window: if the held label returns within
-   `GLOSS_HOLD_GRACE_SECONDS` the hold continues uninterrupted; if the
-   interruption outlasts the grace the hold resets (a fresh full 1 s hold
-   is required for whatever sign follows). Hands leaving the frame
-   releases the hold immediately.
-4. Duplicate suppression: after a gloss registers it is locked — the SAME
-   gloss cannot register again until it is released (a different sign, or
-   hands leaving) AND a fresh full hold passes. A sign held for 5 s
-   registers exactly once.
-5. Sentence end: when words are committed and hands have been away for
+   sentence only when BOTH (a) the SAME label has been the qualifying top
+   prediction (conf ≥ conf_min) in ≥ `GLOSS_MIN_AGREE` consecutive runs AND
+   (b) `GLOSS_HOLD_SECONDS` of wall-clock time passed since the run that
+   started the streak. The confidence-aware fast path shortens (b) to
+   `GLOSS_HOLD_FAST_SECONDS` when the agreeing runs' average confidence is
+   ≥ `GLOSS_FAST_CONF`. A flicker — the label changes or confidence dips
+   below the gate — opens a grace window: if the held label returns within
+   `GLOSS_HOLD_GRACE_SECONDS` the hold continues uninterrupted (streak and
+   clock preserved); if the interruption outlasts the grace the hold resets
+   (a fresh streak + hold is required for whatever sign follows). Hands
+   leaving the frame releases the hold immediately.
+3b. **Switch lockout**: after a gloss registers, every prediction is ignored
+   for `GLOSS_SWITCH_LOCKOUT_SECONDS` (the sliding window carries the old
+   sign over). Duplicate suppression is unchanged: the SAME gloss cannot
+   register again until released (a different sign, or hands leaving) AND a
+   fresh full hold passes — a sign held for 5 s registers exactly once.
+4. Sentence end: when words are committed and hands have been away for
    `PAUSE_S` (wall-clock advances only while hands are away — a network
    jitter gap never ends a sentence), the committed list is dispatched to
    translation and all buffers reset.
-6. Mode switch (`POST /api/mode`) or camera start resets every buffer.
-7. Spell mode is UNCHANGED (its own 1 s dwell in the SpellTracker).
+5. Mode switch (`POST /api/mode`) or camera start resets every buffer.
+6. Spell mode is UNCHANGED (its own 1 s dwell in the SpellTracker).
 
 Hold progress UI (BIM/ASL): the WordHud shows a thin progress bar under
-the current word that fills over `GLOSS_HOLD_SECONDS` and turns solid
-gold when the sign registers. It is rendered via rAF + DOM refs (never
-per-frame React state), driven by the `top1` event's hold window
-(`holdLabel`/`holdSince`, seconds on the recognizer's clock — only the
-fill fraction crosses the worker boundary, so the two clock origins are
-never mixed).
+the current word that fills over the current streak's hold target
+(`GLOSS_HOLD_FAST_SECONDS` when the agreeing runs' average confidence has
+cleared `GLOSS_FAST_CONF`, else `GLOSS_HOLD_SECONDS`) and turns solid gold
+when the sign registers. It stays EMPTY for predictions that never reach
+the agreement floor (no flicker from below-gate blips at this short hold
+duration). It is rendered via rAF + DOM refs (never per-frame React state),
+driven by the `top1` event's hold window (`holdLabel`/`holdSince`/
+`holdTarget`, seconds on the recognizer's clock — only the fill fraction
+crosses the worker boundary, so the two clock origins are never mixed).
+The bar also idles during the switch lockout.
 
 ### Confidence thresholds
 
@@ -337,5 +351,5 @@ camera and never loads the ONNX models.
   button is hidden — never broken — otherwise, and playback uses
   `POST /api/tts` (ms-MY-YasminNeural).
 * The per-tab note tells users how recognition works ("hold the sign for
-  about 1 second"); the ASL note uses the README accuracy numbers only
+  about a third of a second"); the ASL note uses the README accuracy numbers only
   (46% Top-1 test / 66% val for ASL vs 95.4% for BIM).

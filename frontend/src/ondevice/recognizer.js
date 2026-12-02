@@ -22,9 +22,28 @@ export const SEQ = {
   INFER_EVERY: 1,
   FIXED_LEN: 30,
   PAUSE_S: 1.6,
-  GLOSS_HOLD_SECONDS: 1.0,
-  GLOSS_HOLD_GRACE_SECONDS: 0.25,
+  GLOSS_HOLD_SECONDS: 0.35,
+  GLOSS_HOLD_GRACE_SECONDS: 0.1,
+  // the same top-1 must be the top prediction in >= this many CONSECUTIVE
+  // classifier runs (ONNX runs every 3rd frame -> ~0.3 s at 30 FPS) AND
+  // the wall-clock hold must pass - both, so a single blip can't register
+  // at low fps and a 3-run burst can't register at high fps
+  GLOSS_MIN_AGREE: 3,
+  // confidence-aware fast path: avg confidence over the agreeing runs
+  // >= GLOSS_FAST_CONF registers after GLOSS_HOLD_FAST_SECONDS instead
+  GLOSS_HOLD_FAST_SECONDS: 0.25,
+  GLOSS_FAST_CONF: 0.85,
+  // after a registration every prediction is ignored this long (the
+  // sliding window carries the previous sign over: it can briefly output
+  // the old sign or a blend right after a commit)
+  GLOSS_SWITCH_LOCKOUT_SECONDS: 0.2,
 };
+
+// the grace must always be shorter than both holds it protects
+if (SEQ.GLOSS_HOLD_GRACE_SECONDS >= SEQ.GLOSS_HOLD_SECONDS ||
+    SEQ.GLOSS_HOLD_GRACE_SECONDS >= SEQ.GLOSS_HOLD_FAST_SECONDS) {
+  throw new Error("GLOSS_HOLD_GRACE_SECONDS must be < both hold times");
+}
 
 export const SPELL = {
   DWELL_S: 1.0,
@@ -192,10 +211,19 @@ export class OnDeviceRecognizer {
     const conf = probs[i];
     this.lastTop = { label, conf: Math.round(conf * 10000) / 10000 };
     // top1 carries the hold window (seconds, this clock) so the HUD can
-    // draw the fill bar; the worker forwards it to the main thread as-is
+    // draw the fill bar; only the fill fraction crosses the worker boundary,
+    // so the two clock origins are never mixed. holdTarget is the hold the
+    // CURRENT streak is racing (fast path when the agreeing runs' average
+    // confidence already clears GLOSS_FAST_CONF); the bar stays empty for
+    // predictions that never reach the agreement floor (no flicker).
+    const holdTarget = (this.hold && this.hold.agree >= SEQ.GLOSS_MIN_AGREE &&
+                        this.hold.confSum / this.hold.agree >= SEQ.GLOSS_FAST_CONF)
+      ? SEQ.GLOSS_HOLD_FAST_SECONDS : SEQ.GLOSS_HOLD_SECONDS;
+    const inLockout = this.hold ? now < this.hold.lockoutUntil : false;
     this.onEvent({ type: "top1", label, conf, mode: this.mode,
-                   holdLabel: this.hold ? this.hold.label : null,
-                   holdSince: this.hold ? this.hold.since : 0, now });
+                   holdLabel: this.hold && !inLockout ? this.hold.label : null,
+                   holdSince: this.hold && !inLockout ? this.hold.since : 0,
+                   holdTarget, now });
     // BIM/ASL: the wall-clock hold gate (a gloss commits only after being
     // the qualifying top-1 for GLOSS_HOLD_SECONDS; conf >= confMin, with a
     // GLOSS_HOLD_GRACE_SECONDS flicker tolerance). Spell mode keeps its
@@ -270,30 +298,42 @@ export class OnDeviceRecognizer {
 /** Wall-clock hold gate for BIM/ASL glosses — the JS mirror of demo.py's
  * GlossHoldTracker (same constants, same semantics; hold.test.js pins the
  * constants together). A gloss registers only when the SAME top-1 label
- * stayed qualifying (conf >= confMin) for GLOSS_HOLD_SECONDS; a flicker
- * (label change or confidence dip) shorter than the grace is bridged, a
- * longer one resets the hold. After registering, the label is locked until
- * released (a different sign, or hands leaving the frame). */
+ * has been the qualifying (conf >= confMin) top-1 in >= GLOSS_MIN_AGREE
+ * consecutive runs AND GLOSS_HOLD_SECONDS of wall-clock time passed since
+ * the streak started; with avg confidence >= GLOSS_FAST_CONF over the
+ * agreeing runs the wall-clock floor drops to GLOSS_HOLD_FAST_SECONDS. A
+ * flicker (label change or confidence dip) shorter than the grace is
+ * bridged, a longer one resets the hold. After registering, predictions
+ * are ignored for GLOSS_SWITCH_LOCKOUT_SECONDS (sliding-window carry-over
+ * guard) and the label is locked until released (a different sign, or
+ * hands leaving the frame). */
 class GlossHoldState {
   constructor() { this.reset(); }
   reset() {
     this.label = null;       // label under hold (null = no hold)
-    this.since = 0;          // wall time (s) the current hold started
+    this.since = 0;          // wall time (s) the agreeing streak started
+    this.agree = 0;          // consecutive qualifying runs of this.label
+    this.confSum = 0;        // confidence sum over the agreeing runs
     this.flicker = null;     // wall time (s) a grace-window interruption began
     this.locked = null;      // label that already registered (no repeats)
     this.last = null;        // last registered label
     this.lastAt = 0;         // wall time (s) it registered
+    this.lockoutUntil = 0;   // ignore every prediction until this time
   }
   _release() {
     this.label = null;
     this.since = 0;
+    this.agree = 0;
+    this.confSum = 0;
     this.flicker = null;
     this.locked = null;
   }
   handsLeft() { this._release(); }
 
   update(label, conf, confMin, now,
-         holdS = SEQ.GLOSS_HOLD_SECONDS, graceS = SEQ.GLOSS_HOLD_GRACE_SECONDS) {
+         holdS = SEQ.GLOSS_HOLD_SECONDS, graceS = SEQ.GLOSS_HOLD_GRACE_SECONDS,
+         fastS = SEQ.GLOSS_HOLD_FAST_SECONDS) {
+    if (now < this.lockoutUntil) return null;   // carry-over guard
     const qualifying = label != null && conf != null && conf >= confMin;
     if (this.flicker != null) {
       if (now - this.flicker > graceS) {
@@ -313,18 +353,29 @@ class GlossHoldState {
       if (this.flicker == null) this.flicker = now;   // label change: grace opens
       return null;
     }
-    if (this.label == null) {
+    if (this.label == null || label !== this.label) {
       this.label = label;              // a fresh hold starts now
       this.since = now;
+      this.agree = 1;
+      this.confSum = conf;
       return null;
     }
-    if (now - this.since >= holdS && this.locked == null) {
-      if (label !== this.last || now - this.lastAt >= holdS) {
-        this.last = label;
-        this.lastAt = now;
-        this.locked = label;           // once: until released
-        return label;
-      }
+    // same qualifying label, no flicker: the streak and clock grow
+    this.agree += 1;
+    this.confSum += conf;
+    if (this.agree < SEQ.GLOSS_MIN_AGREE) return null;   // not enough runs yet
+    const elapsed = now - this.since;
+    if (elapsed < holdS &&
+        !(elapsed >= fastS && this.confSum / this.agree >= SEQ.GLOSS_FAST_CONF)) {
+      return null;
+    }
+    if (this.locked == null &&
+        (label !== this.last || now - this.lastAt >= holdS)) {
+      this.last = label;
+      this.lastAt = now;
+      this.locked = label;           // once: until released
+      this.lockoutUntil = now + SEQ.GLOSS_SWITCH_LOCKOUT_SECONDS;
+      return label;
     }
     return null;
   }

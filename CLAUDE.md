@@ -364,3 +364,44 @@ compare per inference (negligible vs the 5.8 ms ONNX run).
   page source uses the API with no hand-typed lists, page never touches
   camera/ONNX, /words in SPA_ROUTES (also in SPA_ALL_ROUTES), voice
   manifest lists real clips. /words serves 200 over HTTP (verified).
+
+## Session 5: hold gate shortened to 0.35 s (min-agree + fast path + switch lockout)
+
+1.0 s felt too slow. The gate now needs BOTH: >= GLOSS_MIN_AGREE (3)
+consecutive qualifying runs of the same top-1 AND GLOSS_HOLD_SECONDS
+(0.35 s) of wall-clock time since the streak started. The dual condition
+blocks single-prediction blips at very low fps (where one prediction can
+span the whole hold) and burst blips at high fps (3 runs in milliseconds).
+
+**Constants (demo.py, mirrored in recognizer.js SEQ.*, all pinned by tests
+from both sides)**: GLOSS_HOLD_SECONDS=0.35, GLOSS_HOLD_GRACE_SECONDS=0.1
+(~1 missed prediction; asserted < both holds at import/module load and in
+both test suites), GLOSS_MIN_AGREE=3, GLOSS_HOLD_FAST_SECONDS=0.25,
+GLOSS_FAST_CONF=0.85 (fast path: avg confidence over the agreeing runs
+>= 0.85 registers at 0.25 s instead of 0.35 s), GLOSS_SWITCH_LOCKOUT_SECONDS=0.2
+(after ANY registration, all predictions are ignored 0.2 s — the sliding
+window carries the previous sign over and can briefly emit the old sign or
+a blend; the duplicate-suppression cooldown for the same gloss is unchanged).
+Tune them at the top of demo.py / recognizer.js SEQ.
+
+**Behavior changes**: flicker grace 0.25 -> 0.1 s (a 150 ms interruption
+resets, 90 ms bridges). GlossHoldTracker gained agree/conf_sum/lockout_until
+state; hands_left() releases as before. server.py imports the new constants.
+The WordHud bar scales to the current streak's hold target (top1 event now
+carries holdTarget) and stays empty for below-agreement predictions — no
+flicker at the short duration; a 90 ms CSS transform transition smooths
+per-event jumps. Spell mode unchanged.
+
+**Tests rewritten (both sides mirror the same scenarios)**: 15 pytest +
+17 vitest. Held 0.40 s registers / 0.20 s doesn't; single high-confidence
+blip never registers; 3 runs @0.9 avg register ~0.25 s vs 3 runs @0.6 avg
+waiting to 0.35 s; 150 ms flicker resets, 90 ms bridges; hands-left rebuild;
+5 s once; two signs in sequence; lockout blocks immediate carry-over; low
+fps (150 ms/prediction) still registers. parity.test.js feed counts updated
+for the shorter hold (tensor/probability/label assertions untouched).
+
+**Verification**: pytest tests/ and vitest src/ondevice/ green (255/44),
+frontend rebuilt. Hold-evaluation sweep (see Session 5 note in
+docs/ondevice_spec.md §6 history or the evaluation table in the session
+log): 0.35 kept as default — 0.25 showed slightly more transition spurious
+hits, 0.5 added latency without removing spurious.
