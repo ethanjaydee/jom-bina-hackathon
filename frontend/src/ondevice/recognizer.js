@@ -18,8 +18,8 @@
  *        word and SUPPRESS SignNet completely.
  *      - If SIGN owns the raise (and >= MIN_ACTIVE_FRAMES captured): run
  *        end-of-clip classification on the full clip, take the highest-
- *        confidence word between end-of-clip and mid-clip peak, commit if
- *        >= CLIP_CONF_FLOOR (0.35), and clear the buffer immediately so
+ *        confidence non-"???" word between end-of-clip and mid-clip peak,
+ *        commit it unconditionally, and clear the buffer immediately so
  *        Word 1 never bleeds into Word 2 (and repeat words work cleanly).
  *
  * Dedicated SPELL mode: dwell 1.0s, cooldown 0.6s, auto-commit 2.5s,
@@ -36,8 +36,8 @@ export const SEQ = {
 
   // Raise/drop clip segmentation (#1)
   DROP_CONFIRM_S: 0.14,          // brief drop debounce (~4 frames at 30 FPS)
-  CLIP_CONF_FLOOR: 0.35,         // safety floor so stray raises never fire
-  STATIC_FALLBACK_CONF: 0.55,    // if anchored 1-hand produced 0 letters, only commit a strong BIM sign
+  CLIP_CONF_FLOOR: 0.0,          // always commit highest-confidence real sign (ignore "???")
+  STATIC_FALLBACK_CONF: 0.0,     // commit highest-confidence real sign if anchored 1-hand produced 0 letters
 
   // Kinematic single-hand anchor router (#2)
   ANCHOR_DWELL_S: 0.28,          // hold wrist still in chest space to claim SPELL
@@ -77,6 +77,12 @@ function handsPresent(row) {
   return false;
 }
 
+function isIgnoredLabel(label) {
+  if (label == null) return true;
+  const s = String(label).trim();
+  return s === "" || s === "???";
+}
+
 /** Softmax over a logits Float32Array (same as torch.softmax dim=0). */
 export function softmax(logits) {
   let m = -Infinity;
@@ -91,20 +97,40 @@ export function softmax(logits) {
   return out;
 }
 
-/** Normalize model top-3 output ({labels, probs} or [[label, prob], ...]). */
+/** Normalize model output ({labels, probs} or [[label, prob], ...]) and
+ *  return the highest-confidence real sign (ignoring "???"). */
 function extractTop1(res) {
   if (!res) return null;
+  let best = null;
+
   if (Array.isArray(res.labels) && Array.isArray(res.probs) && res.labels.length) {
-    const i = argmax(res.probs);
-    return { label: res.labels[i], conf: Number(res.probs[i]) || 0 };
-  }
-  if (Array.isArray(res) && res.length) {
-    const first = res[0];
-    if (Array.isArray(first)) return { label: first[0], conf: Number(first[1]) || 0 };
-    if (first && typeof first === "object") {
-      return { label: first.label, conf: Number(first.conf ?? first.prob) || 0 };
+    const n = Math.min(res.labels.length, res.probs.length);
+    for (let i = 0; i < n; i++) {
+      const label = res.labels[i];
+      if (isIgnoredLabel(label)) continue;
+      const conf = Number(res.probs[i]) || 0;
+      if (!best || conf > best.conf) best = { label, conf };
     }
+    return best;
   }
+
+  if (Array.isArray(res) && res.length) {
+    for (const item of res) {
+      let label = null;
+      let conf = 0;
+      if (Array.isArray(item)) {
+        label = item[0];
+        conf = Number(item[1]) || 0;
+      } else if (item && typeof item === "object") {
+        label = item.label;
+        conf = Number(item.conf ?? item.prob) || 0;
+      }
+      if (isIgnoredLabel(label)) continue;
+      if (!best || conf > best.conf) best = { label, conf };
+    }
+    return best;
+  }
+
   return null;
 }
 
@@ -124,7 +150,7 @@ export class OnDeviceRecognizer {
     this.spellInfer = opts.spellInfer || null;
     this.onEvent = opts.onEvent || (() => {});
     this.now = opts.now || (() => performance.now() / 1000);
-    this.confMin = opts.confMin || { BIM: SEQ.CLIP_CONF_FLOOR, ASL: 0.3435, SPELL: SPELL.CONF_MIN };
+    this.confMin = opts.confMin || { BIM: SEQ.CLIP_CONF_FLOOR, ASL: SEQ.CLIP_CONF_FLOOR, SPELL: SPELL.CONF_MIN };
     this.autoSpellEnabled = opts.autoSpell !== false;
     this.reset();
   }
@@ -304,7 +330,7 @@ export class OnDeviceRecognizer {
     }
 
     // SignNet owns the raise (or still UNDECIDED): run live preview inference
-    // on cadence and track peak confidence across the clip.
+    // on cadence and track peak confidence across the clip (ignoring "???").
     if (inferNow && this.infer && this.buffer.length >= SEQ.MIN_ACTIVE_FRAMES) {
       const clipId = this._clipId;
       const clip = this._activeClip();
@@ -469,11 +495,11 @@ export class OnDeviceRecognizer {
         this._emitState();
         return false;
       }
-      // Anchored raise dropped with 0 letters built: only fall back to SignNet
-      // for a high-confidence static 1-handed BIM sign; otherwise ignore.
+      // Anchored raise dropped with 0 letters built: commit highest-confidence
+      // real SignNet gloss (ignoring "???").
       if (clip && this.infer) {
         const finalTop = extractTop1(await this.infer(clip, SEQ.FIXED_LEN));
-        if (finalTop && finalTop.conf >= SEQ.STATIC_FALLBACK_CONF) {
+        if (finalTop && !isIgnoredLabel(finalTop.label)) {
           this.committed.push(finalTop.label);
           this.onEvent({
             type: "committed_word",
@@ -498,7 +524,7 @@ export class OnDeviceRecognizer {
       ranSignInfer = true;
     }
 
-    // Pick highest-confidence word between full-clip end score and mid-clip peak
+    // Pick highest-confidence real sign between full-clip end score and mid-clip peak
     let winner = null;
     if (finalTop && peak) {
       winner = finalTop.conf >= peak.conf ? finalTop : peak;
@@ -506,8 +532,7 @@ export class OnDeviceRecognizer {
       winner = finalTop || peak;
     }
 
-    const floor = this.confMin[this.mode] ?? SEQ.CLIP_CONF_FLOOR;
-    if (winner && winner.label && winner.conf >= floor && clipId !== null) {
+    if (winner && !isIgnoredLabel(winner.label) && clipId !== null) {
       this.committed.push(winner.label);
       this.onEvent({
         type: "committed_word",
@@ -759,10 +784,4 @@ class SpellTrackerState {
     }
     return null;
   }
-}
-
-function argmax(a) {
-  let mi = 0;
-  for (let i = 1; i < a.length; i++) if (a[i] > a[mi]) mi = i;
-  return mi;
 }
