@@ -6,7 +6,6 @@ import useLiveState from "../hooks/useLiveState";
 import useBrowserCamera from "../hooks/useBrowserCamera";
 import useOnDeviceCamera from "../ondevice/useOnDeviceCamera";
 import { onDeviceSupported } from "../ondevice/support";
-import { SEQ } from "../ondevice/recognizer";
 import DebugOverlay from "../components/DebugOverlay";
 
 const STATUS_TEXT = {
@@ -30,10 +29,6 @@ async function post(path, body) {
 }
 
 // ---- neural Malay TTS playback (POST /api/tts -> mp3 blob) ---------------
-// Windows has no native ms-MY speechSynthesis voice, so the browser fallback
-// reads Malay with an English accent. The server's Edge Neural TTS
-// (ms-MY-YasminNeural) is the primary voice; speechSynthesis is only the
-// offline last resort.
 let currentAudio = null;
 
 function stopAudio() {
@@ -65,7 +60,6 @@ async function speak(text) {
       return;
     }
   } catch { /* server unreachable - fall through to speechSynthesis */ }
-  // offline-only last resort
   if ("speechSynthesis" in window) {
     window.speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(text);
@@ -76,35 +70,43 @@ async function speak(text) {
 }
 
 export default function Demo() {
-  const [camActive, setCamActive] = useState(false);   // <video> mounted?
-  const [isToggling, setIsToggling] = useState(false); // start/stop in flight
+  // ?debug=1: enables profiling overlay AND landmark skeleton canvas
+  const showDebug = typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("debug") === "1";
+
+  const [camActive, setCamActive] = useState(false);
+  const [isToggling, setIsToggling] = useState(false);
   const [mode, setMode] = useState("BIM");
   const [flash, setFlash] = useState("");
-  const [chat, setChat] = useState([]);           // {kind, label, text}
+  const [chat, setChat] = useState([]);
   const [input, setInput] = useState("");
   const lastSpokenId = useRef(0);
   const lastSentence = useRef("");
-  const stopRequested = useRef(false);            // user asked for OFF: no retries
-  const toggleCooldown = useRef(null);            // 400ms post-transition timer
-  const toggleInFlight = useRef(false);           // true only while a call runs
+  const stopRequested = useRef(false);
+  const toggleCooldown = useRef(null);
+  const toggleInFlight = useRef(false);
+
   // on-device (default) vs server (fallback) recognition mode
-  const [onDevice, setOnDevice] = useState(null); // null=probing, true/false
+  const [onDevice, setOnDevice] = useState(null);
   const [onDeviceBackend, setOnDeviceBackend] = useState(null);
   const onDeviceRef = useRef(null);
-  const onDeviceGlossesRef = useRef([]);          // glosses accumulated on-device
+  const onDeviceGlossesRef = useRef([]);
+  const [onDeviceGlosses, setOnDeviceGlosses] = useState([]);
   const onDeviceSpellRef = useRef({ letter: null, conf: 0, word: "" });
+  const [lastAddedWord, setLastAddedWord] = useState("");
+  const lastAddedTimerRef = useRef(null);
 
   const live = useLiveState(true);
   const flashTimer = useRef(null);
-  const overlayCanvasRef = useRef(null);          // transparent landmark overlay
-  const rafOverlayRef = useRef(null);             // overlay rAF handle
-  const landmarksRef = useRef(null);              // latest server landmarks snapshot
-  const prevLmRef = useRef(null);                 // previous snapshot (lerp source)
-  const dispLmRef = useRef(null);                 // displayed (interpolated) landmarks
+  const overlayCanvasRef = useRef(null);
+  const rafOverlayRef = useRef(null);
+  const landmarksRef = useRef(null);
+  const prevLmRef = useRef(null);
+  const dispLmRef = useRef(null);
+
   const handlePrediction = useCallback((pred) => {
+    if (!showDebug) return;
     if (pred && pred.landmarks) {
-      // keep the previous snapshot for the 60 FPS lerp: the overlay glides
-      // toward each new server frame instead of snapping to it
       prevLmRef.current = dispLmRef.current || pred.landmarks;
       landmarksRef.current = pred.landmarks;
     } else if (pred && pred.transient !== true) {
@@ -112,72 +114,77 @@ export default function Demo() {
       landmarksRef.current = null;
       dispLmRef.current = null;
     }
-  }, []);
-  // ---- on-device recognition events ---------------------------------------
-  // The same HUD state the server path publishes via /api/state, mirrored
-  // locally: top-1 prediction, committed glosses, spell letter/word, and
-  // finished sentences -> existing translation endpoint + TTS.
+  }, [showDebug]);
+
   const [onDeviceCamStatus, setOnDeviceCamStatus] = useState("idle");
   const [onDeviceCamPerf, setOnDeviceCamPerf] = useState(null);
-  const onDeviceCamSharedRef = useRef(null);     // <video> element (shared ref)
+  const onDeviceCamSharedRef = useRef(null);
+  const [hudSign, setHudSign] = useState(null);
+  const holdUiRef = useRef(null);
+
   const handleOnDeviceEvent = useCallback((ev) => {
     if (!ev) return;
     if (ev.type === "landmarks") {
+      if (!showDebug) return;
       prevLmRef.current = dispLmRef.current || ev.landmarks;
       landmarksRef.current = ev.landmarks;
       return;
     }
+    if (ev.type === "state") {
+      // Ensure old hold-progress bar stays hidden in raise/drop mode
+      if (holdUiRef.current) holdUiRef.current.setHold(null);
+      if (ev.signingState === "IDLE") setHudSign(null);
+      return;
+    }
     if (ev.type === "top1") {
-      onDeviceSpellRef.current.letter = null;
       setHudSign({ gloss: ev.label, confidence: ev.conf });
-      // hold progress (WordHud rAF reads this ref; no React state churn):
-      // the recognizer reports the hold window in SECONDS (its own clock);
-      // only the fill FRACTION matters, so clock origins never mix
-      const holdApi = holdUiRef.current;
-      if (holdApi && ev.mode !== "SPELL") {
-        const since = ev.holdLabel === ev.label && ev.holdSince ? ev.holdSince : 0;
-        // holdTarget is the hold the current streak races (the confidence
-        // fast path shortens it); predictions below the agreement floor
-        // send since=0 -> the bar stays empty (no flicker at this short hold)
-        holdApi.setHold(ev.label && since
-          ? { label: ev.label, since,
-              fraction: Math.max(0, Math.min((ev.now - since) / (ev.holdTarget || SEQ.GLOSS_HOLD_SECONDS), 1)) }
-          : null);
-      }
+      if (holdUiRef.current) holdUiRef.current.setHold(null);
       return;
     }
     if (ev.type === "committed_word") {
-      onDeviceGlossesRef.current = [...onDeviceGlossesRef.current, ev.label];
+      const next = ev.committed ? ev.committed : [...onDeviceGlossesRef.current, ev.label];
+      onDeviceGlossesRef.current = next;
+      setOnDeviceGlosses(next);
+      setLastAddedWord(ev.label);
+      clearTimeout(lastAddedTimerRef.current);
+      lastAddedTimerRef.current = setTimeout(() => setLastAddedWord(""), 1200);
       return;
     }
-    if (ev.type === "spell_appended") {
-      onDeviceSpellRef.current = { letter: ev.letter, conf: ev.conf ?? 0, word: ev.word };
+    if (ev.type === "spell_letter" || ev.type === "spell_appended") {
+      onDeviceSpellRef.current = {
+        letter: ev.letter,
+        conf: ev.conf ?? 0,
+        word: ev.word || "",
+      };
+      return;
+    }
+    if (ev.type === "spell_cleared") {
+      onDeviceSpellRef.current = { letter: null, conf: 0, word: "" };
       return;
     }
     if (ev.type === "spellCommit" && ev.word) {
-      onDeviceGlossesRef.current = [...onDeviceGlossesRef.current, ev.word];
+      const next = [...onDeviceGlossesRef.current, ev.word];
+      onDeviceGlossesRef.current = next;
+      setOnDeviceGlosses(next);
       onDeviceSpellRef.current = { letter: null, conf: 0, word: "" };
       post("/api/inject", { glosses: [ev.word] });
       setChat((c) => [...c, { kind: "incoming", label: "Maya (via BIM Camera)", text: ev.word }]);
       return;
     }
     if (ev.type === "sentence" && ev.words && ev.words.length) {
-      // send ONLY the gloss list to the existing translation endpoint
+      onDeviceGlossesRef.current = [];
+      setOnDeviceGlosses([]);
       post("/api/inject", { glosses: ev.words });
       const text = ev.words.join(" ");
       setChat((c) => [...c, { kind: "incoming", label: "Maya (via BIM Camera)", text }]);
     }
-  }, []);
-  const [hudSign, setHudSign] = useState(null);   // local (on-device) current sign
-  const holdUiRef = useRef(null);                 // WordHud hold-progress API
+  }, [showDebug]);
 
-  const browserCam = useBrowserCamera(false, handlePrediction); // server fallback path
-  // on-device loop: idle until start(); the heavy MediaPipe/ONNX bundle is
-  // dynamically imported inside start(), so the server-mode page stays lean
-  const onDeviceCam = useOnDeviceCamera(handleOnDeviceEvent);
+  const browserCam = useBrowserCamera(false, handlePrediction);
+  const onDeviceCam = useOnDeviceCamera(handleOnDeviceEvent, { emitLandmarks: showDebug });
   const onDeviceCamRef = useRef(onDeviceCam);
   onDeviceCamRef.current = onDeviceCam;
-  // track the on-device loop's live status/perf for the HUD (rerender-safe)
+
   useEffect(() => {
     setOnDeviceCamStatus(onDeviceCam.status);
     if (onDeviceCam.perf) setOnDeviceCamPerf(onDeviceCam.perf);
@@ -190,19 +197,11 @@ export default function Demo() {
     flashTimer.current = setTimeout(() => setFlash(""), 1800);
   }, []);
 
-  // stop any TTS audio when leaving the page
-  useEffect(() => () => stopAudio(), []);
+  useEffect(() => () => {
+    stopAudio();
+    clearTimeout(lastAddedTimerRef.current);
+  }, []);
 
-  // ---- camera lifecycle -------------------------------------------------
-  // ON-DEVICE MODE (default when the browser supports it): landmarks +
-  // SignNet/Spell inference run entirely in the visitor's browser (MediaPipe
-  // tasks-vision + ONNX, self-hosted assets); only finished gloss lists go
-  // to the server (translation). SERVER MODE (fallback): the browser streams
-  // JPEG frames to /ws/stream, where the Python MediaPipe Holistic pipeline
-  // runs - same left/right conventions, same models.
-  // The VISIBLE feed is the local <video> itself in BOTH modes (zero-lag
-  // preview); isToggling + a 400ms cooldown make overlapping requests
-  // impossible.
   const probeOnDevice = useCallback(async () => {
     if (onDeviceRef.current !== null) return onDeviceRef.current;
     const supported = onDeviceSupported();
@@ -211,26 +210,15 @@ export default function Demo() {
     return supported;
   }, []);
 
-  // ---- runtime performance fallback probe ---------------------------------
-  // Judge the on-device loop on COMPLETED-RESULT throughput (frames the
-  // worker has finished and RETURNED, not camera frames and not frames
-  // posted to a busy worker) plus p50 end-to-end latency. The decision
-  // logic is probeDecision() in ondevice/profiling.js (unit-tested with
-  // simulated slow results). The probe RETRIES while undecidable: the old
-  // one-shot t=6s timer silently passed on slow machines because fewer
-  // than 8 stats samples had arrived - exactly the machines that needed
-  // the fallback. It also gives the worker's runtime engine switch (GPU ->
-  // CPU delegate) a chance to rescue the session BEFORE giving up on
-  // on-device mode, and re-arms after a switch so the alternate engine is
-  // judged on its own numbers.
   const perfProbeRef = useRef(null);
-  const probeSustainRef = useRef(null);          // retry interval handle
+  const probeSustainRef = useRef(null);
   const clearProbeTimers = useCallback(() => {
     clearTimeout(perfProbeRef.current);
     perfProbeRef.current = null;
     clearInterval(probeSustainRef.current);
     probeSustainRef.current = null;
   }, []);
+
   const startServerFallback = useCallback(() => {
     try { onDeviceCamRef.current.stop(); } catch { /* already stopped */ }
     onDeviceRef.current = false;
@@ -245,58 +233,51 @@ export default function Demo() {
       }
     });
   }, [browserCam, flashStatus, clearProbeTimers]);
+
   const schedulePerfProbe = useCallback(() => {
     clearProbeTimers();
-    let switchAttempted = false;                 // requested one engine switch
-    let switchDeadline = 0;                      // grace window after a switch
+    let switchAttempted = false;
+    let switchDeadline = 0;
     const judge = () => {
       if (stopRequested.current) { clearProbeTimers(); return; }
       const cam = onDeviceCamRef.current;
       const healthy = cam.measureInitialFps();
       if (healthy === true) {
-        clearProbeTimers();                      // healthy: stop probing
+        clearProbeTimers();
         return;
       }
       if (healthy === false && !stopRequested.current) {
-        // BEFORE giving up on on-device mode: force the worker's engine
-        // switch (GPU -> CPU delegate) once and judge the NEW engine with
-        // a ~6s grace window - the slow engine was the measured problem,
-        // the alternate may well sustain 15+ fps.
         const now = performance.now();
         if (!switchAttempted) {
           switchAttempted = true;
           if (cam.requestEngineSwitch && cam.requestEngineSwitch()) {
-            switchDeadline = now + 6000;         // judge the alternate engine
-            return;                              // keep the interval running
+            switchDeadline = now + 6000;
+            return;
           }
         }
-        if (now < switchDeadline) return;        // still inside the grace window
+        if (now < switchDeadline) return;
         startServerFallback();
       }
-      // healthy === null: still measuring - the interval retries
     };
     perfProbeRef.current = setTimeout(() => {
       perfProbeRef.current = null;
       judge();
       probeSustainRef.current = setInterval(judge, 2500);
-    }, 5000);                                    // first attempt after warm-up
+    }, 5000);
   }, [clearProbeTimers, startServerFallback]);
 
   const startCamera = useCallback(async () => {
-    if (toggleInFlight.current) return;           // overlap guard (precise)
+    if (toggleInFlight.current) return;
     toggleInFlight.current = true;
     setIsToggling(true);
     stopRequested.current = false;
-    const cam = onDeviceCamRef.current;           // stable on-device loop
+    const cam = onDeviceCamRef.current;
     try {
       const useOnDevice = await probeOnDevice();
       if (useOnDevice) {
-        // on-device: no server camera session, everything local. NOTE:
-        // restarts re-use the SAME worker pipeline (the landmarker is
-        // created once per session; mode changes never re-create it).
         await cam.start();
         setCamActive(true);
-        schedulePerfProbe();                      // runtime fallback probe
+        schedulePerfProbe();
         flashStatus("Kamera dimulakan 🎥 (on-device)");
       } else {
         const r = await post("/api/start?source=browser");
@@ -309,11 +290,8 @@ export default function Demo() {
         }
       }
     } catch (e) {
-      // on-device failed mid-flight (model download, GPU init, ...):
-      // fall back to the server pipeline for this session
-      try {
-        cam.stop();
-      } catch { /* already stopped */ }
+      console.error("On-device camera failed", e);
+      try { cam.stop(); } catch { /* already stopped */ }
       onDeviceRef.current = false;
       setOnDevice(false);
       const r = await post("/api/start?source=browser");
@@ -326,7 +304,6 @@ export default function Demo() {
       }
     } finally {
       toggleInFlight.current = false;
-      // brief cooldown so a rapid stop->start (or double click) can't race
       clearTimeout(toggleCooldown.current);
       toggleCooldown.current = setTimeout(() => setIsToggling(false), 400);
     }
@@ -336,29 +313,27 @@ export default function Demo() {
     if (toggleInFlight.current && !stopRequested.current) return;
     toggleInFlight.current = true;
     setIsToggling(true);
-    stopRequested.current = true;           // we WANT off: no auto-retries
-      try {
-        setCamActive(false);                  // unmount local <video> FIRST
-        if (onDeviceRef.current) {
-          clearProbeTimers();
-          onDeviceCamRef.current.stop();      // releases camera + models
-        } else {
-          browserCam.stop();
-          await post("/api/camera/stop");
-        }
-      } finally {
+    stopRequested.current = true;
+    try {
+      setCamActive(false);
+      if (onDeviceRef.current) {
+        clearProbeTimers();
+        onDeviceCamRef.current.stop();
+      } else {
+        browserCam.stop();
+        await post("/api/camera/stop");
+      }
+    } finally {
       toggleInFlight.current = false;
       clearTimeout(toggleCooldown.current);
       toggleCooldown.current = setTimeout(() => setIsToggling(false), 400);
     }
-  }, [browserCam]);
+  }, [browserCam, clearProbeTimers]);
 
   const effectiveActive = camActive && (onDeviceRef.current
     ? onDeviceCamRef.current.status === "live"
     : browserCam.status === "live");
 
-  // auto-start when entering /demo; stop when navigating away (cleanup +
-  // pagehide beacon for hard navigation/close).
   useEffect(() => {
     startCamera();
     const onLeave = () => {
@@ -377,7 +352,6 @@ export default function Demo() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ---- auto-speak new sentences + chat bubble ----------------------------
   useEffect(() => {
     if (live.sentence_id > lastSpokenId.current && live.malay_sentence) {
       lastSpokenId.current = live.sentence_id;
@@ -387,27 +361,27 @@ export default function Demo() {
     }
   }, [live.sentence_id, live.malay_sentence]);
 
-  // ---- actions -----------------------------------------------------------
+  // ---- actions ------------------------------------------------------------
   const handleModeSwitch = async (m) => {
     if (m === mode) return;
     const prev = mode;
     setMode(m);
-    // both engines switch: the server mode state AND the local recognizer
     onDeviceGlossesRef.current = [];
+    setOnDeviceGlosses([]);
     onDeviceSpellRef.current = { letter: null, conf: 0, word: "" };
+    setHudSign(null);
     if (onDeviceRef.current) onDeviceCamRef.current.setMode(m);
     const r = await post("/api/mode", { mode: m });
-    if (!r || !r.ok) setMode(prev);       // revert on failure
+    if (!r || !r.ok) setMode(prev);
     else flashStatus(
       m === "BIM" ? "Mod BIM aktif ✦" :
-      m === "ASL" ? "Mod ASL aktif ✦" : "Mod Spell aktif ✦");
+      m === "ASL" ? "Mod ASL aktif ✦" : "Mod Spell aktif ✦"
+    );
   };
 
   const handleCommitWord = async () => {
     if (onDeviceRef.current) {
-      // the worker commits asynchronously and posts the word back via the
-      // spellCommit event; use the live buffer for the immediate flash
-      const word = onDeviceSpellRef.current.word;
+      const word = onDeviceCam.spelledWord || onDeviceSpellRef.current.word;
       onDeviceCamRef.current.spellCommit();
       if (word) {
         flashStatus(`Kata "${word}" dimasukkan ✦`);
@@ -424,8 +398,11 @@ export default function Demo() {
   const handleTranslate = async () => {
     flashStatus("Menterjemah dengan ILMU...");
     if (onDeviceRef.current && onDeviceGlossesRef.current.length) {
-      // on-device: push the locally accumulated gloss list for translation
-      await post("/api/inject", { glosses: onDeviceGlossesRef.current });
+      const words = onDeviceGlossesRef.current.slice();
+      onDeviceGlossesRef.current = [];
+      setOnDeviceGlosses([]);
+      onDeviceCamRef.current.reset();
+      await post("/api/inject", { glosses: words });
       return;
     }
     await post("/api/translate");
@@ -433,12 +410,15 @@ export default function Demo() {
 
   const handleClear = async () => {
     await post("/api/clear");
+    if (onDeviceRef.current) onDeviceCamRef.current.reset();
     lastSentence.current = "";
     setChat([]);
     landmarksRef.current = null;
     onDeviceGlossesRef.current = [];
+    setOnDeviceGlosses([]);
     onDeviceSpellRef.current = { letter: null, conf: 0, word: "" };
     setHudSign(null);
+    setLastAddedWord("");
     flashStatus("Dibersihkan ✨");
   };
 
@@ -492,60 +472,39 @@ export default function Demo() {
   };
 
   const statusLabel = flash || STATUS_TEXT[live.status] || STATUS_TEXT.idle;
-  // current sign: on-device mode keeps it locally (the server never sees
-  // frames); server mode reads /api/state as before
-  const currentSign = onDeviceRef.current ? hudSign : live.current_sign;
-  const spellLetterLive = mode === "Spell"
-    ? (onDeviceRef.current
-        ? (onDeviceSpellRef.current.letter
-            ? { letter: onDeviceSpellRef.current.letter,
-                confidence: onDeviceSpellRef.current.conf }
-            : null)
-        : live.spell_letter)
-    : null;
-  const spelledWordLive = mode === "Spell"
-    ? (onDeviceRef.current ? onDeviceSpellRef.current.word : live.spelled_word)
-    : "";
+  const isAutoSpelling = onDeviceRef.current && mode !== "Spell" && onDeviceCam.signingState === "SPELLING";
+  const currentSign = onDeviceRef.current
+    ? (isAutoSpelling ? null : hudSign)
+    : live.current_sign;
 
-  // ---- skeleton overlay canvas (60 FPS rAF + lerp smoothing) -------------
-  // The overlay runs in its own requestAnimationFrame loop: every display
-  // frame, the drawn landmarks are LINEARLY INTERPOLATED (lerp factor 0.65)
-  // toward the latest server snapshot, so the skeleton glides at a fluid
-  // 60 FPS even though recognition updates at the pipeline's real rate.
-  // Landmark points arrive from WS /ws/stream (3-decimal normalized 2D
-  // coords, extracted server-side by the original Python MediaPipe Holistic
-  // pipeline - no ML runs in the browser) and are drawn mirrored (x -> 1-x)
-  // so the nodes sit 1:1 on the user's fingers in the mirrored preview.
-  //
-  // LOOK: this mirrors demo.py's drawing EXACTLY - the same MediaPipe
-  // draw_landmarks() default look: RED filled dots (one per landmark, with
-  // a thin WHITE ring) connected by thin WHITE lines. The overlay skeleton
-  // is arm-focused (nose->shoulder fan, shoulder line, each arm
-  // 11-13-15 / 12-14-16, 21-point hand skeletons, each hand wrist anchored
-  // to the SAME-SIDE pose wrist) - a hand is never connected to the
-  // opposite-side shoulder/elbow. Low-visibility landmarks arrive as null
-  // slots (index-stable), so connections always reference the right joints.
+  // Show live spelled letters in BOTH dedicated Spell mode AND BIM/ASL auto-alphabet
+  const spellLetterLive = onDeviceRef.current
+    ? (mode === "Spell" || isAutoSpelling
+        ? (onDeviceCam.spellLetter
+            ? { letter: onDeviceCam.spellLetter.letter, confidence: onDeviceCam.spellLetter.conf }
+            : null)
+        : null)
+    : (mode === "Spell" ? live.spell_letter : null);
+
+  const spelledWordLive = onDeviceRef.current
+    ? (mode === "Spell" || isAutoSpelling ? onDeviceCam.spelledWord : "")
+    : (mode === "Spell" ? live.spelled_word : "");
+
+  // ---- skeleton overlay canvas (ONLY mounted & drawn when ?debug=1) -------
   useEffect(() => {
-    if (!effectiveActive) return undefined;
+    if (!showDebug || !effectiveActive) return undefined;
     const canvas = overlayCanvasRef.current;
     const video = (onDeviceCamRef.current ? onDeviceCamRef.current.videoRef.current : null)
       || browserCam.videoRef.current;
     if (!canvas || !video) return undefined;
     const ctx = canvas.getContext("2d");
 
-    // POSE skeleton for the overlay: a MINIMAL, arm-focused edge list built
-    // from MediaPipe landmark indices (0=nose, 11/12 shoulders, 13/14 elbows,
-    // 15/16 wrists). The demo.py POSE_LANDMARKS face/leg clusters are NOT
-    // drawn (they clutter the card and were the source of misassigned lines).
-    // Edges connect BY LANDMARK INDEX; the pose list keeps null slots for
-    // low-visibility landmarks (server contract), so indices never shift.
     const POSE_CONNECTIONS = [
-      [0, 11], [0, 12],           // neck fan: nose -> each shoulder (no face mesh)
-      [11, 12],                   // shoulder line
-      [11, 13], [13, 15],         // LEFT arm: shoulder -> elbow -> wrist
-      [12, 14], [14, 16],         // RIGHT arm: shoulder -> elbow -> wrist
+      [0, 11], [0, 12],
+      [11, 12],
+      [11, 13], [13, 15],
+      [12, 14], [14, 16],
     ];
-    // MediaPipe HAND_CONNECTIONS topology (21 edges)
     const HAND_CONNECTIONS = [
       [0, 1], [1, 2], [2, 3], [3, 4],
       [0, 5], [5, 6], [6, 7], [7, 8],
@@ -553,18 +512,11 @@ export default function Demo() {
       [9, 13], [13, 14], [14, 15], [15, 16],
       [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
     ];
-    // demo.py / draw_landmarks defaults: red dots + white lines. MediaPipe's
-    // WHITE is (224,224,224) BGR; a pure #ffffff reads the same at 2px.
     const DOT_COLOR = "#ff0000";
     const RING_COLOR = "#ffffff";
     const LINE_COLOR = "#ffffff";
-    // demo.py draws radius-2 dots / thickness-2 lines on 640x480 video.
-    // Scale by canvas WIDTH so the look matches at any element size.
     const dotRadius = () => Math.max(2, canvas.width / 320);
     const lineWidth = () => Math.max(1.5, canvas.width / 320);
-    // TIME-BASED smoothing: 0.65 of the remaining distance closed per 60 Hz
-    // display frame, so the glide speed is identical on 60 / 120 / 144 Hz
-    // screens (a fixed per-frame factor would run 2x faster at 120 Hz).
     const LERP_60 = 0.65;
     const FRAME_60_MS = 1000 / 60;
     const pointX = (point) => Array.isArray(point) ? point[0] : point && point.x;
@@ -572,17 +524,13 @@ export default function Demo() {
     const isValidPoint = (point) => point &&
       Number.isFinite(pointX(point)) && Number.isFinite(pointY(point));
 
-    // lerp two point lists (previous displayed -> latest server snapshot),
-    // scaled by the actual display-frame dt; lists of different length
-    // (hand appeared/disappeared) snap to the new. Null slots (low-visibility
-    // landmarks) are preserved as null so landmark indices stay stable.
     const lerpPts = (from, to, dtMs) => {
       if (!to || !to.length) return to || [];
       if (!from || from.length !== to.length) return to;
-      const t = 1 - Math.pow(1 - LERP_60, dtMs / FRAME_60_MS);   // frame-rate independent
+      const t = 1 - Math.pow(1 - LERP_60, dtMs / FRAME_60_MS);
       return to.map((p, i) => {
-        if (!isValidPoint(p)) return p;               // null slot stays null
-        if (!isValidPoint(from[i])) return p;         // appeared this frame
+        if (!isValidPoint(p)) return p;
+        if (!isValidPoint(from[i])) return p;
         return [
           from[i][0] + (p[0] - from[i][0]) * t,
           from[i][1] + (p[1] - from[i][1]) * t,
@@ -598,13 +546,8 @@ export default function Demo() {
       };
     };
 
-    // One generic renderer for both pose and hand: draw the given edge
-    // topology as white lines, then red-filled dots (with white rings) on
-    // every supplied point - exactly the draw_landmarks() order and look.
     const drawGroup = (pts, connections) => {
       if (!pts || !pts.length) return;
-      // x is mirrored (1 - x): the <video> preview is CSS-mirrored, the
-      // MODEL always sees the unmirrored frame (left/right never swap)
       const px = (p) => (1 - pointX(p)) * canvas.width;
       const py = (p) => pointY(p) * canvas.height;
       const lw = lineWidth();
@@ -620,9 +563,6 @@ export default function Demo() {
         ctx.lineTo(px(pb), py(pb));
         ctx.stroke();
       }
-      // dots AFTER lines (aesthetically better - same as draw_landmarks):
-      // white ring at r*1.2 (min r+1), red fill at r.
-      // Low-visibility slots are null and are skipped (not drawn).
       for (const p of pts) {
         if (!isValidPoint(p)) continue;
         ctx.beginPath();
@@ -636,24 +576,13 @@ export default function Demo() {
       }
     };
 
-    // Arm anchors: connect each hand's WRIST (landmark 0) to the pose wrist
-    // of the SAME side (15 = left, 16 = right) when the hand block exists -
-    // never to the opposite-side shoulder/elbow. The hand blocks are already
-    // anatomically slotted server-side (left_hand/left wrist, right_hand/
-    // right wrist), so the same-sided anchor keeps the skeleton coherent.
     const drawHandsWithArmAnchor = (lm) => {
       const pose = lm.pose;
       const lh = lm.left_hand || lm.leftHand;
       const rh = lm.right_hand || lm.rightHand;
-      const anchorEdges = (hand, wristIdx) => {
-        if (!hand || !hand.length || !pose) return [];
-        const wrist = pose[wristIdx];
-        return isValidPoint(wrist) ? [[wristIdx, "wrist-anchor"]] : [];
-      };
-      // draw each hand skeleton + its same-side wrist anchor line
       const drawHand = (hand, wristIdx) => {
         if (!hand || !hand.length) return;
-        const anchor = (pose && isValidPoint(pose[wristIdx])) ? pose[wristIdx] : null;
+        const anchor = pose && isValidPoint(pose[wristIdx]) ? pose[wristIdx] : null;
         const px = (p) => (1 - pointX(p)) * canvas.width;
         const py = (p) => pointY(p) * canvas.height;
         if (anchor) {
@@ -676,17 +605,11 @@ export default function Demo() {
       const now = performance.now();
       const dtMs = now - lastDrawAt;
       lastDrawAt = now;
-      // sync the pixel buffer to the video's intrinsic size EVERY frame:
-      // a stale 300x150 default buffer stretches/misplaces landmarks
       if (video.videoWidth && (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight)) {
         canvas.width = video.videoWidth;
         canvas.height = video.videoHeight;
       }
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      // smooth 60 FPS glide: blend the displayed landmarks toward the
-      // latest server snapshot (read from the ref, no re-render churn).
-      // dtMs-scaled lerp keeps the glide locked to 60 FPS-equivalent speed
-      // on any display refresh rate.
       const lm = landmarksRef.current;
       if (!lm) {
         dispLmRef.current = null;
@@ -706,16 +629,15 @@ export default function Demo() {
       dispLmRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveActive, browserCam.videoRef]);
+  }, [showDebug, effectiveActive, browserCam.videoRef]);
 
-  // ?debug=1: the profiling overlay (reads module-level stats, no React
-  // churn in the frame loop itself)
-  const showDebug = typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("debug") === "1";
+  const activeGlosses = onDeviceRef.current ? onDeviceGlosses : live.glosses;
+  const signingState = onDeviceCam.signingState;
 
   return (
     <section className="w-full py-6 lg:py-10 relative">
       {showDebug && <DebugOverlay />}
+
       {/* Mode toggle (BIM | ASL | Spell) */}
       <div className="flex justify-center items-center gap-3 mb-6 flex-wrap">
         <div
@@ -772,7 +694,6 @@ export default function Demo() {
 
           {/* Main Translator Card */}
           <div className="w-full glass-card p-5 lg:p-7 relative" style={{ border: "1px solid rgba(34,211,238,0.3)" }}>
-            {/* Card Header HUD */}
             <div className="flex items-center justify-between pb-4" style={{ borderBottom: "1px solid rgba(34,44,84,0.6)" }}>
               <div className="flex items-center gap-3">
                 <div>
@@ -794,12 +715,14 @@ export default function Demo() {
                   cursor: isToggling ? "not-allowed" : "pointer",
                 }}
               >
-                <span className="material-symbols-outlined" style={{ fontSize: 16 }}>{effectiveActive ? "videocam" : "videocam_off"}</span>
+                <span className="material-symbols-outlined" style={{ fontSize: 16 }}>
+                  {effectiveActive ? "videocam" : "videocam_off"}
+                </span>
                 {isToggling ? "..." : effectiveActive ? "Camera ON" : "Camera OFF"}
               </button>
             </div>
 
-            {/* Live video wrapper — the feed NEVER collapses to 0px height */}
+            {/* Live video wrapper */}
             <div
               className="relative w-full rounded-2xl p-3.5 overflow-hidden my-4"
               style={{ background: "#090e29", border: "1px solid rgba(34,44,84,0.8)", boxShadow: "inset 0 2px 8px rgba(0,0,0,0.4)" }}
@@ -808,16 +731,8 @@ export default function Demo() {
                 className="relative w-full rounded-xl overflow-hidden"
                 style={{ height: "min(58vh, 420px)", background: "rgba(5,8,24,0.9)", border: "1px solid rgba(34,44,84,0.4)" }}
               >
-                {/* Local webcam rendered DIRECTLY (single element, mirrored):
-                    zero server round-trip for video pixels, so the picture
-                    can never flicker against a delayed cloud echo. All
-                    landmark detection runs in the ORIGINAL Python MediaPipe
-                    Holistic pipeline on the server (POST /api/predict_frame);
-                    the transparent canvas overlay on top just draws the
-                    lightweight 2D points that endpoint returns. */}
                 <video
                   ref={(el) => {
-                    // shared ref: on-device hook or server-stream hook
                     browserCam.videoRef.current = el;
                     if (onDeviceCamRef.current) {
                       onDeviceCamRef.current.videoRef.current = el;
@@ -834,29 +749,94 @@ export default function Demo() {
                     visibility: effectiveActive ? "visible" : "hidden",
                   }}
                 />
-                <canvas
-                  ref={overlayCanvasRef}
-                  style={{
-                    position: "absolute",
-                    inset: 0,
-                    width: "100%",
-                    height: "100%",
-                    objectFit: "cover",
-                    pointerEvents: "none",
-                    zIndex: 2,
-                  }}
-                />
+                {showDebug && (
+                  <canvas
+                    ref={overlayCanvasRef}
+                    style={{
+                      position: "absolute",
+                      inset: 0,
+                      width: "100%",
+                      height: "100%",
+                      objectFit: "cover",
+                      pointerEvents: "none",
+                      zIndex: 2,
+                    }}
+                  />
+                )}
                 {!effectiveActive && <HandIllustration className="opacity-60" />}
 
-                {/* Word HUD overlay — always present over feed or artwork */}
+                {/* Word HUD overlay */}
                 <WordHud
                   currentSign={effectiveActive ? currentSign : null}
-                  mode={mode}
+                  mode={isAutoSpelling ? "Spell" : mode}
                   status={live.status}
                   spellLetter={spellLetterLive}
                   spelledWord={spelledWordLive}
                   onHoldRef={holdUiRef}
                 />
+
+                {/* Raise -> Signing -> Drop indicator (BIM/ASL on-device mode) */}
+                {effectiveActive && onDeviceRef.current && mode !== "Spell" && (
+                  <div
+                    className="absolute top-3 right-3 z-20 pointer-events-none flex flex-col items-end gap-1.5"
+                  >
+                    <div
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-full font-label-sm font-bold"
+                      style={{
+                        background: "rgba(5,8,24,0.78)",
+                        border:
+                          signingState === "SPELLING"
+                            ? "1px solid rgba(250,204,21,0.65)"
+                            : signingState === "SIGNING"
+                              ? "1px solid rgba(34,211,238,0.65)"
+                              : "1px solid rgba(148,163,184,0.3)",
+                        backdropFilter: "blur(6px)",
+                        fontSize: "0.72rem",
+                        letterSpacing: "0.02em",
+                      }}
+                    >
+                      {signingState === "SPELLING" ? (
+                        <>
+                          <span style={{ color: "#facc15" }}>Auto-Spell</span>
+                          <span style={{ color: "rgba(148,163,184,0.6)" }}>→</span>
+                          <span style={{ color: "#e2e8f0" }}>
+                            {spelledWordLive || (spellLetterLive ? spellLetterLive.letter : "Hold letter")}
+                          </span>
+                          <span style={{ color: "rgba(148,163,184,0.6)" }}>→</span>
+                          <span style={{ color: "#2dd4bf" }}>Drop hand to add</span>
+                        </>
+                      ) : (
+                        <>
+                          <span style={{ color: signingState === "IDLE" ? "#facc15" : "rgba(148,163,184,0.55)" }}>
+                            Raise hands
+                          </span>
+                          <span style={{ color: "rgba(148,163,184,0.45)" }}>→</span>
+                          <span style={{ color: signingState === "SIGNING" ? "#22d3ee" : "rgba(148,163,184,0.55)" }}>
+                            Signing
+                          </span>
+                          <span style={{ color: "rgba(148,163,184,0.45)" }}>→</span>
+                          <span style={{ color: signingState === "SIGNING" ? "#2dd4bf" : "rgba(148,163,184,0.55)" }}>
+                            Drop to add word
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    {lastAddedWord && (
+                      <div
+                        className="px-2.5 py-0.5 rounded-full font-label-sm font-bold"
+                        style={{
+                          background: "rgba(45,212,191,0.2)",
+                          border: "1px solid rgba(45,212,191,0.55)",
+                          color: "#2dd4bf",
+                          fontSize: "0.7rem",
+                        }}
+                      >
+                        + {lastAddedWord} ✦
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {(browserCam.status === "error" || onDeviceCamStatus === "error") && (
                   <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-2 px-6 text-center" style={{ background: "rgba(5,8,24,0.85)" }}>
@@ -874,10 +854,7 @@ export default function Demo() {
                   <span className="w-1 h-2 rounded-full" style={{ background: "#2dd4bf" }} />
                 </div>
 
-                {/* live latency/FPS readout — bottom-left, clear of the
-                    top-left WordHud card and the bottom-right visualizer.
-                    In on-device mode it also shows the small "On-device"
-                    engine tag (next to FPS, per the mode contract). */}
+                {/* live latency/FPS readout */}
                 {effectiveActive && (
                   <div
                     className="absolute bottom-3 left-3 z-10 font-label-sm font-bold pointer-events-none flex items-center gap-2"
@@ -945,9 +922,9 @@ export default function Demo() {
               <span className="material-symbols-outlined" style={{ color: "#2dd4bf", fontSize: 20 }}>polyline</span>
               Recognised Glosses <span style={{ color: "#facc15", fontSize: "0.75rem" }}>✨</span>
             </h3>
-            {(onDeviceRef.current ? onDeviceGlossesRef.current : live.glosses)?.length ? (
+            {activeGlosses?.length ? (
               <div className="flex flex-wrap gap-2">
-                {(onDeviceRef.current ? onDeviceGlossesRef.current : live.glosses).map((g, i) => (
+                {activeGlosses.map((g, i) => (
                   <span key={`${g}-${i}`} className="gloss-chip">{g}</span>
                 ))}
               </div>
@@ -1021,7 +998,7 @@ export default function Demo() {
               )}
               {chat.map((m, i) => (
                 <div key={i} className={m.kind === "incoming" ? "flex flex-col items-start gap-1 max-w-[90%]" : "flex flex-col items-end gap-1 max-w-[90%] self-end"}>
-                  <span className={`font-label-sm font-bold flex items-center gap-1 ${m.kind === "incoming" ? "" : ""}`} style={{ color: m.kind === "incoming" ? "#2dd4bf" : "#22d3ee" }}>
+                  <span className="font-label-sm font-bold flex items-center gap-1" style={{ color: m.kind === "incoming" ? "#2dd4bf" : "#22d3ee" }}>
                     <span className="material-symbols-outlined" style={{ fontSize: 14 }}>
                       {m.kind === "incoming" ? "sign_language" : "mic"}
                     </span>

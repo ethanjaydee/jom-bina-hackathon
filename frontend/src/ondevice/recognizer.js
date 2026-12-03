@@ -1,20 +1,31 @@
 /**
- * On-device sequence recognizer: the EXACT JS port of server.py's
- * FramePredictor sequence logic + SpellTracker (docs/ondevice_spec.md §6-7).
+ * On-device sequence + auto-alphabet recognizer.
  *
- * Sequence modes (BIM/ASL): 30-frame sliding window over raw (258,) rows,
- * contiguous hand-present span as the clip, newest 30 kept, inference every
- * frame once MIN_ACTIVE_FRAMES hand frames are buffered, then a wall-clock
- * hold gate (GLOSS_HOLD_SECONDS) before a gloss commits, 1.6s hands-away
- * pause ends the sentence.
+ * BIM / ASL modes (raise-and-drop clip state machine):
+ *   1. IDLE: waiting for hands to rise above the shoulder-anchored raise line.
+ *      While hands remain dropped and words are queued, PAUSE_S (1.6s) ends
+ *      the sentence and emits {type:"sentence", words}.
+ *   2. SIGNING / SPELLING (mutual exclusion per raise):
+ *      - Two hands raised, or one hand moving across signing space
+ *        (> SIGN_MOVE_SW * shoulderW), locks ownership to SignNet ("SIGN").
+ *        Frames accumulate into a clean isolated clip. Live cadence runs
+ *        update the HUD and track the clip's peak prediction.
+ *      - One hand raised and held anchored in chest space (<= ANCHOR_RADIUS_SW
+ *        for ANCHOR_DWELL_S) locks ownership to SpellMLP ("SPELL") and builds
+ *        letters live (A -> L -> I).
+ *   3. DROP (both hands below drop line or gone for DROP_CONFIRM_S):
+ *      - If SPELL owns the raise and built >= 1 letter: commit the spelled
+ *        word and SUPPRESS SignNet completely.
+ *      - If SIGN owns the raise (and >= MIN_ACTIVE_FRAMES captured): run
+ *        end-of-clip classification on the full clip, take the highest-
+ *        confidence word between end-of-clip and mid-clip peak, commit if
+ *        >= CLIP_CONF_FLOOR (0.35), and clear the buffer immediately so
+ *        Word 1 never bleeds into Word 2 (and repeat words work cleanly).
  *
- * Spell mode: dwell 1.0s, cooldown 0.6s, auto-commit 2.5s, conf_min 0.6
- * (Spell behavior is UNCHANGED - it already has its own 1s dwell).
- *
- * GLOSS_HOLD_SECONDS / GLOSS_HOLD_GRACE_SECONDS must stay in sync with
- * demo.py's GLOSS_HOLD_SECONDS / GLOSS_HOLD_GRACE_SECONDS (Python mirror
- * of this hold logic); hold.test.js fails if they diverge.
+ * Dedicated SPELL mode: dwell 1.0s, cooldown 0.6s, auto-commit 2.5s,
+ * conf_min 0.6 (unchanged).
  */
+import { analyzeUpperBody } from "./landmarks";
 
 export const SEQ = {
   BUFFER_MAXLEN: 120,
@@ -22,24 +33,27 @@ export const SEQ = {
   INFER_EVERY: 1,
   FIXED_LEN: 30,
   PAUSE_S: 1.6,
+
+  // Raise/drop clip segmentation (#1)
+  DROP_CONFIRM_S: 0.14,          // brief drop debounce (~4 frames at 30 FPS)
+  CLIP_CONF_FLOOR: 0.35,         // safety floor so stray raises never fire
+  STATIC_FALLBACK_CONF: 0.55,    // if anchored 1-hand produced 0 letters, only commit a strong BIM sign
+
+  // Kinematic single-hand anchor router (#2)
+  ANCHOR_DWELL_S: 0.28,          // hold wrist still in chest space to claim SPELL
+  ANCHOR_RADIUS_SW: 0.28,        // max wrist drift (in shoulder-widths) while anchoring
+  SIGN_MOVE_SW: 0.40,            // wrist travel before anchor dwell -> immediate SIGN lock
+  SPELL_BREAK_SW: 0.65,          // large arm sweep while 0 letters spelled -> yield to SIGN
+
+  // Legacy hold constants kept in sync with demo.py until Step 2 updates tests
   GLOSS_HOLD_SECONDS: 0.35,
   GLOSS_HOLD_GRACE_SECONDS: 0.1,
-  // the same top-1 must be the top prediction in >= this many CONSECUTIVE
-  // classifier runs (ONNX runs every 3rd frame -> ~0.3 s at 30 FPS) AND
-  // the wall-clock hold must pass - both, so a single blip can't register
-  // at low fps and a 3-run burst can't register at high fps
   GLOSS_MIN_AGREE: 3,
-  // confidence-aware fast path: avg confidence over the agreeing runs
-  // >= GLOSS_FAST_CONF registers after GLOSS_HOLD_FAST_SECONDS instead
   GLOSS_HOLD_FAST_SECONDS: 0.25,
   GLOSS_FAST_CONF: 0.85,
-  // after a registration every prediction is ignored this long (the
-  // sliding window carries the previous sign over: it can briefly output
-  // the old sign or a blend right after a commit)
   GLOSS_SWITCH_LOCKOUT_SECONDS: 0.2,
 };
 
-// the grace must always be shorter than both holds it protects
 if (SEQ.GLOSS_HOLD_GRACE_SECONDS >= SEQ.GLOSS_HOLD_SECONDS ||
     SEQ.GLOSS_HOLD_GRACE_SECONDS >= SEQ.GLOSS_HOLD_FAST_SECONDS) {
   throw new Error("GLOSS_HOLD_GRACE_SECONDS must be < both hold times");
@@ -50,9 +64,13 @@ export const SPELL = {
   COOLDOWN_S: 0.6,
   AUTO_COMMIT_S: 2.5,
   CONF_MIN: 0.6,
+  // Snappier dwell/cooldown when auto-spelling inside BIM/ASL sentences
+  AUTO_DWELL_S: 0.75,
+  AUTO_COOLDOWN_S: 0.45,
 };
 
 function handsPresent(row) {
+  if (!row) return false;
   for (const base of [132, 195]) {
     for (let i = 0; i < 63; i++) if (row[base + i] !== 0) return true;
   }
@@ -73,175 +91,458 @@ export function softmax(logits) {
   return out;
 }
 
+/** Normalize model top-3 output ({labels, probs} or [[label, prob], ...]). */
+function extractTop1(res) {
+  if (!res) return null;
+  if (Array.isArray(res.labels) && Array.isArray(res.probs) && res.labels.length) {
+    const i = argmax(res.probs);
+    return { label: res.labels[i], conf: Number(res.probs[i]) || 0 };
+  }
+  if (Array.isArray(res) && res.length) {
+    const first = res[0];
+    if (Array.isArray(first)) return { label: first[0], conf: Number(first[1]) || 0 };
+    if (first && typeof first === "object") {
+      return { label: first.label, conf: Number(first.conf ?? first.prob) || 0 };
+    }
+  }
+  return null;
+}
+
 /**
  * @param {object} opts
  *   mode: "BIM" | "ASL" | "SPELL"
  *   infer: async (clip, fixedLen) => {labels, probs}  (top-3 style)
  *   spellInfer: async (hand63) => {letter, conf}
- *   onEvent: (ev) => void  - {type:"top1", ...} | {type:"appended"} |
- *               {type:"committed", word} | {type:"sentence", words}
+ *   onEvent: (ev) => void
  *   now: () => seconds (defaults to performance.now()/1000)
+ *   autoSpell: boolean (default true in BIM/ASL when spellInfer is provided)
  */
 export class OnDeviceRecognizer {
   constructor(opts) {
     this.mode = opts.mode ? String(opts.mode).toUpperCase() : "BIM";
     this.infer = opts.infer;
-    this.spellInfer = opts.spellInfer;
+    this.spellInfer = opts.spellInfer || null;
     this.onEvent = opts.onEvent || (() => {});
     this.now = opts.now || (() => performance.now() / 1000);
-    this.confMin = opts.confMin || { BIM: 0.5, ASL: 0.3435, SPELL: 0.6 };
+    this.confMin = opts.confMin || { BIM: SEQ.CLIP_CONF_FLOOR, ASL: 0.3435, SPELL: SPELL.CONF_MIN };
+    this.autoSpellEnabled = opts.autoSpell !== false;
     this.reset();
   }
 
   reset() {
-    this.buffer = [];        // raw (258,) Float32Array rows
-    this.active = 0;         // hand-present frames since reset
+    this.buffer = [];           // isolated raise clip frames
+    this.dropPendingRows = [];  // held during DROP_CONFIRM_S in case hands bounce back
+    this.active = 0;            // hand-present frames in current raise
     this.frameCount = 0;
-    this.lastTop = null;     // {label, conf}
-    this.hold = new GlossHoldState();   // wall-clock hold gate (BIM/ASL)
+    this.lastTop = null;        // {label, conf}
+    this.peakPred = null;       // highest-confidence SignNet prediction during this raise
+    this.hold = new GlossHoldState();
     this.committed = [];
     this.lastHandsAt = null;
+    this.lastDropAt = null;
     this._pendingDone = null;
-    this.spell = new SpellTrackerState();
+    this._clipId = (this._clipId || 0) + 1;
+
+    // Raise/drop + auto-alphabet mutual-exclusion state
+    this.signingState = "IDLE"; // "IDLE" | "SIGNING" | "SPELLING"
+    this.clipOwner = null;      // null | "UNDECIDED" | "SIGN" | "SPELL"
+    this.dropSince = null;
+    this.anchor = null;         // { side, x, y, since, maxDisp }
+
+    this.spell = new SpellTrackerState({
+      dwellS: SPELL.DWELL_S,
+      cooldownS: SPELL.COOLDOWN_S,
+      autoCommitS: SPELL.AUTO_COMMIT_S,
+    });
+    this.autoSpell = new SpellTrackerState({
+      dwellS: SPELL.AUTO_DWELL_S,
+      cooldownS: SPELL.AUTO_COOLDOWN_S,
+      autoCommitS: 0,           // commits immediately on hand drop
+    });
+
+    this._emitState();
   }
 
   setMode(mode, confMin) {
-    // UI strings are "BIM" | "ASL" | "Spell"; the recognizer compares
-    // against UPPERCASE internally - normalize so Spell mode actually
-    // switches to the fingerspelling path (the casing bug made Spell run
-    // BIM sequence logic with the BIM gate)
     this.mode = mode ? String(mode).toUpperCase() : "BIM";
     if (confMin !== undefined) this.confMin[this.mode] = confMin;
     this.reset();
   }
 
   /** Feed one frame. `row` is the (258,) Float32Array (BIM/ASL) or
-   * `hand63` a (63,) Float32Array (Spell). Inference is async: the
-   * recognizer fires it and applies the result when it resolves (results
-   * are applied in order via a simple queue). */
-  async feed(row, hand63 = null) {
+   * `hand63` a (63,) Float32Array (Spell / anchored auto-alphabet). */
+  async feed(row, hand63 = null, opts = {}) {
     const now = this.now();
+    const inferNow = opts.inferNow !== false;
     if (this.mode === "SPELL") {
-      return this._feedSpell(hand63, now);
+      return this._feedSpell(hand63, now, inferNow);
     }
-    return this._feedSequence(row, now);
+    return this._feedSequence(row, hand63, now, inferNow);
   }
 
-  async _feedSequence(row, now) {
-    this.buffer.push(row);
-    if (this.buffer.length > SEQ.BUFFER_MAXLEN) this.buffer.shift();
-    const hands = handsPresent(row);
-    if (hands) {
-      this.active += 1;
-      this.lastHandsAt = now;
-    }
-    this.frameCount += 1;
-
-    // end-of-sign pause (advances only while hands are away)
-    if (this.committed.length > 0 && !hands && this.lastHandsAt !== null &&
-        now - this.lastHandsAt >= SEQ.PAUSE_S) {
-      this._pendingDone = this.committed.slice();
-      this.committed = [];
-      this.buffer = [];
-      this.active = 0;
-      this.frameCount = 0;
-      this.lastHandsAt = null;
-    }
-    // hands leaving the frame releases the active hold immediately (the
-    // hold gate's hands_left: a new sign needs its own full 1s hold)
-    if (!hands) this.hold.handsLeft();
-
-    const infer = this.frameCount >= SEQ.INFER_EVERY &&
-                  this.active >= SEQ.MIN_ACTIVE_FRAMES;
-    if (!infer) return this._status();
-    this.frameCount = 0;
-    const clip = this._activeClip();
-    if (!clip) return this._status();
-    const res = await this.infer(clip, SEQ.FIXED_LEN);
-    return this._applyTop(res, now);
-  }
-
-  /** Feed a frame WITHOUT running the model: the cadence layer calls this
-   * on skipped frames so the sliding buffer, active counter, pause clock
-   * and the hold gate's hands-left release stay in sync with the server
-   * pipeline's frame accounting. The model's lastTop is reused between
-   * cadence runs (the hold clock only advances on model-run moments, but
-   * hands leaving always releases the hold, even on a skipped frame). */
-  async feedQuiet(row) {
-    const now = this.now();
-    this.buffer.push(row);
-    if (this.buffer.length > SEQ.BUFFER_MAXLEN) this.buffer.shift();
-    if (handsPresent(row)) {
-      this.active += 1;
-      this.lastHandsAt = now;
-    }
-    this.frameCount += 1;
-    // end-of-sign pause advances exactly like _feedSequence
-    if (this.committed.length > 0 && !handsPresent(row) &&
-        this.lastHandsAt !== null && now - this.lastHandsAt >= SEQ.PAUSE_S) {
-      this._pendingDone = this.committed.slice();
-      this.committed = [];
-      this.buffer = [];
-      this.active = 0;
-      this.frameCount = 0;
-      this.lastHandsAt = null;
-    }
-    if (!handsPresent(row)) this.hold.handsLeft();
-    return this._status();
+  /** Feed a frame WITHOUT running cadence model inference (still tracks
+   * raise/drop boundaries, kinematics, auto-spell dwell, and drop finalization). */
+  async feedQuiet(row, hand63 = null) {
+    return this.feed(row, hand63, { inferNow: false });
   }
 
   /** Spell-mode dwell clock tick WITHOUT running the letter model. */
-  async feedDwellOnly(hand63) {
+  async feedDwellOnly(hand63 = null) {
     const now = this.now();
-    // letter held from the last model run; only the dwell timers advance
-    const letter = this.spell.candidate ? this.spell.candidate.letter : null;
-    const conf = this.spell.candidate ? this.spell.candidate.conf : 0;
-    const ev = this.spell.update(letter, conf, letter !== null, now,
+    const hasHand = Boolean(hand63);
+    const letter = hasHand && this.spell.candidate ? this.spell.candidate.letter : null;
+    const conf = hasHand && this.spell.candidate ? this.spell.candidate.conf : 0;
+    const ev = this.spell.update(letter, conf, hasHand && letter !== null, now,
                                  this.confMin.SPELL);
-    return this._spellStatus(ev, now, letter, conf);
+    return this._spellStatus(ev, now, letter, conf, false);
+  }
+
+  // ---- BIM / ASL raise-and-drop clip state machine + auto-alphabet --------
+
+  async _feedSequence(row, hand63, now, inferNow) {
+    const geom = analyzeUpperBody(row);
+    const canAutoSpell = this.autoSpellEnabled && Boolean(this.spellInfer);
+    let ranSignInfer = false;
+    let ranSpellInfer = false;
+
+    // 1. IDLE: wait for raise, or finish queued sentence after PAUSE_S
+    if (this.signingState === "IDLE") {
+      if (geom.anyRaised) {
+        this._beginRaise(geom, now, canAutoSpell);
+      } else {
+        if (this.committed.length > 0 && this.lastDropAt !== null &&
+            now - this.lastDropAt >= SEQ.PAUSE_S) {
+          this._pendingDone = this.committed.slice();
+          this.committed = [];
+          this.lastDropAt = null;
+        }
+        return this._status(false, false);
+      }
+    }
+
+    // 2. Active raise (SIGNING or SPELLING): check for drop with hysteresis + debounce
+    if (geom.allDropped) {
+      if (this.dropSince === null) this.dropSince = now;
+      this.dropPendingRows.push(row);
+      if (now - this.dropSince >= SEQ.DROP_CONFIRM_S) {
+        ranSignInfer = await this._finalizeOnDrop(now);
+        return this._status(ranSignInfer, false);
+      }
+      return this._status(false, false);
+    }
+
+    // Hands still up (or bounced back before DROP_CONFIRM_S): fold any
+    // pending rows back into the clip so a brief dip never splits a sign.
+    if (this.dropSince !== null) {
+      for (const r of this.dropPendingRows) this._pushClipRow(r);
+      this.dropPendingRows = [];
+      this.dropSince = null;
+    }
+
+    this.lastHandsAt = now;
+    this.frameCount += 1;
+
+    // 3. Kinematic mutual-exclusion router (UNDECIDED -> SIGN or SPELL)
+    this._updateClipOwnership(geom, now, canAutoSpell);
+
+    // Buffer frames while UNDECIDED or SIGN (and while SPELL has 0 letters
+    // in case a hesitant signer sweeps into a BIM sign).
+    if (this.clipOwner !== "SPELL" || this.autoSpell.word.length === 0) {
+      this._pushClipRow(row);
+    }
+
+    // 4. Route inference to the sole owner of this raise
+    if (this.clipOwner === "SPELL") {
+      let letter = null;
+      let conf = 0.0;
+      if (hand63) {
+        if (inferNow && this.spellInfer) {
+          const clipId = this._clipId;
+          const res = await this.spellInfer(hand63);
+          ranSpellInfer = true;
+          if (clipId !== this._clipId || this.clipOwner !== "SPELL") {
+            return this._status(ranSignInfer, ranSpellInfer);
+          }
+          if (res) {
+            letter = res.letter;
+            conf = res.conf;
+          }
+        } else if (this.autoSpell.candidate) {
+          letter = this.autoSpell.candidate.letter;
+          conf = this.autoSpell.candidate.conf;
+        }
+      }
+      const ev = this.autoSpell.update(
+        letter,
+        conf,
+        Boolean(hand63) && letter !== null,
+        now,
+        this.confMin.SPELL ?? SPELL.CONF_MIN
+      );
+      if (ev === "appended") {
+        this.onEvent({
+          type: "spell_appended",
+          letter,
+          conf,
+          word: this.autoSpell.text,
+          auto: true,
+        });
+      } else if (letter) {
+        const progress = this.autoSpell.candidate && this.autoSpell.candidate.letter === letter
+          ? Math.max(0, Math.min(1, (now - this.autoSpell.candidateSince) / this.autoSpell.dwellS))
+          : 0;
+        this.onEvent({
+          type: "spell_letter",
+          letter,
+          conf,
+          word: this.autoSpell.text,
+          progress,
+          auto: true,
+        });
+      }
+      return this._status(false, ranSpellInfer);
+    }
+
+    // SignNet owns the raise (or still UNDECIDED): run live preview inference
+    // on cadence and track peak confidence across the clip.
+    if (inferNow && this.infer && this.buffer.length >= SEQ.MIN_ACTIVE_FRAMES) {
+      const clipId = this._clipId;
+      const clip = this._activeClip();
+      if (clip) {
+        const res = await this.infer(clip, SEQ.FIXED_LEN);
+        ranSignInfer = true;
+        if (clipId !== this._clipId || this.signingState === "IDLE" || this.clipOwner === "SPELL") {
+          return this._status(ranSignInfer, false);
+        }
+        const top = extractTop1(res);
+        if (top) {
+          this.lastTop = { label: top.label, conf: Math.round(top.conf * 10000) / 10000 };
+          if (!this.peakPred || top.conf > this.peakPred.conf) {
+            this.peakPred = { label: top.label, conf: top.conf };
+          }
+          this.onEvent({
+            type: "top1",
+            label: top.label,
+            conf: top.conf,
+            mode: this.mode,
+            signingState: this.signingState,
+            owner: this.clipOwner,
+            holdLabel: null,
+            holdSince: 0,
+            holdTarget: SEQ.GLOSS_HOLD_SECONDS,
+            now,
+          });
+        }
+      }
+    }
+
+    return this._status(ranSignInfer, false);
+  }
+
+  _beginRaise(geom, now, canAutoSpell) {
+    this._clipId += 1;
+    this.buffer = [];
+    this.dropPendingRows = [];
+    this.active = 0;
+    this.frameCount = 0;
+    this.peakPred = null;
+    this.lastTop = null;
+    this.dropSince = null;
+    this.autoSpell.reset();
+
+    if (!canAutoSpell || geom.raisedCount >= 2 || !geom.activeHand || !geom.activeHand.inChestSpace) {
+      this.clipOwner = "SIGN";
+      this.anchor = null;
+      this.signingState = "SIGNING";
+    } else {
+      this.clipOwner = "UNDECIDED";
+      this.anchor = {
+        side: geom.activeHand.side,
+        x: geom.activeHand.wrist.x,
+        y: geom.activeHand.wrist.y,
+        since: now,
+        maxDisp: 0,
+      };
+      this.signingState = "SIGNING";
+    }
+    this._emitState();
+  }
+
+  _updateClipOwnership(geom, now, canAutoSpell) {
+    if (!canAutoSpell || this.clipOwner === "SIGN") return;
+
+    const sw = geom.shoulderWidth;
+
+    // Two hands raised -> SignNet immediately unless SpellMLP already locked letters
+    if (geom.raisedCount >= 2) {
+      if (this.clipOwner === "UNDECIDED" || this.autoSpell.word.length === 0) {
+        this._switchToSign();
+      }
+      return;
+    }
+
+    const hand = geom.activeHand;
+    if (!hand || !hand.wrist) return;
+
+    if (this.clipOwner === "UNDECIDED") {
+      if (!hand.inChestSpace || !this.anchor || this.anchor.side !== hand.side) {
+        this._switchToSign();
+        return;
+      }
+      const disp = Math.hypot(hand.wrist.x - this.anchor.x, hand.wrist.y - this.anchor.y);
+      if (disp > this.anchor.maxDisp) this.anchor.maxDisp = disp;
+
+      // Clear arm motion across signing space -> SignNet owns this raise
+      if (this.anchor.maxDisp > SEQ.SIGN_MOVE_SW * sw) {
+        this._switchToSign();
+        return;
+      }
+
+      // Wrist stayed anchored in chest space for ANCHOR_DWELL_S -> SpellMLP owns this raise
+      if (now - this.anchor.since >= SEQ.ANCHOR_DWELL_S &&
+          this.anchor.maxDisp <= SEQ.ANCHOR_RADIUS_SW * sw) {
+        this.clipOwner = "SPELL";
+        this.signingState = "SPELLING";
+        this.peakPred = null;
+        this._emitState();
+      }
+      return;
+    }
+
+    // Already SPELL: once >= 1 letter is appended, strictly locked to SPELL.
+    // If 0 letters appended yet and the signer sweeps widely, yield to SIGN.
+    if (this.clipOwner === "SPELL" && this.autoSpell.word.length === 0 && this.anchor) {
+      const disp = Math.hypot(hand.wrist.x - this.anchor.x, hand.wrist.y - this.anchor.y);
+      if (!hand.inChestSpace || disp > SEQ.SPELL_BREAK_SW * sw) {
+        this._switchToSign();
+      }
+    }
+  }
+
+  _switchToSign() {
+    const hadSpell = this.clipOwner === "SPELL";
+    this.clipOwner = "SIGN";
+    this.signingState = "SIGNING";
+    this.anchor = null;
+    if (hadSpell) {
+      this.autoSpell.reset();
+      this.onEvent({ type: "spell_cleared" });
+    }
+    this._emitState();
+  }
+
+  async _finalizeOnDrop(now) {
+    const owner = this.clipOwner;
+    const clip = this._activeClip();
+    const peak = this.peakPred;
+    const spelledWord = this.autoSpell.text;
+    const clipId = this._clipId;
+
+    // Clear clip state immediately so Word 1 can never bleed into Word 2
+    // (and repeating the exact same word on the next raise works cleanly)
+    this._clipId += 1;
+    this.buffer = [];
+    this.dropPendingRows = [];
+    this.active = 0;
+    this.frameCount = 0;
+    this.peakPred = null;
+    this.lastTop = null;
+    this.dropSince = null;
+    this.anchor = null;
+    this.clipOwner = null;
+    this.signingState = "IDLE";
+    this.autoSpell.reset();
+    this.lastDropAt = now;
+
+    if (owner === "SPELL") {
+      this.onEvent({ type: "spell_cleared" });
+      if (spelledWord.length > 0) {
+        // Mutual exclusion: commit spelled word, SignNet is strictly suppressed
+        this.committed.push(spelledWord);
+        this.onEvent({
+          type: "committed_word",
+          label: spelledWord,
+          conf: 1.0,
+          source: "spell",
+          committed: this.committed.slice(),
+        });
+        this._emitState();
+        return false;
+      }
+      // Anchored raise dropped with 0 letters built: only fall back to SignNet
+      // for a high-confidence static 1-handed BIM sign; otherwise ignore.
+      if (clip && this.infer) {
+        const finalTop = extractTop1(await this.infer(clip, SEQ.FIXED_LEN));
+        if (finalTop && finalTop.conf >= SEQ.STATIC_FALLBACK_CONF) {
+          this.committed.push(finalTop.label);
+          this.onEvent({
+            type: "committed_word",
+            label: finalTop.label,
+            conf: finalTop.conf,
+            source: "sign",
+            committed: this.committed.slice(),
+          });
+        }
+        this._emitState();
+        return true;
+      }
+      this._emitState();
+      return false;
+    }
+
+    // SignNet owns the raise: run final end-of-clip classification on the full clip
+    let ranSignInfer = false;
+    let finalTop = null;
+    if (clip && this.infer) {
+      finalTop = extractTop1(await this.infer(clip, SEQ.FIXED_LEN));
+      ranSignInfer = true;
+    }
+
+    // Pick highest-confidence word between full-clip end score and mid-clip peak
+    let winner = null;
+    if (finalTop && peak) {
+      winner = finalTop.conf >= peak.conf ? finalTop : peak;
+    } else {
+      winner = finalTop || peak;
+    }
+
+    const floor = this.confMin[this.mode] ?? SEQ.CLIP_CONF_FLOOR;
+    if (winner && winner.label && winner.conf >= floor && clipId !== null) {
+      this.committed.push(winner.label);
+      this.onEvent({
+        type: "committed_word",
+        label: winner.label,
+        conf: winner.conf,
+        source: "sign",
+        committed: this.committed.slice(),
+      });
+    }
+
+    this._emitState();
+    return ranSignInfer;
+  }
+
+  _pushClipRow(row) {
+    this.buffer.push(row);
+    if (this.buffer.length > SEQ.BUFFER_MAXLEN) this.buffer.shift();
+    if (handsPresent(row)) this.active += 1;
   }
 
   _activeClip() {
     const frames = this.buffer.filter(handsPresent);
-    if (frames.length < 2) return null;
-    const keep = frames.slice(-SEQ.FIXED_LEN);
-    return keep;
+    if (frames.length < SEQ.MIN_ACTIVE_FRAMES) return null;
+    return frames.slice(-SEQ.FIXED_LEN);
   }
 
-  _applyTop(res, now) {
-    const { labels, probs } = res;
-    const i = argmax(probs);
-    const label = labels[i];
-    const conf = probs[i];
-    this.lastTop = { label, conf: Math.round(conf * 10000) / 10000 };
-    // top1 carries the hold window (seconds, this clock) so the HUD can
-    // draw the fill bar; only the fill fraction crosses the worker boundary,
-    // so the two clock origins are never mixed. holdTarget is the hold the
-    // CURRENT streak is racing (fast path when the agreeing runs' average
-    // confidence already clears GLOSS_FAST_CONF); the bar stays empty for
-    // predictions that never reach the agreement floor (no flicker).
-    const holdTarget = (this.hold && this.hold.agree >= SEQ.GLOSS_MIN_AGREE &&
-                        this.hold.confSum / this.hold.agree >= SEQ.GLOSS_FAST_CONF)
-      ? SEQ.GLOSS_HOLD_FAST_SECONDS : SEQ.GLOSS_HOLD_SECONDS;
-    const inLockout = this.hold ? now < this.hold.lockoutUntil : false;
-    this.onEvent({ type: "top1", label, conf, mode: this.mode,
-                   holdLabel: this.hold && !inLockout ? this.hold.label : null,
-                   holdSince: this.hold && !inLockout ? this.hold.since : 0,
-                   holdTarget, now });
-    // BIM/ASL: the wall-clock hold gate (a gloss commits only after being
-    // the qualifying top-1 for GLOSS_HOLD_SECONDS; conf >= confMin, with a
-    // GLOSS_HOLD_GRACE_SECONDS flicker tolerance). Spell mode keeps its
-    // own dwell-based letter tracker and never reaches this branch.
-    const confMin = this.confMin[this.mode] || 0;
-    const registered = this.hold.update(label, conf, confMin, now);
-    if (registered) {
-      this.committed.push(registered);
-      this.onEvent({ type: "committed_word", label: registered });
-    }
-    return this._status();
+  _emitState() {
+    this.onEvent({
+      type: "state",
+      signingState: this.signingState,
+      owner: this.clipOwner,
+    });
   }
 
-  _status() {
+  _status(ranSignInfer = false, ranSpellInfer = false) {
     const done = this._pendingDone;
     this._pendingDone = null;
     if (done) this.onEvent({ type: "sentence", words: done });
@@ -251,21 +552,35 @@ export class OnDeviceRecognizer {
       glosses: this.committed.slice(),
       sentence_done: done,
       hands_present: this.buffer.length > 0 && handsPresent(this.buffer[this.buffer.length - 1]),
+      signingState: this.signingState,
+      clipOwner: this.clipOwner,
+      spelled_word: this.autoSpell.text,
+      ranSignInfer,
+      ranSpellInfer,
     };
   }
 
-  async _feedSpell(hand63, now) {
+  // ---- Dedicated Spell mode (unchanged semantics) -------------------------
+
+  async _feedSpell(hand63, now, inferNow = true) {
     let letter = null, conf = 0.0;
+    let ranSpellInfer = false;
     if (hand63) {
-      const res = await this.spellInfer(hand63);
-      if (res) { letter = res.letter; conf = res.conf; }
+      if (inferNow && this.spellInfer) {
+        const res = await this.spellInfer(hand63);
+        ranSpellInfer = true;
+        if (res) { letter = res.letter; conf = res.conf; }
+      } else if (this.spell.candidate) {
+        letter = this.spell.candidate.letter;
+        conf = this.spell.candidate.conf;
+      }
     }
-    const ev = this.spell.update(letter, conf, letter !== null, now,
+    const ev = this.spell.update(letter, conf, Boolean(hand63) && letter !== null, now,
                                  this.confMin.SPELL);
-    return this._spellStatus(ev, now, letter, conf);
+    return this._spellStatus(ev, now, letter, conf, ranSpellInfer);
   }
 
-  _spellStatus(ev, now, letter, conf) {
+  _spellStatus(ev, now, letter, conf, ranSpellInfer = false) {
     const status = {
       raw_top_sign: letter,
       raw_confidence: Math.round(conf * 10000) / 10000,
@@ -273,9 +588,13 @@ export class OnDeviceRecognizer {
       sentence_done: null,
       hands_present: letter !== null,
       spelled_word: this.spell.text,
+      signingState: this.signingState,
+      clipOwner: this.clipOwner,
+      ranSignInfer: false,
+      ranSpellInfer,
     };
     if (ev === "appended") {
-      this.onEvent({ type: "spell_appended", letter, word: this.spell.text });
+      this.onEvent({ type: "spell_appended", letter, conf, word: this.spell.text, auto: false });
     } else if (ev && ev[0] === "committed") {
       const word = ev[1];
       if (word) {
@@ -283,12 +602,33 @@ export class OnDeviceRecognizer {
         status.sentence_done = [word];
         this.onEvent({ type: "sentence", words: [word] });
       }
+    } else if (letter) {
+      const progress = this.spell.candidate && this.spell.candidate.letter === letter
+        ? Math.max(0, Math.min(1, (now - this.spell.candidateSince) / this.spell.dwellS))
+        : 0;
+      this.onEvent({ type: "spell_letter", letter, conf, word: this.spell.text, progress, auto: false });
     }
     return status;
   }
 
   /** Commit Word button (POST /api/spell/commit equivalent). */
   spellCommit() {
+    if (this.mode !== "SPELL") {
+      const word = this.autoSpell.word.join("");
+      this.autoSpell.reset();
+      this.onEvent({ type: "spell_cleared" });
+      if (word) {
+        this.committed.push(word);
+        this.onEvent({
+          type: "committed_word",
+          label: word,
+          conf: 1.0,
+          source: "spell",
+          committed: this.committed.slice(),
+        });
+      }
+      return word;
+    }
     const word = this.spell.word.join("");
     this.spell.reset();
     if (word) {
@@ -299,30 +639,20 @@ export class OnDeviceRecognizer {
   }
 }
 
-/** Wall-clock hold gate for BIM/ASL glosses — the JS mirror of demo.py's
- * GlossHoldTracker (same constants, same semantics; hold.test.js pins the
- * constants together). A gloss registers only when the SAME top-1 label
- * has been the qualifying (conf >= confMin) top-1 in >= GLOSS_MIN_AGREE
- * consecutive runs AND GLOSS_HOLD_SECONDS of wall-clock time passed since
- * the streak started; with avg confidence >= GLOSS_FAST_CONF over the
- * agreeing runs the wall-clock floor drops to GLOSS_HOLD_FAST_SECONDS. A
- * flicker (label change or confidence dip) shorter than the grace is
- * bridged, a longer one resets the hold. After registering, predictions
- * are ignored for GLOSS_SWITCH_LOCKOUT_SECONDS (sliding-window carry-over
- * guard) and the label is locked until released (a different sign, or
- * hands leaving the frame). */
-class GlossHoldState {
+/** Wall-clock hold gate for BIM/ASL glosses — kept exported for Step 2
+ * test compatibility until hold.test.js is migrated to raise/drop clips. */
+export class GlossHoldState {
   constructor() { this.reset(); }
   reset() {
-    this.label = null;       // label under hold (null = no hold)
-    this.since = 0;          // wall time (s) the agreeing streak started
-    this.agree = 0;          // consecutive qualifying runs of this.label
-    this.confSum = 0;        // confidence sum over the agreeing runs
-    this.flicker = null;     // wall time (s) a grace-window interruption began
-    this.locked = null;      // label that already registered (no repeats)
-    this.last = null;        // last registered label
-    this.lastAt = 0;         // wall time (s) it registered
-    this.lockoutUntil = 0;   // ignore every prediction until this time
+    this.label = null;
+    this.since = 0;
+    this.agree = 0;
+    this.confSum = 0;
+    this.flicker = null;
+    this.locked = null;
+    this.last = null;
+    this.lastAt = 0;
+    this.lockoutUntil = 0;
   }
   _release() {
     this.label = null;
@@ -337,37 +667,36 @@ class GlossHoldState {
   update(label, conf, confMin, now,
          holdS = SEQ.GLOSS_HOLD_SECONDS, graceS = SEQ.GLOSS_HOLD_GRACE_SECONDS,
          fastS = SEQ.GLOSS_HOLD_FAST_SECONDS) {
-    if (now < this.lockoutUntil) return null;   // carry-over guard
+    if (now < this.lockoutUntil) return null;
     const qualifying = label != null && conf != null && conf >= confMin;
     if (this.flicker != null) {
       if (now - this.flicker > graceS) {
-        this._release();               // interruption outlasted the grace
+        this._release();
       } else if (label === this.label && qualifying) {
-        this.flicker = null;           // bridged: the hold lives on
+        this.flicker = null;
       } else {
-        return null;                   // still inside the grace window
+        return null;
       }
     }
     if (!qualifying) {
-      if (this.flicker == null) this.flicker = now;   // grace window opens
+      if (this.flicker == null) this.flicker = now;
       return null;
     }
-    if (this.flicker != null) this.flicker = null;    // dip ended on a new label
+    if (this.flicker != null) this.flicker = null;
     if (this.label != null && label !== this.label) {
-      if (this.flicker == null) this.flicker = now;   // label change: grace opens
+      if (this.flicker == null) this.flicker = now;
       return null;
     }
     if (this.label == null || label !== this.label) {
-      this.label = label;              // a fresh hold starts now
+      this.label = label;
       this.since = now;
       this.agree = 1;
       this.confSum = conf;
       return null;
     }
-    // same qualifying label, no flicker: the streak and clock grow
     this.agree += 1;
     this.confSum += conf;
-    if (this.agree < SEQ.GLOSS_MIN_AGREE) return null;   // not enough runs yet
+    if (this.agree < SEQ.GLOSS_MIN_AGREE) return null;
     const elapsed = now - this.since;
     if (elapsed < holdS &&
         !(elapsed >= fastS && this.confSum / this.agree >= SEQ.GLOSS_FAST_CONF)) {
@@ -377,7 +706,7 @@ class GlossHoldState {
         (label !== this.last || now - this.lastAt >= holdS)) {
       this.last = label;
       this.lastAt = now;
-      this.locked = label;           // once: until released
+      this.locked = label;
       this.lockoutUntil = now + SEQ.GLOSS_SWITCH_LOCKOUT_SECONDS;
       return label;
     }
@@ -386,7 +715,12 @@ class GlossHoldState {
 }
 
 class SpellTrackerState {
-  constructor() { this.reset(); }
+  constructor(opts = {}) {
+    this.dwellS = opts.dwellS ?? SPELL.DWELL_S;
+    this.cooldownS = opts.cooldownS ?? SPELL.COOLDOWN_S;
+    this.autoCommitS = opts.autoCommitS ?? SPELL.AUTO_COMMIT_S;
+    this.reset();
+  }
   reset() {
     this.candidate = null;        // {letter, conf}
     this.candidateSince = 0;
@@ -401,9 +735,9 @@ class SpellTrackerState {
     if (letter && handUp && conf >= confMin) {
       this.lastActivity = now;
       if (this.candidate && this.candidate.letter === letter) {
-        if (now - this.candidateSince >= SPELL.DWELL_S &&
+        if (now - this.candidateSince >= this.dwellS &&
             (letter !== this.lastLetter ||
-             now - this.lastAppendAt >= SPELL.COOLDOWN_S + SPELL.DWELL_S)) {
+             now - this.lastAppendAt >= this.cooldownS + this.dwellS)) {
           this.word.push(letter);
           this.lastLetter = letter;
           this.lastAppendAt = now;
@@ -417,7 +751,8 @@ class SpellTrackerState {
       return null;
     }
     this.candidate = null;
-    if (this.word.length > 0 && now - this.lastActivity >= SPELL.AUTO_COMMIT_S) {
+    if (this.autoCommitS > 0 && this.word.length > 0 &&
+        now - this.lastActivity >= this.autoCommitS) {
       const word = this.word.join("");
       this.reset();
       return ["committed", word];
