@@ -238,3 +238,84 @@ the current frame protocol does not send its client-local sequence number to
 the server, so increasing the window requires explicit stale-result protection.
 If that experiment is not safe or does not help, use a lower honest target rate
 for remote sessions rather than interpolating or inflating the tracking FPS.
+
+## Raise-to-register and translation sentence reset (2026-12-04)
+
+**Status: implemented and covered by tests.** BIM/ASL use the shared
+server-side `RaiseHandsGate` in `demo.py`'s pose-slot helpers and
+`server.py`'s `FramePredictor`; Spell retains its separate dwell tracker.
+Pose slots are anatomical and unmirrored: either wrist (15/16) must be above
+its same-side shoulder (11/12) by `RAISE_MARGIN = 0.005` (0.5% of shoulder
+width). A pending hold is cancelled as soon as neither wrist meets that raise
+condition. Once a gloss commits, the gate locks until BOTH wrists are below
+their same-side shoulder by `LOWER_MARGIN = 0.05` for
+`LOWER_DEBOUNCE_SECONDS = 0.15`; unknown/null pose slots cannot arm or unlock
+the gate. The exposed `gating_state` values are `ready`, `raised`, and
+`registered` and are included in `/api/state`, `/api/predict_frame`, and
+`/ws/stream`. The camera hint replaces the decorative four bars at the
+bottom-right; the FPS readout remains bottom-left.
+
+### Raise-gate validation risk
+
+The margin sweep used the BIM validation cache
+`out/cache/val_2804328385322699068_1796060853601497600_681330.pt` (1,484
+clips, 83,841 usable frames across 117 labels) and the ASL validation split in
+`data/asl_cache.pt` (32 clips, 960 usable frames across 12 of 20 labels).
+Frames were counted when at least one same-side pose wrist was above its
+shoulder; normalized BIM coordinates were used directly because the common
+center/scale cancels in the wrist-to-shoulder and shoulder-width comparison.
+With a zero margin, 23.98% of BIM and 7.50% of ASL validation frames meet the
+line; at the selected positive margin of 0.005, the rates are 23.78% and
+7.29%. The tested 0.01 and 0.02 margins admitted fewer frames, so 0.005 was
+chosen to minimize the observed loss while keeping a positive margin. These
+are frame fractions, not measured word-recognition accuracies. The many
+below-shoulder classes are a real gating risk: these signs may not register
+without changing the requested raise-first interaction.
+
+Labels with **<50%** of their usable validation frames above the shoulder at
+the selected margin (frame fraction):
+
+- **BIM (100/117):** ada 3.2%, adik_lelaki 44.6%, adik_perempuan 24.3%, air
+  2.4%, ambil 3.2%, anak 0.0%, anak_lelaki 33.3%, anak_perempuan 13.7%, apa
+  2.9%, apa_khabar 2.2%, arah 7.0%, assalamualaikum 38.1%, awak 3.2%, baca
+  11.9%, bagaimana 9.6%, bahasa_isyarat 6.3%, baik 0.0%, baik_2 0.0%, bawa
+  0.9%, belajar 47.0%, beli 8.8%, beli_2 1.0%, berapa 5.4%, berjalan 16.4%,
+  berlari 2.4%, bola 25.6%, boleh 4.5%, bomba 0.9%, buang 21.8%, buat 13.4%,
+  cuaca 35.6%, curi 7.7%, dapat 7.7%, dari 25.5%, duit 22.5%, emak 47.0%,
+  emak_saudara 21.5%, esok 13.5%, hari 41.9%, hilang_habis 17.9%, hospital
+  0.0%, hujan 45.3%, jahat 20.4%, jalan 7.3%, jam 23.2%, jangan 4.3%, jumpa
+  14.2%, kacau 7.6%, kafetaria 43.0%, kedai 5.0%, keluarga 18.0%, kereta
+  4.9%, keretapi 6.3%, kesakitan 0.0%, khabar_baik 4.1%, lemak 7.2%, main
+  5.9%, makan 25.7%, mana 33.1%, marah 7.0%, marah_2 28.6%, mari 18.2%,
+  mari_2 41.0%, masa 4.2%, masalah 21.6%, mohon 11.2%, mohon_2 0.5%, nama
+  6.9%, nasi 49.4%, nasi_lemak 33.8%, nenek 28.4%, panas 18.9%, panas_2
+  21.6%, payung 42.6%, pen 17.2%, pensil 24.4%, perempuan 21.1%, pergi
+  7.3%, pergi_2 2.9%, perlahan 8.3%, perlahan_2 11.3%, pinjam 0.0%, ribut
+  35.9%, sampai 1.3%, saudara 14.5%, saya 0.0%, sejuk 0.4%, sekolah 7.2%,
+  selamat_pagi 21.4%, siapa 5.6%, sudah 5.6%, suka 0.0%, tanya 22.6%,
+  teh_tarik 31.9%, teksi 7.7%, terima_kasih 0.1%, tidur 29.7%, tolong 17.0%,
+  tolong_2 0.0%, waalaikumussalam 9.4%.
+- **ASL (11/12 represented validation labels):** doctor 0.0%, eat 0.0%, help
+  0.7%, how 0.0%, medicine 0.0%, no 0.0%, pain 0.0%, water 0.0%, what 0.0%,
+  who 20.0%, yes 29.2%. `sick` is the only represented ASL label at or above
+  50% (73.3%); the other eight labels have no validation clips in this cache.
+
+The `git show bfe68ac` commit changed only the old browser recognizer's
+BIM/ASL input lengths and inference calls; the cumulative
+`git diff c707b87 bfe68ac` also contains generated `dist` files. Neither
+changed `Demo.jsx` or contained a camera-feed hint, so there was no reference
+hint look, wording, or placement to reuse, and none of those recognition
+changes were restored.
+The requested placement correction is honored: the new semi-transparent,
+right-aligned hint occupies the former four-bar bottom-right spot and is
+width-limited to stay clear of the bottom-left FPS chip on narrow screens.
+
+**Gloss clearing: implemented.** A translation request snapshots its gloss
+list and generation. Only a successful sentence (ILMU or offline fallback)
+removes that snapshot from both the published gloss list and the matching
+`FramePredictor` sentence prefix; newer appended glosses, including duplicate
+words, survive. An empty/failed result keeps the glosses and previous sentence.
+The translated sentence remains in state for display/replay until another
+successful translation or an explicit Clear action. Tests cover success,
+offline fallback, empty failure, and glosses arriving during an in-flight
+request.
