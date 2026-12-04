@@ -23,12 +23,19 @@ const DROP_OFFSET_SW = 1.15;    // dropped when wrist.y > shoulderY + 1.15 * sho
 const CHEST_TOP_OFFSET_SW = 0.35;
 const CHEST_HALF_WIDTH_SW = 0.95;
 
-/** HolisticLandmarker result -> (258,) Float32Array (preallocated). */
-let _dbgOnce = false; 
+/** The tasks-vision HolisticLandmarker returns each part as an array of people
+ * ([[lm, lm, ...]]); older/other builds return the flat list. Accept both. */
+function firstSet(v) {
+  if (!v || v.length === 0) return null;
+  return Array.isArray(v[0]) ? v[0] : v;
+}
 
+/** HolisticLandmarker result -> (258,) Float32Array (preallocated).
+ * NOTE: the pose lives in `res.poseLandmarks` (NOT `res.landmarks`, which is
+ * the PoseLandmarker field and is undefined on a HolisticLandmarker result). */
 export function extractHolistic(res, out) {
   out.fill(0);
-  const pose = res.landmarks && res.landmarks[0];
+  const pose = firstSet(res.poseLandmarks || res.landmarks);
   if (pose && pose.length === 33) {
     for (let i = 0; i < 33; i++) {
       out[i * 4] = pose[i].x;
@@ -37,13 +44,8 @@ export function extractHolistic(res, out) {
       out[i * 4 + 3] = pose[i].visibility !== undefined ? pose[i].visibility : 0.9;
     }
   }
-  writeHand(out, LEFT_HAND_BASE, res.leftHandLandmarks && res.leftHandLandmarks[0]);
-  writeHand(out, RIGHT_HAND_BASE, res.rightHandLandmarks && res.rightHandLandmarks[0]);
-  if (!_dbgOnce && (isHandBlockPresent(out, LEFT_HAND_BASE) || isHandBlockPresent(out, RIGHT_HAND_BASE))) {
-    _dbgOnce = true;
-    console.log("holistic keys:", Object.keys(res),
-                "pose block has data:", out.slice(0, 132).some(v => v !== 0));
-  }
+  writeHand(out, LEFT_HAND_BASE, firstSet(res.leftHandLandmarks));
+  writeHand(out, RIGHT_HAND_BASE, firstSet(res.rightHandLandmarks));
   return out;
 }
 
@@ -87,7 +89,6 @@ export function extractPoseHands(poseLms, hands, out) {
     used[slot === LEFT_HAND_BASE ? "left" : "right"] = true;
     writeHand(out, slot, lms);
   }
-  
   return out;
 }
 
