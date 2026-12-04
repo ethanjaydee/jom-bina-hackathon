@@ -187,9 +187,9 @@ def _clip_manifest(clip_path):
 
 
 def _stream_clip(base, clip_path, target_fps, quality, size, drop_rate=0.0,
-                 delay_ms=0.0, mode=None, reset=True):
+                 delay_ms=0.0, mode=None, reset=True, budget_factor=1.0):
     """Stream ONE clip through the real /ws/stream protocol at the given
-    JPEG quality/size, then return (prediction, report, manifest).
+    JPEG quality/size, then return (report, manifest).
 
     prediction: the last committed gloss (from the final "glosses" list) plus
     the highest-confidence raw top-1 seen while hands were present - the
@@ -197,6 +197,10 @@ def _stream_clip(base, clip_path, target_fps, quality, size, drop_rate=0.0,
 
     drop_rate: fraction of frames dropped client-side (network simulation).
     delay_ms: extra per-frame delay (network jitter simulation).
+    budget_factor: multiplies the per-clip time budget. Over a slow network
+    (high RTT) the two-slot in-flight window throttles the effective send
+    rate below target_fps, so the batch mode scales the budget by the
+    ratio of target to OBSERVED throughput; the first clip uses 1.0.
     """
     manifest = _clip_manifest(clip_path)
     if mode is None:
@@ -215,7 +219,8 @@ def _stream_clip(base, clip_path, target_fps, quality, size, drop_rate=0.0,
     report = run_benchmark(
         base, clip_path, seconds=seconds, target_fps=target_fps,
         quality=quality, size=size, drop_rate=drop_rate, delay_ms=delay_ms,
-        collect_predictions=True, loop_clip=False)
+        collect_predictions=True, loop_clip=False,
+        budget_factor=budget_factor)
     return report, manifest
 
 
@@ -277,7 +282,8 @@ def _ping_worker(base, stop_event, rtts, errors):
 
 def run_benchmark(base, clip_path, seconds, target_fps, quality=JPEG_QUALITY,
                   size=(WIDTH, HEIGHT), drop_rate=0.0, delay_ms=0.0,
-                  collect_predictions=False, loop_clip=True):
+                  collect_predictions=False, loop_clip=True,
+                  budget_factor=1.0):
     """Stream `clip_path` for `seconds` at `target_fps`.
 
     quality/size: JPEG quality (int 1-100) and (w, h) capture size for the
@@ -286,7 +292,9 @@ def run_benchmark(base, clip_path, seconds, target_fps, quality=JPEG_QUALITY,
     collect_predictions=True also records per-response raw top-1 predictions
     (used by the --clip batch mode to score per-clip accuracy).
     loop_clip=False (batch per-clip mode) ends the video once and streams a
-    neutral hands-down tail so the recognizer's clip closes and commits."""
+    neutral hands-down tail so the recognizer's clip closes and commits.
+    budget_factor stretches the time budget when the effective send rate is
+    below target_fps (high-RTT networks throttle the in-flight window)."""
     capture = cv2.VideoCapture(str(clip_path))
     if not capture.isOpened():
         raise RuntimeError(f"could not open clip: {clip_path}")
@@ -378,7 +386,7 @@ def run_benchmark(base, clip_path, seconds, target_fps, quality=JPEG_QUALITY,
     # per frame the effective send rate is 1/(period + delay), so the same
     # clip content needs proportionally longer to stream
     effective_period = period + (delay_ms / 1000.0 if delay_ms else 0.0)
-    deadline = started_at + seconds * (effective_period / period)
+    deadline = started_at + seconds * (effective_period / period) * budget_factor
     next_frame_at = started_at
     local_seq = 0
     # the client's synthetic capture clock: each sent frame carries the
@@ -596,15 +604,28 @@ def _batch_mode(base, clips, target_fps, quality, size, drop_rate, delay_ms):
 
     Prints one line per clip (intended gloss -> predicted gloss / best raw
     top-1 with confidence) and a summary (top-1 accuracy over clips with a
-    known gloss, mean confidence of the best prediction)."""
+    known gloss, mean confidence of the best prediction).
+
+    The per-clip time budget adapts to the OBSERVED send throughput: a
+    high-RTT network throttles the two-slot in-flight window below
+    target_fps, and a fixed budget would cut the video off before the
+    recognizer ever sees the whole sign (no closure, no prediction)."""
     rows = []
+    budget_factor = 1.0
     for clip_path in clips:
         manifest = _clip_manifest(clip_path)
         expected = manifest.get("gloss")
         mode = manifest.get("mode", "BIM")
         report, _ = _stream_clip(
             base, clip_path, target_fps=target_fps, quality=quality, size=size,
-            drop_rate=drop_rate, delay_ms=delay_ms, mode=mode)
+            drop_rate=drop_rate, delay_ms=delay_ms, mode=mode,
+            budget_factor=budget_factor)
+        # adapt the NEXT clip's budget to this clip's throughput
+        if report["sent_frames"] and report["run_seconds"]:
+            observed_fps = report["sent_frames"] / report["run_seconds"]
+            if observed_fps < target_fps:
+                budget_factor = min(budget_factor * (target_fps / observed_fps),
+                                    5.0)
         predictions = report.get("predictions") or []
         committed = report.get("committed_glosses") or []
         if predictions:
