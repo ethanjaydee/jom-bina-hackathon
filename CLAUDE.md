@@ -164,6 +164,77 @@ There is no adaptive-quality logic: the browser remains fixed at 256×192 JPEG
 quality 0.55, so quality/resolution oscillation is not a cause and no
 hysteresis change was needed.
 
-Railway measurements and deployment status will be appended after the
-profiler-enabled deployment; the earlier UI-only Railway baseline above is
-not comparable to the local camera-free stream benchmark.
+### Profiler-enabled Railway comparison (2026-12-04)
+
+The profiler and benchmark were pushed in commits `4816e819`, `97bb8303`, and
+`7284e296`. The push did not trigger a GitHub-linked Railway deployment, so
+`railway up` deployed the changes as `ad36a34e-69be-4f60-acb4-15a9a8e22758`.
+The deployment is online; `/`, `/demo`, `/api/profile`, and `/api/state` return
+200. `/api/profile` is enabled by default. `PORT=8080`, the Railway domain
+target port is 8080, the required service variables are present, and
+`ISYARATKU_COI` is absent.
+
+Three 60-second runs from this machine to Railway (IAD), each targeting 30 FPS
+with the same synthetic clip and two in-flight frame limit, produced:
+
+| Run | Tracking FPS avg / p5 / p50 | End-to-end latency avg / p95 / p99 | Stalls >150 ms (count / max) | Client / server drops | Ping RTT avg / p95 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 10.10 / 3.95 / 24.23 | 152.37 / 278.59 / 301.40 ms | 142 / 1230.76 ms | 1195 / 0 | 265.75 / 275.36 ms |
+| 2 | 10.80 / 4.19 / 15.61 | 158.80 / 274.99 / 289.38 ms | 143 / 419.38 ms | 1153 / 0 | 256.86 / 269.89 ms |
+| 3 | 10.25 / 3.76 / 15.51 | 169.62 / 292.27 / 358.61 ms | 144 / 730.08 ms | 1186 / 0 | 285.47 / 306.35 ms |
+
+The comparison below uses one fresh local 60-second run and the median of each
+per-run Railway percentile from the three remote runs. The Railway max column
+shows the observed range, retaining outliers rather than averaging them away.
+Values are `avg / p50 / p95 / p99 / max` in milliseconds.
+
+| Server stage | Local | Railway (median / max range) |
+|---|---:|---:|
+| Frame receive / submit | 0.03 / 0.03 / 0.04 / 0.05 / 0.91 | 0.13 / 0.09 / 0.28 / 0.78 / 2.28–33.25 |
+| JPEG decode | 0.21 / 0.20 / 0.27 / 0.42 / 3.40 | 0.77 / 0.30 / 0.81 / 2.83 / 119.07–168.57 |
+| Holistic total | 13.66 / 13.36 / 14.51 / 15.24 / 303.31 | 16.33 / 14.31 / 24.98 / 45.80 / 174.81–6040.28 |
+| Holistic inference | 13.29 / 13.21 / 14.33 / 15.06 / 21.16 | 15.76 / 13.95 / 24.56 / 42.80 / 99.94–203.10 |
+| Feature build | 0.03 / 0.03 / 0.03 / 0.05 / 0.16 | 0.08 / 0.05 / 0.18 / 0.56 / 2.54–4.12 |
+| SignNet inference | n/a | n/a |
+| Gloss logic | n/a | n/a |
+| Server queue wait | 0.11 / 0.10 / 0.15 / 0.24 / 0.60 | 0.47 / 0.32 / 1.12 / 2.89 / 4.15–1234.10 |
+| Response build | 0.00 / 0.00 / 0.01 / 0.01 / 0.06 | 0.01 / 0.01 / 0.01 / 0.13 / 0.38–0.93 |
+| Response payload build | 0.01 / 0.01 / 0.01 / 0.01 / 0.07 | 0.02 / 0.02 / 0.06 / 0.20 / 0.61–1.12 |
+| Response JSON encode | 0.02 / 0.02 / 0.03 / 0.04 / 0.47 | 0.08 / 0.04 / 0.16 / 0.50 / 2.49–5.37 |
+| WebSocket response send | 0.12 / 0.12 / 0.16 / 0.27 / 0.76 | 0.27 / 0.19 / 0.63 / 1.08 / 2.18–4.63 |
+
+The synthetic clip produces no detected hands or pose, so SignNet and gloss
+logic were not exercised in either environment. The Railway benchmark includes
+network RTT from this machine to IAD; ping RTT was 257–285 ms average (270–306
+ms p95), versus 0.78 ms average locally. The server's Holistic inference was
+about 16 ms average remotely, feature building under 0.1 ms, and queue depth
+was 0 after each run. Server latest-frame-wins drops were 0; the client dropped
+1153–1195 frames per run because its two in-flight slots could not sustain the
+30 FPS submission target over this path.
+
+**Diagnosis:** local processing sustains approximately 30 FPS without stalls,
+so the recognition pipeline itself is fast enough on this host. Railway
+results are constrained primarily by network round-trip and the two-frame
+in-flight limit, not a growing server queue: remote CPU use was 15–25% of one
+core. The available cgroup samples reported `nr_periods=0`,
+`nr_throttled=0`, `throttled_usec=0`, and no CPU quota; this shows no observed
+cgroup throttling, but cannot rule out host-level scheduling contention.
+There were 140–144 remote inter-result gaps over 150 ms per run. Although the
+profiler labels nearly all of them `holistic_infer`, the measured inference
+stage is typically 10–20 ms while roughly 150–250 ms of each gap is
+unattributed; that label is not evidence that Holistic caused the stalls. The
+high RTT and repeated client drops are the stronger evidence for the p5
+tracking-rate collapse. The first run also had isolated multi-second outer
+Holistic and queue-wait maxima, which did not recur at that scale in later
+runs.
+
+There is still no adaptive-quality logic: frames remain 256×192 at JPEG
+quality 0.55, so quality/resolution oscillation is not involved. No UI,
+recognition, or model behavior was changed for this profiling task. Do not
+scale the Railway CPU plan based on these measurements alone. For distant
+clients, first test a server region closer to users or a carefully sequenced
+larger in-flight window (roughly 6–8 slots to cover a 260 ms RTT at 30 FPS);
+the current frame protocol does not send its client-local sequence number to
+the server, so increasing the window requires explicit stale-result protection.
+If that experiment is not safe or does not help, use a lower honest target rate
+for remote sessions rather than interpolating or inflating the tracking FPS.
