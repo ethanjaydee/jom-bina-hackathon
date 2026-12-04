@@ -8,22 +8,19 @@ frontend — landing page, how-it-works, features, community, mission, the
 `/words` vocabulary page ("Kamus") and the live `/demo` translator — alongside
 the desktop OpenCV demo.
 
-**On-device recognition (default in `/demo`):** everything up to and including
-the SignNet/ASL/Spell classifiers runs in the visitor's browser — MediaPipe
-tasks-vision landmarks plus the ONNX-exported models in a Web Worker, all
-assets self-hosted from `/models` and `/mediapipe`. Only finished gloss lists
-leave the machine (sent to the translation endpoint); a server-side
-Python pipeline remains as an automatic fallback for slow or unsupported
-browsers. The server never runs recognition in on-device mode.
+**Server-side recognition:** `/demo` previews the visitor's camera locally
+and streams small JPEG frames to the server over `/ws/stream`. Python
+MediaPipe Holistic extracts landmarks and the server runs the BIM, ASL, or
+Spell model; predictions and overlay landmarks are returned to the browser.
+No recognition models or landmark processing run in the browser.
 
 **Hold-time behavior:** a BIM/ASL sign registers only after the same top-1
 prediction holds for `GLOSS_HOLD_SECONDS = 0.35 s` of wall-clock time AND
 3 consecutive agreeing classifier runs (a high-confidence fast path
 registers at 0.25 s; a 0.1 s grace bridges prediction flickers; a 0.2 s
 lockout after each registration absorbs sliding-window carry-over). The
-constants live in `demo.py` and are mirrored in
-`frontend/src/ondevice/recognizer.js` — tests on both sides fail if they
-drift.
+constants and hold-time logic live in `demo.py` and are shared by the server
+recognition paths.
 
 Three recognition modes now ship side by side (BIM | ASL | Spell):
 
@@ -77,11 +74,9 @@ easy to separate once wrist-normalized.
 | `make_voice.py` | One-time generation of `voice/<word>.mp3` clips via Edge TTS |
 | `frontend/` | React (Vite + React Router) app: the IsyaratKu cosmic dark UI |
 | `frontend/src/pages/` | Routed pages (code-split, lazy chunks): `Home` (`/`), `HowItWorks`, `Features`, `Community`, `Mission`, `Demo` (`/demo`), `Words` (`/words`) |
-| `frontend/src/ondevice/` | Browser recognition port: preprocess/landmarks/recognizer (hold-gate mirror), MediaPipe+ONNX worker, capability probe, profiling |
-| `frontend/public/models/`, `frontend/public/mediapipe/` | Self-hosted ONNX models + label JSONs, MediaPipe `.task` files and wasm (served at `/models`, `/mediapipe`) |
 | `frontend/src/styles/theme.css` | Global design system: navy `#070B1E`/`#080d24` cosmos, glass cards, gold `#facc15` + cyan `#22d3ee` accents, starlight animations |
 | `frontend/src/components/WordHud.jsx` | Glassmorphic live overlay on the camera feed (gloss/letter + confidence + mode) |
-| `tests/` | 255 pytest tests (unit + end-to-end smoke + web API/SPA/TTS/frame-pipeline/words-page contract) + 45 vitest tests in `frontend/src/ondevice/` (parity, hold gate, probe) |
+| `tests/` | Python unit and integration tests for recognition, hold logic, camera streaming, overlay, web APIs, and SPA routes |
 | `out/best.pt` | Trained BIM model (~4 MB, tracked in git) |
 | `out/labels.json` | BIM class list + preprocessing constants (must match `best.pt`) |
 | `out/asl_best.pt`, `out/asl_labels.json` | ASL word model (~4 MB) + labels with calibrated `conf_min` |
@@ -99,9 +94,8 @@ easy to separate once wrist-normalized.
   - `Data/metadata/splits/split_assignment.csv` — the official train/val/test
     split (clip-disjoint)
 - **`holistic_landmarker.task`** — MediaPipe Holistic model (~13.7 MB, tracked
-  in git; re-download from the
-  [MediaPipe model storage](https://ai.google.dev/edge/mediapipe/solutions/vision/holistic_landmarker)
-  if missing). `hand_landmarker.task` (~7.8 MB, tracked) is the single-hand
+  in git; re-download from the official MediaPipe model storage if missing).
+  `hand_landmarker.task` (~7.8 MB, tracked) is the single-hand
   model used by Spell mode and is auto-downloaded by `prepare_spell.py` when
   absent.
 - **`venv/`** — Python virtual environment with CUDA torch.
@@ -158,8 +152,6 @@ venv/Scripts/python prepare_spell.py  && venv/Scripts/python train_spell.py
 # run the test suite (offline, ~70 s)
 venv/Scripts/python -m pytest tests/
 
-# run the frontend on-device test suite (parity + hold gate + probe)
-cd frontend && npx vitest run src/ondevice/
 ```
 
 ### Web app behavior
@@ -168,18 +160,17 @@ cd frontend && npx vitest run src/ondevice/
   React showcase routes — no camera, no models. Every page shares the cosmic
   navbar with one unified **Launch Live Translator** CTA routing to `/demo`.
   All pages except Home load as lazy chunks (route-level code splitting), so
-  the landing pages never download the on-device/ONNX code.
+  the landing pages do not load the live camera interface.
 - `/words` ("Kamus") lists the entire recognition vocabulary (BIM 117 /
   ASL 20 / Spell A–Z) read live from the label files via `GET /api/words`,
   with search, variant grouping and per-word audio play buttons (pre-generated
   `voice/*.mp3` via `POST /api/tts`). No camera, no models loaded.
 - `/demo` holds the full translator: live camera feed with the word HUD overlay
-  (current sign/letter + confidence + hold-progress bar + mode tag), gloss
+  (current sign/letter + confidence + mode tag), gloss
   chips, ILMU translation card, Malay TTS replay, and the
-  hearing-user mic reply (SpeechRecognition, `ms-MY`). On-device recognition
-  is the default when the browser supports it; a **runtime probe** measures
-  completed-result throughput and falls back to the server pipeline
-  automatically on slow devices ("Mod pelayan (peranti perlahan)").
+  hearing-user mic reply (SpeechRecognition, `ms-MY`). The browser sends JPEG
+  frames to `/ws/stream`; landmarks, recognition, and gloss handling run on
+  the server, which returns predictions for the HUD and overlay.
 - The webcam starts when you enter `/demo` (or click **Launch Kamera**,
   `POST /api/start`), and is released automatically when you navigate away
   (`useEffect` cleanup + `navigator.sendBeacon("/api/camera/stop")` on
@@ -197,8 +188,8 @@ cd frontend && npx vitest run src/ondevice/
     lowering the hand for 2.5 s (or the **Commit Word** button) pushes the
     finished word into the sentence gloss list, so signs and spelled names
     mix (`SAYA NAMA ALI` → *"Nama saya Ali."*).
-- Sign-to-text runs locally (MediaPipe + SignNet, no data leaves your machine
-  until translation). Glosses are translated to a Malay sentence by ILMU GLM
+- All landmark detection and sign recognition run in Python on the server.
+  Glosses are translated to a Malay sentence by ILMU GLM
   5.3 Flash when `ILMU_API_KEY` is set; otherwise an offline fallback joins
   the glosses into a plain sentence.
 - **Speech output is Microsoft Edge Neural Malaysian TTS**
@@ -215,30 +206,20 @@ cd frontend && npx vitest run src/ondevice/
 ## Cloud deployment (Railway)
 
 The live app is deployed at
-**https://isyaratku-production.up.railway.app** — recognition runs
-**on-device in the visitor's browser by default** (MediaPipe tasks-vision +
-ONNX models self-hosted from `/models` + `/mediapipe`; only finished gloss
-lists POST to `/api/inject` for translation). HTTPS, which Railway provides,
-is required for `getUserMedia`. If the browser is too slow (a runtime
-throughput probe decides), `/demo` automatically falls back to the server
-pipeline: the browser captures 256×192 JPEG frames and streams them to
-`/ws/stream`, where the original Python MediaPipe Holistic pipeline +
-SignNet + ILMU translation run server-side, and lightweight 2D landmark
-points come back for the overlay canvas. All three modes
-(BIM | ASL | Spell) and the neural Malay TTS endpoint work in both modes.
-Static model/wasm assets are served with long immutable cache headers
-(content-hashed filenames for JS/CSS; a 30-day cache for
-`/models/*` and `/mediapipe/*`), so a returning visitor re-downloads none of
-the ~32 MB.
+**https://isyaratku-production.up.railway.app**. HTTPS, which Railway
+provides, is required for browser camera access. `/demo` streams 256×192
+JPEG frames to `/ws/stream`; the server runs MediaPipe Holistic, SignNet,
+gloss logic, translation, and TTS, returning lightweight landmarks and
+predictions to the page. No browser-side ML models or runtime downloads are
+required.
 
 - `Dockerfile` builds the whole stack (node stage compiles the React
   frontend; python stage serves FastAPI with `libgl1`/`libegl1`/`libgles2`
   for MediaPipe's native GL dependencies and CPU-only torch). The `voice/`
   clips ship in the image (the `/words` play buttons need them).
-- `ISYARATKU_FRAME_SOURCE=browser` switches the server from its local webcam
-  to the browser frame stream (`/api/predict_frame`); `/api/source` tells the
-  frontend which mode to use. Unset (or `local`) keeps the desktop-webcam
-  behavior.
+- `ISYARATKU_FRAME_SOURCE=browser` enables browser-supplied frames for cloud
+  deployments. Unset (or `local`) keeps the server's local-webcam path for
+  local use; the desktop `demo.py` continues to use the local webcam.
 - Service variables on Railway: `ISYARATKU_FRAME_SOURCE=browser`,
   `ILMU_API_KEY`, `ILMU_MODEL`. **Set them with the Railway dashboard or
   `railway variable set KEY=value`** — when setting from a Windows CRLF
