@@ -500,8 +500,31 @@ class TestState:
 
 
 # ---------------------------------------------------------------------------
-# /api/mode
+# profiling
 # ---------------------------------------------------------------------------
+class TestProfiling:
+    def test_profile_endpoint_accepts_rtt_samples(self, client, monkeypatch):
+        monkeypatch.setattr(server.profiling, "ENABLED", True)
+        server.profiling.reset()
+
+        assert client.get("/api/profile").json()["enabled"] is True
+        response = client.post("/api/profile/rtt", json={"rtt_ms": 24.5})
+        assert response.status_code == 200
+        assert response.json() == {"ok": True}
+        assert client.get("/api/profile").json()["stats"][
+            "websocket_ping_rtt_ms"
+        ]["avg_ms"] == 24.5
+
+    def test_profile_rejects_invalid_rtt(self, client):
+        response = client.post("/api/profile/rtt", json={"rtt_ms": -1})
+        assert response.status_code == 400
+
+    def test_ping_websocket_echoes_id(self, client):
+        with client.websocket_connect("/ws/ping") as ws:
+            ws.send_json({"type": "ping", "id": 12})
+            assert ws.receive_json() == {"type": "pong", "id": 12}
+
+
 class TestMode:
     def test_set_mode_bim_asl_spell(self, client):
         """BIM always works; ASL/SPELL require their trained checkpoints

@@ -21,6 +21,7 @@ import asyncio
 import base64
 import io
 import json
+import math
 import os
 import sys
 import threading
@@ -40,6 +41,7 @@ from fastapi.staticfiles import StaticFiles
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision as mp_vision
 from pydantic import BaseModel
+from starlette.websockets import WebSocketDisconnect
 
 import translator
 import profiling
@@ -645,7 +647,7 @@ class FramePredictor:
             return {"ok": False, "error": "undecodable JPEG"}
         return self.feed_frame(frame, now=now)
 
-    def feed_frame(self, frame, now=None):
+    def feed_frame(self, frame, now=None, record_profile_completion=True):
         """One decoded BGR frame (the StreamPredictor worker calls this with
         the 256x192 downscaled frame; HTTP feeders go through feed()).
 
@@ -659,7 +661,7 @@ class FramePredictor:
         now = time.time() if now is None else now
         try:
             with self.lock:
-                t_hol = profiling.start("holistic_total_locked")
+                t_hol = profiling.start("holistic")
                 res = self._detect(frame)
                 profiling.stop(t_hol)
                 if res is None:
@@ -688,9 +690,12 @@ class FramePredictor:
                 else:
                     is_spell = False
                     spell_vec = None
-                    t_ext = profiling.start("extract_segment")
-                    self._buffer_frame(extract(res), now)
-                    profiling.stop(t_ext)
+                    t_feature = profiling.start("feature_build")
+                    kp = extract(res)
+                    profiling.stop(t_feature)
+                    t_buffer = profiling.start("sequence_buffer")
+                    self._buffer_frame(kp, now)
+                    profiling.stop(t_buffer)
                     infer = (self.frame_count >= self.INFER_EVERY and
                              self.active >= self.MIN_ACTIVE_FRAMES)
                     clip = None
@@ -703,9 +708,7 @@ class FramePredictor:
                 result = self._spell_from_vector(spell_vec, now)
             elif clip is not None:
                 with self.infer_lock:
-                    t_sign = profiling.start("signnet_infer")
                     result = self._infer_and_apply(clip, now)
-                    profiling.stop(t_sign)
             else:
                 with self.lock:
                     result = self._sequence_status(now)
@@ -714,7 +717,8 @@ class FramePredictor:
 
             with STATE.lock:
                 _publish_landmarks(landmarks)
-            profiling.frame_done()
+            if record_profile_completion:
+                profiling.frame_done()
             result.update({"ok": True, "landmarks": landmarks})
             return result
         except Exception as e:
@@ -809,11 +813,14 @@ class FramePredictor:
             return classify(worker.model, clip, worker.classes)
 
         top = None
+        t_sign = profiling.start("signnet_inference")
         try:
             top = _infer_on_main(_run)
         except Exception as e:
             print(f"frame predictor: inference failed ({type(e).__name__}: {e})",
                   file=sys.stderr, flush=True)
+        finally:
+            profiling.stop(t_sign)
         if top is None:                    # funnel skipped: degrade, never crash
             with self.lock:
                 return self._sequence_status(now)
@@ -822,10 +829,13 @@ class FramePredictor:
             self.last_top = (sign, round(float(conf), 4))
             conf_min = (worker.asl_conf_min if mode == "ASL"
                         and worker.asl_model is not None else worker.bim_conf_min)
+            t_gloss = profiling.start("gloss_logic")
             registered = self.hold.update(sign, float(conf), conf_min, now)
             if registered:
                 self.committed.append(registered)
-            return self._sequence_status(now)
+            result = self._sequence_status(now)
+            profiling.stop(t_gloss)
+            return result
 
     def _sequence_status(self, now):
         """Status dict for the sequence modes (under self.lock)."""
@@ -920,6 +930,7 @@ class StreamPredictor:
         self.lock = threading.Lock()      # guards slot + wake + counters
         self.wake = threading.Event()     # set when a new frame lands
         self.slot = None                  # 1-slot latest-frame buffer
+        self.slot_enqueued_at = None
         self.dropped = 0                  # frames overwritten before use
         self.processed = 0                # frames fully processed
         self.results = deque(maxlen=4)    # last response dicts (WS polls these)
@@ -946,6 +957,7 @@ class StreamPredictor:
         with self.lock:
             self._closed = True
             self.slot = None
+            self.slot_enqueued_at = None
         self.wake.set()
         t = self._thread
         if t is not None and t.is_alive():
@@ -972,7 +984,9 @@ class StreamPredictor:
                 return self.dropped
             if self.slot is not None:
                 self.dropped += 1          # unread slot: stale, overwrite
+                profiling.increment("frames_dropped_latest_wins")
             self.slot = jpeg_bytes
+            self.slot_enqueued_at = time.perf_counter()
             self.wake.set()
         return self.dropped
 
@@ -1008,7 +1022,11 @@ class StreamPredictor:
 
     def stats(self):
         with self.lock:
-            return {"dropped": self.dropped, "processed": self.processed}
+            return {
+                "dropped": self.dropped,
+                "processed": self.processed,
+                "queue_depth": int(self.slot is not None),
+            }
 
     # -- worker loop ----------------------------------------------------------
 
@@ -1023,12 +1041,14 @@ class StreamPredictor:
                 if self._closed:
                     return
                 frame_bytes = self.slot
+                enqueued_at = self.slot_enqueued_at
                 self.slot = None
+                self.slot_enqueued_at = None
             self.wake.clear()
             if frame_bytes is None:
                 continue
             try:
-                response = self._process_frame(frame_bytes)
+                response = self._process_frame(frame_bytes, enqueued_at)
             except Exception as e:
                 print(f"stream predictor: frame failed "
                       f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
@@ -1063,35 +1083,45 @@ class StreamPredictor:
         profiling.stop(t_rs)
         return small, native
 
-    def _process_frame(self, jpeg_bytes):
+    def _process_frame(self, jpeg_bytes, enqueued_at=None):
         """One frame end-to-end. Runs entirely on the worker thread except
         PyTorch (main-thread funnel). Returns the compact JSON payload, or
         None for undecodable frames (self-heals: the WS loop keeps sending).
         """
-        t_all = profiling.start("ws_frame_total")
-        small, native = self._decode(jpeg_bytes)
-        if small is None:
-            with self.lock:
-                self.processed += 1
-                self.results.append({
-                    "ok": False, "error": "undecodable JPEG",
-                    "landmarks": None,
-                })
-            return None
+        with profiling.frame_scope():
+            if enqueued_at is not None:
+                profiling.record(
+                    "server_queue_wait_ms",
+                    (time.perf_counter() - enqueued_at) * 1000.0,
+                )
+            t_all = profiling.start("ws_frame_total")
+            small, native = self._decode(jpeg_bytes)
+            if small is None:
+                with self.lock:
+                    self.processed += 1
+                    self.results.append({
+                        "ok": False, "error": "undecodable JPEG",
+                        "landmarks": None,
+                    })
+                return None
 
-        # feed_frame runs Holistic detect + extract + buffer on THIS thread;
-        # the PyTorch call inside is funneled to the main thread by
-        # FramePredictor's lock discipline. fp.lock serializes WS and HTTP
-        # feeders around detection/buffering.
-        response = self.fp.feed_frame(small, now=time.time())
+            # feed_frame runs Holistic detect + extract + buffer on THIS thread;
+            # the PyTorch call inside is funneled to the main thread by
+            # FramePredictor's lock discipline. fp.lock serializes WS and HTTP
+            # feeders around detection/buffering.
+            response = self.fp.feed_frame(
+                small, now=time.time(), record_profile_completion=False)
 
-        # Compact the landmark payload for the wire: 3-decimal rounded 2D
-        # normalized points, face landmarks omitted entirely.
-        if response.get("ok") and response.get("landmarks"):
-            response["landmarks"] = _compact_landmarks(
-                response["landmarks"], native)
-        profiling.stop(t_all)
-        return response
+            # Compact the landmark payload for the wire: 3-decimal rounded 2D
+            # normalized points, face landmarks omitted entirely.
+            t_response = profiling.start("response_build")
+            if response.get("ok") and response.get("landmarks"):
+                response["landmarks"] = _compact_landmarks(
+                    response["landmarks"], native)
+            profiling.stop(t_response)
+            profiling.stop(t_all)
+            profiling.frame_done()
+            return response
 
 
 def _compact_landmarks(lm, native=None):
@@ -1210,6 +1240,7 @@ class LatestFrameReader:
         self.lock = threading.Lock()
         self.frame = None            # newest frame (owned by the reader)
         self.available = threading.Event()
+        self.last_returned_at = None
         self._closed = False
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="camera-capture")
@@ -1238,6 +1269,13 @@ class LatestFrameReader:
             self.available.clear()
             f = self.frame
             self.frame = None
+        if f is not None:
+            now = time.perf_counter()
+            if self.last_returned_at is not None:
+                profiling.record(
+                    "camera_frame_interval_ms",
+                    (now - self.last_returned_at) * 1000.0)
+            self.last_returned_at = now
         return (f is not None), f
 
     def close(self, timeout=1.0):
@@ -1690,11 +1728,14 @@ class CameraWorker:
                     continue
 
                 # ---- BIM / ASL modes: clip segmentation + classification ----
-                t_ext = profiling.start("extract_segment")
-                clip = seg.update(extract(res), raised)
-                profiling.stop(t_ext)
+                t_feature = profiling.start("feature_build")
+                kp = extract(res)
+                profiling.stop(t_feature)
+                t_segment = profiling.start("segment_logic")
+                clip = seg.update(kp, raised)
+                profiling.stop(t_segment)
                 if clip is not None:
-                    t_sign = profiling.start("signnet_infer")
+                    t_sign = profiling.start("signnet_inference")
                     if mode == "ASL" and asl_model is not None:
                         top = _classify_asl_on_main(asl_model, clip, asl_classes)
                         word, conf = top[0]
@@ -1706,12 +1747,13 @@ class CameraWorker:
                     profiling.stop(t_sign)
                     with STATE.lock:
                         STATE.current_sign = (word, round(float(conf), 4))
-                    if conf >= conf_min:
-                        builder.add(top, now)
-                        with STATE.lock:
-                            STATE.glosses = [c[0][0] for c in builder.signs]
-
+                t_gloss = profiling.start("gloss_logic")
+                if clip is not None and conf >= conf_min:
+                    builder.add(top, now)
+                    with STATE.lock:
+                        STATE.glosses = [c[0][0] for c in builder.signs]
                 done = builder.check(now, raised or seg.recording)
+                profiling.stop(t_gloss)
                 if done:
                     words = [s[0][0] for s in done]
                     lang = "asl" if (mode == "ASL" and asl_model is not None) else "bim"
@@ -1876,6 +1918,10 @@ def words_voice():
 
 class ModeBody(BaseModel):
     mode: str
+
+
+class ProfileRttBody(BaseModel):
+    rtt_ms: float
 
 
 @app.post("/api/mode")
@@ -2199,14 +2245,60 @@ def frame_source():
 
 @app.get("/api/profile")
 def profile_stats(reset: str = ""):
-    """Live per-stage timing table (ISYARATKU_PROFILE=1) + reset control.
+    """Rolling live profiling statistics (opt out with ISYARATKU_PROFILE=0).
 
     ?reset=1 clears the accumulators first so each measurement window starts
-    clean; the response carries the same avg/p95 stats profiling.report()
-    prints."""
+    clean. The endpoint remains lightweight and does not log individual frames."""
     if reset == "1":
         profiling.reset()
-    return JSONResponse({"enabled": profiling.ENABLED, "stats": profiling.stats()})
+    predictor = STREAM_PREDICTOR
+    stream_stats = predictor.stats() if predictor else {
+        "queue_depth": 0,
+        "dropped": 0,
+    }
+    return JSONResponse({
+        "enabled": profiling.ENABLED,
+        "stats": profiling.stats(
+            queue_depth=stream_stats["queue_depth"],
+            dropped_total=stream_stats["dropped"],
+        ),
+    })
+
+
+@app.post("/api/profile/rtt")
+def record_profile_rtt(body: ProfileRttBody):
+    """Accept the browser's infrequent application-level WebSocket RTT sample."""
+    if not math.isfinite(body.rtt_ms) or not 0 <= body.rtt_ms <= 60000:
+        return JSONResponse({"ok": False, "error": "rtt_ms must be between 0 and 60000"},
+                            status_code=400)
+    profiling.record("websocket_ping_rtt_ms", body.rtt_ms)
+    return {"ok": True}
+
+
+@app.websocket("/ws/ping")
+async def ws_profile_ping(ws: WebSocket):
+    """Low-cost app-level ping socket used to measure network RTT separately."""
+    await ws.accept()
+    try:
+        while True:
+            message = await ws.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
+            text = message.get("text")
+            if text is None:
+                continue
+            try:
+                body = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(body, dict) or body.get("type") != "ping":
+                continue
+            await ws.send_text(_dumps_compact({
+                "type": "pong",
+                "id": body.get("id"),
+            }))
+    except WebSocketDisconnect:
+        return
 
 
 # ----------------------------------------------------------------------------
@@ -2231,6 +2323,7 @@ async def ws_stream(ws: WebSocket):
     tests and by clients that want a status refresh between frames).
     """
     await ws.accept()
+    last_frame_received_at = None
     try:
         while True:
             msg = await ws.receive()
@@ -2239,6 +2332,12 @@ async def ws_stream(ws: WebSocket):
             data = msg.get("bytes")
             text = msg.get("text")
             if data:
+                received_at = time.perf_counter()
+                if last_frame_received_at is not None:
+                    profiling.record(
+                        "server_frame_interval_ms",
+                        (received_at - last_frame_received_at) * 1000.0)
+                last_frame_received_at = received_at
                 predictor = _stream_predictor()
                 if predictor is None:
                     await ws.send_text(_dumps_compact({
@@ -2246,13 +2345,24 @@ async def ws_stream(ws: WebSocket):
                     continue
                 done_before = predictor.stats()["processed"]
                 predictor.submit(data)
+                profiling.record(
+                    "frame_receive_submit_ms",
+                    (time.perf_counter() - received_at) * 1000.0,
+                )
                 # wait for the worker to finish ONE more frame (this one,
                 # or a newer one that overwrote it): the response always
                 # reflects the freshest state, never a backlog.
                 payload = await _await_stream_result(predictor, done_before)
-                t_enc = profiling.start("response_encode_send")
-                await ws.send_text(_dumps_compact(_stream_payload(payload)))
-                profiling.stop(t_enc)
+                t_payload = profiling.start("response_payload_build")
+                response = _stream_payload(payload)
+                profiling.stop(t_payload)
+                t_encode = profiling.start("response_json_encode")
+                encoded = _dumps_compact(response)
+                profiling.stop(t_encode)
+                t_send = profiling.start("response_ws_send")
+                await ws.send_text(encoded)
+                send_ms = profiling.stop(t_send)
+                profiling.attribute_after_result("response_ws_send", send_ms)
             elif text == "latest":
                 predictor = STREAM_PREDICTOR
                 payload = (predictor.latest_result() if predictor else None) \

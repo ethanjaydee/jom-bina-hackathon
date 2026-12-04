@@ -433,6 +433,8 @@ export default function Demo() {
       const now = performance.now();
       const dtMs = now - lastDrawAt;
       lastDrawAt = now;
+      browserCam.recordProfileStage("display_frame_interval_ms", dtMs);
+      const drawStartedAt = performance.now();
       // sync the pixel buffer to the video's intrinsic size EVERY frame:
       // a stale 300x150 default buffer stretches/misplaces landmarks
       if (video.videoWidth && (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight)) {
@@ -447,6 +449,7 @@ export default function Demo() {
       const lm = landmarksRef.current;
       if (!lm) {
         dispLmRef.current = null;
+        browserCam.recordProfileStage("overlay_draw_ms", performance.now() - drawStartedAt);
         return;
       }
       const prev = dispLmRef.current;
@@ -454,6 +457,7 @@ export default function Demo() {
       const shown = dispLmRef.current;
       drawGroup(shown.pose, POSE_CONNECTIONS);
       drawHandsWithArmAnchor(shown);
+      browserCam.recordProfileStage("overlay_draw_ms", performance.now() - drawStartedAt);
     };
     draw();
     return () => {
@@ -463,7 +467,7 @@ export default function Demo() {
       dispLmRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveActive, browserCam.videoRef]);
+  }, [effectiveActive, browserCam.videoRef, browserCam.recordProfileStage]);
 
   return (
     <section className="w-full py-6 lg:py-10 relative">

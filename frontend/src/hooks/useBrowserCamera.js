@@ -52,6 +52,10 @@ export default function useBrowserCamera(active, onPrediction) {
   const videoRef = useRef(null);      // VISIBLE local webcam element (mirrored)
   const captureRef = useRef(null);    // offscreen capture canvas (never mounted)
   const wsRef = useRef(null);         // WebSocket to /ws/stream
+  const pingWsRef = useRef(null);     // separate socket keeps RTT off the frame path
+  const pingTimerRef = useRef(null);
+  const pingSeqRef = useRef(0);
+  const pendingPingsRef = useRef(new Map());
   const timerRef = useRef(null);      // rAF fallback handle
   const vfcIdRef = useRef(null);      // requestVideoFrameCallback handle
   const seqRef = useRef(0);           // monotonic message counter
@@ -60,9 +64,19 @@ export default function useBrowserCamera(active, onPrediction) {
   const lastAppliedSeqRef = useRef(0); // discard responses older than this
   const onPredictionRef = useRef(onPrediction);
   onPredictionRef.current = onPrediction;
+  const profileRef = useRef(null);
+  const profileEnabled = new URLSearchParams(window.location.search).get("debug") === "1";
   const [status, setStatus] = useState("idle"); // idle|requesting|live|error
   const [prediction, setPrediction] = useState(null); // latest applied response
   const [perf, setPerf] = useState(null);            // {fps, latencyMs}
+
+  const recordProfileStage = useCallback((name, valueMs) => {
+    const profile = profileRef.current;
+    if (!profile || !Number.isFinite(valueMs)) return;
+    const values = profile.stages[name] || (profile.stages[name] = []);
+    if (values.length >= 5000) values.shift();
+    values.push(valueMs);
+  }, []);
 
   const stop = useCallback(() => {
     loopActiveRef.current = false;
@@ -81,6 +95,16 @@ export default function useBrowserCamera(active, onPrediction) {
       try { ws.close(); } catch { /* already closed */ }
       wsRef.current = null;
     }
+    if (pingTimerRef.current) {
+      clearInterval(pingTimerRef.current);
+      pingTimerRef.current = null;
+    }
+    const pingWs = pingWsRef.current;
+    if (pingWs) {
+      try { pingWs.close(); } catch { /* already closed */ }
+      pingWsRef.current = null;
+    }
+    pendingPingsRef.current.clear();
     if (v && v.srcObject) {
       v.srcObject.getTracks().forEach((t) => t.stop());
       v.srcObject = null;
@@ -114,6 +138,14 @@ export default function useBrowserCamera(active, onPrediction) {
       if (!v) return;
       v.srcObject = stream;
       await v.play().catch(() => {});
+      if (profileEnabled) {
+        profileRef.current = {
+          enabled: true,
+          startedAt: performance.now(),
+          stages: {},
+        };
+        window.__ISYARATKU_PROFILE__ = profileRef.current;
+      }
 
       const { canvas, offscreen } = makeOffscreenCanvas();
       captureRef.current = canvas;
@@ -127,7 +159,38 @@ export default function useBrowserCamera(active, onPrediction) {
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 
+      const pingWs = new WebSocket(`${proto}://${window.location.host}/ws/ping`);
+      pingWsRef.current = pingWs;
+      pingWs.onmessage = (event) => {
+        let body;
+        try { body = JSON.parse(event.data); } catch { return; }
+        if (body.type !== "pong") return;
+        const sentAt = pendingPingsRef.current.get(body.id);
+        if (sentAt == null) return;
+        pendingPingsRef.current.delete(body.id);
+        const rttMs = performance.now() - sentAt;
+        recordProfileStage("websocket_ping_rtt_ms", rttMs);
+        fetch("/api/profile/rtt", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rtt_ms: rttMs }),
+        }).catch(() => {});
+      };
+      pingTimerRef.current = setInterval(() => {
+        if (pingWs.readyState !== WebSocket.OPEN) return;
+        const now = performance.now();
+        for (const [id, sentAt] of pendingPingsRef.current) {
+          if (now - sentAt > 15000) pendingPingsRef.current.delete(id);
+        }
+        if (pendingPingsRef.current.size) return;
+        pingSeqRef.current += 1;
+        const id = pingSeqRef.current;
+        pendingPingsRef.current.set(id, now);
+        pingWs.send(JSON.stringify({ type: "ping", id }));
+      }, 5000);
+
       let lastFrameAt = 0;
+      let lastVideoFrameAt = null;
 
       const releaseSlot = (seq) => {
         if (seq != null) inFlightRef.current.delete(seq);
@@ -135,8 +198,11 @@ export default function useBrowserCamera(active, onPrediction) {
       };
 
       const handleResponse = (raw) => {
+        const receivedAt = performance.now();
+        const responseStartedAt = receivedAt;
         let body = null;
         try { body = JSON.parse(raw); } catch { return; }
+        recordProfileStage("response_parse_ms", performance.now() - responseStartedAt);
         // responses arrive per submitted frame; drop the OLDEST slot (the
         // server processes submissions strictly in order)
         const oldest = inFlightRef.current.keys().next();
@@ -149,9 +215,11 @@ export default function useBrowserCamera(active, onPrediction) {
           return;
         }
         if (typeof seq === "number") lastAppliedSeqRef.current = seq;
-        const now = performance.now();
+        const now = receivedAt;
         if (lastFrameAt && slot) {
           const dt = (now - lastFrameAt) / 1000;   // seconds between responses
+          recordProfileStage("tracking_frame_interval_ms", dt * 1000);
+          recordProfileStage("end_to_end_latency_ms", now - slot.sentAt);
           setPerf({
             fps: Math.round(1 / Math.max(dt, 0.001)),
             latencyMs: Math.round(now - slot.sentAt),
@@ -163,6 +231,7 @@ export default function useBrowserCamera(active, onPrediction) {
         } else {
           setPrediction(body);
         }
+        recordProfileStage("response_receive_apply_ms", performance.now() - responseStartedAt);
       };
 
       const sendFrame = () => {
@@ -182,18 +251,26 @@ export default function useBrowserCamera(active, onPrediction) {
         inFlightRef.current.set(seq, { sentAt });
         const ch = Math.round(canvas2.width * v2.videoHeight / v2.videoWidth);
         if (canvas2.height !== ch) canvas2.height = ch;
+        const captureStartedAt = performance.now();
         drawCtx.drawImage(v2, 0, 0, canvas2.width, canvas2.height);
+        recordProfileStage("canvas_capture_ms", performance.now() - captureStartedAt);
         const encode = offscreen
           ? () => canvas2.convertToBlob({ type: "image/jpeg", quality: JPEG_QUALITY })
           : () => new Promise((resolve) =>
               canvas2.toBlob(resolve, "image/jpeg", JPEG_QUALITY));
+        const encodeStartedAt = performance.now();
         encode().then((blob) => {
+          recordProfileStage("jpeg_encode_ms", performance.now() - encodeStartedAt);
           if (!blob || ws.readyState !== 1) {
             releaseSlot(seq);             // socket died mid-capture
             return;
           }
+          const uploadStartedAt = performance.now();
           blob.arrayBuffer().then((buf) => {
+            recordProfileStage("upload_buffer_prepare_ms", performance.now() - uploadStartedAt);
+            const sendStartedAt = performance.now();
             ws.send(buf);
+            recordProfileStage("websocket_send_call_ms", performance.now() - sendStartedAt);
           }).catch(() => { releaseSlot(seq); });
         }).catch(() => { releaseSlot(seq); });
       };
@@ -210,7 +287,13 @@ export default function useBrowserCamera(active, onPrediction) {
       const useVFC = typeof v.requestVideoFrameCallback === "function";
       const driveVFC = () => {
         if (!loopActiveRef.current || !useVFC) return;
-        vfcIdRef.current = v.requestVideoFrameCallback(() => {
+        vfcIdRef.current = v.requestVideoFrameCallback((callbackNow, metadata) => {
+          const frameAt = metadata && Number.isFinite(metadata.presentationTime)
+            ? metadata.presentationTime : callbackNow;
+          if (lastVideoFrameAt != null) {
+            recordProfileStage("camera_frame_interval_ms", frameAt - lastVideoFrameAt);
+          }
+          lastVideoFrameAt = frameAt;
           sendFrame();
           driveVFC();                       // schedule the NEXT camera frame
         });
@@ -231,7 +314,7 @@ export default function useBrowserCamera(active, onPrediction) {
     } catch {
       setStatus("error");    // permission denied / no camera
     }
-  }, []);
+  }, [profileEnabled, recordProfileStage]);
 
   useEffect(() => {
     if (active) start();
@@ -239,5 +322,5 @@ export default function useBrowserCamera(active, onPrediction) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 
-  return { videoRef, status, prediction, perf, start, stop };
+  return { videoRef, status, prediction, perf, start, stop, recordProfileStage };
 }
