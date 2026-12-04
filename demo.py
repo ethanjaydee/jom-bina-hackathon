@@ -69,10 +69,8 @@ GLOSS_HOLD_SECONDS = 0.35    # a BIM/ASL sign registers only after its top-1
 GLOSS_HOLD_GRACE_SECONDS = 0.1    # brief flicker tolerance inside the hold:
                                  # a prediction dip/change shorter than this
                                  # never resets the hold timer (~1 missed run)
-GLOSS_MIN_AGREE = 3          # the same top-1 must also have been the top
-                             # prediction in at least this many CONSECUTIVE
-                             # classifier runs (ONNX runs every 3rd frame ->
-                             # ~0.3 s at 30 FPS) before it can register
+GLOSS_MIN_AGREE = 3          # the same top-1 must also be the prediction in
+                             # this many consecutive classifier runs
 GLOSS_HOLD_FAST_SECONDS = 0.25   # confidence-aware fast path: when the
                                  # agreeing runs' average confidence is
                                  # >= GLOSS_FAST_CONF the sign may register
@@ -269,15 +267,13 @@ class SentenceBuilder:
 
 
 class GlossHoldTracker:
-    """Wall-clock hold gate for BIM/ASL glosses (the JS mirror is the
-    OnDeviceRecognizer sequence path in frontend/src/ondevice/recognizer.js).
+    """Wall-clock hold gate for BIM/ASL glosses.
 
     A gloss registers only when BOTH conditions hold:
 
     1. the SAME top-1 label has been the top prediction with
        confidence >= conf_min in at least GLOSS_MIN_AGREE consecutive runs
-       (ONNX runs every 3rd frame -> at 30 FPS this alone is ~0.3 s, but the
-       wall-clock condition below is what actually gates at odd fps), AND
+       (the wall-clock condition below remains an independent minimum), AND
     2. GLOSS_HOLD_SECONDS of wall-clock time have passed since the run that
        started the agreeing streak.
 

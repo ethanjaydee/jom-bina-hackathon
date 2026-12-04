@@ -2,7 +2,7 @@
  * Local webcam preview + binary WebSocket frame stream for /demo.
  *
  * The user's camera renders DIRECTLY in a mirrored <video autoPlay playsInline
- * muted /> (60 FPS constraints, 640x360) - the browser composites every frame
+ * muted /> (60 FPS constraints, 640x480) - the browser composites every frame
  * locally, so the preview is a zero-lag native feed. No ML ever runs in
  * JavaScript.
  *
@@ -127,7 +127,6 @@ export default function useBrowserCamera(active, onPrediction) {
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 
-      let frameCount = 0;               // perf counters (kept on this closure)
       let lastFrameAt = 0;
 
       const releaseSlot = (seq) => {
@@ -150,7 +149,6 @@ export default function useBrowserCamera(active, onPrediction) {
           return;
         }
         if (typeof seq === "number") lastAppliedSeqRef.current = seq;
-        frameCount += 1;
         const now = performance.now();
         if (lastFrameAt && slot) {
           const dt = (now - lastFrameAt) / 1000;   // seconds between responses
