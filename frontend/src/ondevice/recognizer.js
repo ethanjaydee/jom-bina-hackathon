@@ -6,24 +6,26 @@
  *      While hands remain dropped and words are queued, PAUSE_S (1.6s) ends
  *      the sentence and emits {type:"sentence", words}.
  *   2. SIGNING / SPELLING (mutual exclusion per raise):
- *      - Two hands raised, or one hand moving across signing space
- *        (> SIGN_MOVE_SW * shoulderW), locks ownership to SignNet ("SIGN").
+ *      - Two hands raised, or one hand travelling a lot across signing space
+ *        (> SIGN_PATH_SW * shoulderW), locks ownership to SignNet ("SIGN").
  *        Frames accumulate into a clean isolated clip. Live cadence runs
- *        update the HUD and track the clip's peak prediction.
+ *        update the HUD and record every window prediction for the clip.
  *      - One hand raised and held anchored in chest space (<= ANCHOR_RADIUS_SW
  *        for ANCHOR_DWELL_S) locks ownership to SpellMLP ("SPELL") and builds
  *        letters live (A -> L -> I).
  *   3. DROP (both hands below drop line or gone for DROP_CONFIRM_S):
  *      - If SPELL owns the raise and built >= 1 letter: commit the spelled
  *        word and SUPPRESS SignNet completely.
- *      - If SIGN owns the raise (and >= MIN_ACTIVE_FRAMES captured): run
- *        end-of-clip classification on the full clip, take the highest-
- *        confidence non-"???" word between end-of-clip and mid-clip peak,
- *        commit it unconditionally, and clear the buffer immediately so
- *        Word 1 never bleeds into Word 2 (and repeat words work cleanly).
+ *      - If SIGN owns the raise (and >= MIN_COMMIT_FRAMES captured): collect
+ *        every window prediction made during the clip (+ one end-of-clip
+ *        prediction), drop unknown/ignored labels and ambiguous windows
+ *        (top1 not clearly ahead of top2), require MIN_VOTES agreeing windows,
+ *        then commit the label with the highest confidence. There is no
+ *        minimum confidence: ranking decides. Buffer is cleared immediately
+ *        so Word 1 never bleeds into Word 2 (and repeat words work cleanly).
  *
  * Dedicated SPELL mode: dwell 1.0s, cooldown 0.6s, auto-commit 2.5s,
- * conf_min 0.6 (unchanged).
+ * no minimum confidence (dwell is the filter).
  */
 import { analyzeUpperBody } from "./landmarks";
 
@@ -36,13 +38,21 @@ export const SEQ = {
 
   // Raise/drop clip segmentation (#1)
   DROP_CONFIRM_S: 0.14,          // brief drop debounce (~4 frames at 30 FPS)
-  CLIP_CONF_FLOOR: 0.0,          // always commit highest-confidence real sign (ignore "???")
-  STATIC_FALLBACK_CONF: 0.0,     // commit highest-confidence real sign if anchored 1-hand produced 0 letters
+  CLIP_CONF_FLOOR: 0,            // NO minimum confidence: ranking decides, not the absolute %
+  COMMIT_RATIO_MIN: 1.25,        // top1 must be >= this x top2 (scale-free; set 1 to disable)
+  MIN_VOTES: 4,                  // a label needs this many qualifying windows to be committed
+  MIN_COMMIT_FRAMES: 10,         // ignore raises shorter than ~0.33s at 30 FPS
+  UNKNOWN_MAJORITY: 0.5,         // if more than this share of windows say "unknown", commit nothing
+  // Labels treated as "not a sign" (case-insensitive). Match these to labels.json.
+  IGNORE_LABELS: ["unknown", "none", "background", "idle", "other", "neutral", "nothing"],
+  STATIC_FALLBACK_CONF: 0,       // no minimum; the ratio guard still applies
 
   // Kinematic single-hand anchor router (#2)
-  ANCHOR_DWELL_S: 0.28,          // hold wrist still in chest space to claim SPELL
+  ANCHOR_DWELL_S: 0.35,          // hold wrist still in chest space to claim SPELL
   ANCHOR_RADIUS_SW: 0.28,        // max wrist drift (in shoulder-widths) while anchoring
-  SIGN_MOVE_SW: 0.40,            // wrist travel before anchor dwell -> immediate SIGN lock
+  SIGN_MOVE_SW: 0.40,            // single big jump away from the anchor (after settling) -> SIGN lock
+  SETTLE_S: 0.6,                 // after a raise, hand motion is ignored while it settles into position
+  SIGN_PATH_SW: 1.2,             // total wrist travel (shoulder-widths) before spelling is claimed -> SIGN
   SPELL_BREAK_SW: 0.65,          // large arm sweep while 0 letters spelled -> yield to SIGN
 
   // Legacy hold constants kept in sync with demo.py until Step 2 updates tests
@@ -63,7 +73,7 @@ export const SPELL = {
   DWELL_S: 1.0,
   COOLDOWN_S: 0.6,
   AUTO_COMMIT_S: 2.5,
-  CONF_MIN: 0.6,
+  CONF_MIN: 0,   // no minimum; the dwell (same letter held) is the filter
   // Snappier dwell/cooldown when auto-spelling inside BIM/ASL sentences
   AUTO_DWELL_S: 0.75,
   AUTO_COOLDOWN_S: 0.45,
@@ -77,14 +87,13 @@ function handsPresent(row) {
   return false;
 }
 
-function isIgnoredLabel(label) {
-  if (label == null) return true;
-  const s = String(label).trim();
-  return s === "" || s === "???";
-}
-
 /** Softmax over a logits Float32Array (same as torch.softmax dim=0). */
 export function softmax(logits) {
+  // If the model/ONNX graph already outputs probabilities (all in [0,1], sum ~1),
+  // a second softmax flattens them to near-uniform (e.g. 90% -> ~2%).
+  let lo = Infinity, hi = -Infinity, sum = 0;
+  for (const v of logits) { if (v < lo) lo = v; if (v > hi) hi = v; sum += v; }
+  if (lo >= 0 && hi <= 1 && Math.abs(sum - 1) < 1e-3) return Float32Array.from(logits);
   let m = -Infinity;
   for (const v of logits) if (v > m) m = v;
   let s = 0;
@@ -97,41 +106,38 @@ export function softmax(logits) {
   return out;
 }
 
-/** Normalize model output ({labels, probs} or [[label, prob], ...]) and
- *  return the highest-confidence real sign (ignoring "???"). */
+const IGNORE = new Set(SEQ.IGNORE_LABELS);
+function isIgnored(label) {
+  return label == null || IGNORE.has(String(label).trim().toLowerCase());
+}
+
+/** Normalize model output ({labels, probs} or [[label, prob], ...]) to a
+ * list of {label, conf} sorted by confidence, highest first. */
+function extractTopK(res) {
+  if (!res) return [];
+  let out = [];
+  if (Array.isArray(res.labels) && Array.isArray(res.probs)) {
+    out = res.labels.map((label, i) => ({ label, conf: Number(res.probs[i]) || 0 }));
+  } else if (Array.isArray(res)) {
+    out = res.map((r) => Array.isArray(r)
+      ? { label: r[0], conf: Number(r[1]) || 0 }
+      : { label: r && r.label, conf: Number(r && (r.conf ?? r.prob)) || 0 });
+  }
+  return out.sort((a, b) => b.conf - a.conf);
+}
+
+/** Top-1 plus its margin/ratio over top-2 (a better "am I sure?" signal than
+ * raw softmax probability, which is overconfident on unseen motion). */
 function extractTop1(res) {
-  if (!res) return null;
-  let best = null;
-
-  if (Array.isArray(res.labels) && Array.isArray(res.probs) && res.labels.length) {
-    const n = Math.min(res.labels.length, res.probs.length);
-    for (let i = 0; i < n; i++) {
-      const label = res.labels[i];
-      if (isIgnoredLabel(label)) continue;
-      const conf = Number(res.probs[i]) || 0;
-      if (!best || conf > best.conf) best = { label, conf };
-    }
-    return best;
-  }
-
-  if (Array.isArray(res) && res.length) {
-    for (const item of res) {
-      let label = null;
-      let conf = 0;
-      if (Array.isArray(item)) {
-        label = item[0];
-        conf = Number(item[1]) || 0;
-      } else if (item && typeof item === "object") {
-        label = item.label;
-        conf = Number(item.conf ?? item.prob) || 0;
-      }
-      if (isIgnoredLabel(label)) continue;
-      if (!best || conf > best.conf) best = { label, conf };
-    }
-    return best;
-  }
-
-  return null;
+  const k = extractTopK(res);
+  if (!k.length) return null;
+  const second = k[1] ? k[1].conf : 0;
+  return {
+    label: k[0].label,
+    conf: k[0].conf,
+    margin: k[0].conf - second,
+    ratio: second > 1e-9 ? k[0].conf / second : Infinity,
+  };
 }
 
 /**
@@ -161,7 +167,7 @@ export class OnDeviceRecognizer {
     this.active = 0;            // hand-present frames in current raise
     this.frameCount = 0;
     this.lastTop = null;        // {label, conf}
-    this.peakPred = null;       // highest-confidence SignNet prediction during this raise
+    this.preds = [];            // every SignNet window prediction during this raise
     this.hold = new GlossHoldState();
     this.committed = [];
     this.lastHandsAt = null;
@@ -330,7 +336,7 @@ export class OnDeviceRecognizer {
     }
 
     // SignNet owns the raise (or still UNDECIDED): run live preview inference
-    // on cadence and track peak confidence across the clip (ignoring "???").
+    // on cadence and record each prediction for the end-of-clip vote.
     if (inferNow && this.infer && this.buffer.length >= SEQ.MIN_ACTIVE_FRAMES) {
       const clipId = this._clipId;
       const clip = this._activeClip();
@@ -343,9 +349,7 @@ export class OnDeviceRecognizer {
         const top = extractTop1(res);
         if (top) {
           this.lastTop = { label: top.label, conf: Math.round(top.conf * 10000) / 10000 };
-          if (!this.peakPred || top.conf > this.peakPred.conf) {
-            this.peakPred = { label: top.label, conf: top.conf };
-          }
+          this.preds.push({ ...top, n: this.buffer.length });
           this.onEvent({
             type: "top1",
             label: top.label,
@@ -371,25 +375,24 @@ export class OnDeviceRecognizer {
     this.dropPendingRows = [];
     this.active = 0;
     this.frameCount = 0;
-    this.peakPred = null;
+    this.preds = [];
     this.lastTop = null;
     this.dropSince = null;
     this.autoSpell.reset();
 
-    if (!canAutoSpell || geom.raisedCount >= 2 || !geom.activeHand || !geom.activeHand.inChestSpace) {
+    if (!canAutoSpell || geom.raisedCount >= 2 || !geom.activeHand || !geom.activeHand.wrist) {
       this.clipOwner = "SIGN";
       this.anchor = null;
       this.signingState = "SIGNING";
+      this._route("SIGN", geom.raisedCount >= 2 ? "two_hands_raised"
+        : !canAutoSpell ? "auto_spell_off (is spellInfer passed to the recognizer?)"
+        : "no_hand_landmarks");
     } else {
       this.clipOwner = "UNDECIDED";
-      this.anchor = {
-        side: geom.activeHand.side,
-        x: geom.activeHand.wrist.x,
-        y: geom.activeHand.wrist.y,
-        since: now,
-        maxDisp: 0,
-      };
+      this.anchor = null;
+      this._reanchor(geom.activeHand, now);
       this.signingState = "SIGNING";
+      this._route("UNDECIDED", "one_hand_raised");
     }
     this._emitState();
   }
@@ -402,7 +405,7 @@ export class OnDeviceRecognizer {
     // Two hands raised -> SignNet immediately unless SpellMLP already locked letters
     if (geom.raisedCount >= 2) {
       if (this.clipOwner === "UNDECIDED" || this.autoSpell.word.length === 0) {
-        this._switchToSign();
+        this._switchToSign("two_hands_raised");
       }
       return;
     }
@@ -411,25 +414,42 @@ export class OnDeviceRecognizer {
     if (!hand || !hand.wrist) return;
 
     if (this.clipOwner === "UNDECIDED") {
-      if (!hand.inChestSpace || !this.anchor || this.anchor.side !== hand.side) {
-        this._switchToSign();
+      if (!this.anchor) this._reanchor(hand, now);
+      const a = this.anchor;
+      const settling = now - a.raisedAt < SEQ.SETTLE_S;
+
+      // Track total wrist travel (ignoring the settling period after the raise)
+      if (!settling) a.path += Math.hypot(hand.wrist.x - a.lx, hand.wrist.y - a.ly);
+      a.lx = hand.wrist.x;
+      a.ly = hand.wrist.y;
+      if (!settling && a.path > SEQ.SIGN_PATH_SW * sw) {
+        this._switchToSign("lots_of_motion");
         return;
       }
-      const disp = Math.hypot(hand.wrist.x - this.anchor.x, hand.wrist.y - this.anchor.y);
-      if (disp > this.anchor.maxDisp) this.anchor.maxDisp = disp;
 
-      // Clear arm motion across signing space -> SignNet owns this raise
-      if (this.anchor.maxDisp > SEQ.SIGN_MOVE_SW * sw) {
-        this._switchToSign();
+      // Different hand (handedness flicker) or hand not in chest space: just
+      // restart the anchor instead of locking out spelling for the whole raise.
+      if (a.side !== hand.side || !hand.inChestSpace) {
+        this._reanchor(hand, now);
         return;
       }
 
-      // Wrist stayed anchored in chest space for ANCHOR_DWELL_S -> SpellMLP owns this raise
-      if (now - this.anchor.since >= SEQ.ANCHOR_DWELL_S &&
-          this.anchor.maxDisp <= SEQ.ANCHOR_RADIUS_SW * sw) {
+      const disp = Math.hypot(hand.wrist.x - a.x, hand.wrist.y - a.y);
+      if (disp > SEQ.ANCHOR_RADIUS_SW * sw) {
+        if (!settling && disp > SEQ.SIGN_MOVE_SW * sw) {
+          this._switchToSign("big_jump");
+          return;
+        }
+        this._reanchor(hand, now); // hand moved: restart the stillness timer here
+        return;
+      }
+
+      // Wrist stayed still in chest space for ANCHOR_DWELL_S -> SpellMLP owns this raise
+      if (now - a.since >= SEQ.ANCHOR_DWELL_S) {
         this.clipOwner = "SPELL";
         this.signingState = "SPELLING";
-        this.peakPred = null;
+        this.preds = [];
+        this._route("SPELL", "held_still_in_chest_space");
         this._emitState();
       }
       return;
@@ -440,13 +460,34 @@ export class OnDeviceRecognizer {
     if (this.clipOwner === "SPELL" && this.autoSpell.word.length === 0 && this.anchor) {
       const disp = Math.hypot(hand.wrist.x - this.anchor.x, hand.wrist.y - this.anchor.y);
       if (!hand.inChestSpace || disp > SEQ.SPELL_BREAK_SW * sw) {
-        this._switchToSign();
+        this._switchToSign(!hand.inChestSpace ? "left_chest_space" : "arm_sweep");
       }
     }
   }
 
-  _switchToSign() {
+  _reanchor(hand, now) {
+    const prev = this.anchor || {};
+    this.anchor = {
+      side: hand.side,
+      x: hand.wrist.x,
+      y: hand.wrist.y,
+      since: now,
+      raisedAt: prev.raisedAt ?? now,
+      maxDisp: 0,
+      path: prev.path || 0,
+      lx: hand.wrist.x,
+      ly: hand.wrist.y,
+    };
+  }
+
+  /** Debug event: why a raise went to SIGN / SPELL (watch this in the browser console). */
+  _route(owner, reason) {
+    this.onEvent({ type: "router", owner, reason });
+  }
+
+  _switchToSign(reason = "unknown") {
     const hadSpell = this.clipOwner === "SPELL";
+    this._route("SIGN", reason);
     this.clipOwner = "SIGN";
     this.signingState = "SIGNING";
     this.anchor = null;
@@ -460,7 +501,8 @@ export class OnDeviceRecognizer {
   async _finalizeOnDrop(now) {
     const owner = this.clipOwner;
     const clip = this._activeClip();
-    const peak = this.peakPred;
+    const preds = this.preds;
+    const activeFrames = this.active;
     const spelledWord = this.autoSpell.text;
     const clipId = this._clipId;
 
@@ -471,7 +513,7 @@ export class OnDeviceRecognizer {
     this.dropPendingRows = [];
     this.active = 0;
     this.frameCount = 0;
-    this.peakPred = null;
+    this.preds = [];
     this.lastTop = null;
     this.dropSince = null;
     this.anchor = null;
@@ -495,11 +537,13 @@ export class OnDeviceRecognizer {
         this._emitState();
         return false;
       }
-      // Anchored raise dropped with 0 letters built: commit highest-confidence
-      // real SignNet gloss (ignoring "???").
+      // Anchored raise dropped with 0 letters built: only fall back to SignNet
+      // for a high-confidence static 1-handed BIM sign; otherwise ignore.
       if (clip && this.infer) {
         const finalTop = extractTop1(await this.infer(clip, SEQ.FIXED_LEN));
-        if (finalTop && !isIgnoredLabel(finalTop.label)) {
+        if (finalTop && !isIgnored(finalTop.label) &&
+            finalTop.conf >= SEQ.STATIC_FALLBACK_CONF &&
+            finalTop.ratio >= SEQ.COMMIT_RATIO_MIN) {
           this.committed.push(finalTop.label);
           this.onEvent({
             type: "committed_word",
@@ -516,23 +560,20 @@ export class OnDeviceRecognizer {
       return false;
     }
 
-    // SignNet owns the raise: run final end-of-clip classification on the full clip
+    // SignNet owns the raise: add one end-of-clip prediction as an extra vote
     let ranSignInfer = false;
-    let finalTop = null;
     if (clip && this.infer) {
-      finalTop = extractTop1(await this.infer(clip, SEQ.FIXED_LEN));
+      const finalTop = extractTop1(await this.infer(clip, SEQ.FIXED_LEN));
       ranSignInfer = true;
+      if (finalTop) preds.push({ ...finalTop, n: activeFrames });
     }
 
-    // Pick highest-confidence real sign between full-clip end score and mid-clip peak
-    let winner = null;
-    if (finalTop && peak) {
-      winner = finalTop.conf >= peak.conf ? finalTop : peak;
-    } else {
-      winner = finalTop || peak;
-    }
+    const floor = this.confMin[this.mode] ?? SEQ.CLIP_CONF_FLOOR;
+    const winner = activeFrames >= SEQ.MIN_COMMIT_FRAMES
+      ? this._pickGloss(preds, floor)
+      : null;
 
-    if (winner && !isIgnoredLabel(winner.label) && clipId !== null) {
+    if (winner) {
       this.committed.push(winner.label);
       this.onEvent({
         type: "committed_word",
@@ -545,6 +586,37 @@ export class OnDeviceRecognizer {
 
     this._emitState();
     return ranSignInfer;
+  }
+
+  /**
+   * Choose one gloss for a finished clip, or null (= ignore it).
+   * Highest confidence wins, but only among labels that are not "unknown",
+   * were seen in >= MIN_VOTES unambiguous windows (top1 clearly ahead of top2), and were not
+   * produced during the first few frames (the hand-raise motion).
+   */
+  _pickGloss(preds, floor) {
+    const usable = preds.filter((p) => p.n >= SEQ.MIN_COMMIT_FRAMES);
+    if (!usable.length) return null;
+
+    const unknownShare = usable.filter((p) => isIgnored(p.label)).length / usable.length;
+    if (unknownShare > SEQ.UNKNOWN_MAJORITY) return null;
+
+    const groups = new Map();
+    for (const p of usable) {
+      if (isIgnored(p.label)) continue;
+      if (p.conf < floor || p.ratio < SEQ.COMMIT_RATIO_MIN) continue;
+      const g = groups.get(p.label) || { label: p.label, votes: 0, best: 0 };
+      g.votes += 1;
+      if (p.conf > g.best) g.best = p.conf;
+      groups.set(p.label, g);
+    }
+
+    let winner = null;
+    for (const g of groups.values()) {
+      if (g.votes < SEQ.MIN_VOTES) continue;
+      if (!winner || g.best > winner.best) winner = g;
+    }
+    return winner ? { label: winner.label, conf: winner.best } : null;
   }
 
   _pushClipRow(row) {
@@ -784,4 +856,10 @@ class SpellTrackerState {
     }
     return null;
   }
+}
+
+function argmax(a) {
+  let mi = 0;
+  for (let i = 1; i < a.length; i++) if (a[i] > a[mi]) mi = i;
+  return mi;
 }
