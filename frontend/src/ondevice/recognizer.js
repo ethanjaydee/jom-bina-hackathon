@@ -16,13 +16,12 @@
  *   3. DROP (both hands below drop line or gone for DROP_CONFIRM_S):
  *      - If SPELL owns the raise and built >= 1 letter: commit the spelled
  *        word and SUPPRESS SignNet completely.
- *      - If SIGN owns the raise (and >= MIN_COMMIT_FRAMES captured): collect
- *        every window prediction made during the clip (+ one end-of-clip
- *        prediction), drop unknown/ignored labels and ambiguous windows
- *        (top1 not clearly ahead of top2), require MIN_VOTES agreeing windows,
- *        then commit the label with the highest confidence. There is no
- *        minimum confidence: ranking decides. Buffer is cleared immediately
- *        so Word 1 never bleeds into Word 2 (and repeat words work cleanly).
+ *      - If SIGN owns the raise (and the raise lasted >= MIN_CLIP_S seconds): classify
+ *        the WHOLE clip once (resampled to FIXED_LEN=64 like train.py/demo.py)
+ *        and commit the top-1 gloss unless it is an "unknown"-style label.
+ *        There is no minimum confidence. Buffer is cleared immediately so
+ *        Word 1 never bleeds into Word 2 (and repeat words work cleanly).
+ *        Live runs during the clip are previews only (partial signs score low).
  *
  * Dedicated SPELL mode: dwell 1.0s, cooldown 0.6s, auto-commit 2.5s,
  * no minimum confidence (dwell is the filter).
@@ -30,19 +29,19 @@
 import { analyzeUpperBody } from "./landmarks";
 
 export const SEQ = {
-  BUFFER_MAXLEN: 120,
-  MIN_ACTIVE_FRAMES: 6,
+  BUFFER_MAXLEN: 150,            // demo.py MAX_LEN
+  MIN_ACTIVE_FRAMES: 3,          // bare minimum frames to classify at all (works at very low FPS)
   INFER_EVERY: 1,
-  FIXED_LEN: 30,
+  FIXED_LEN: 64,                 // MUST equal train.py FIXED_LEN (64); was 30 -> wrong time scale/velocities
   PAUSE_S: 1.6,
 
   // Raise/drop clip segmentation (#1)
   DROP_CONFIRM_S: 0.14,          // brief drop debounce (~4 frames at 30 FPS)
   CLIP_CONF_FLOOR: 0,            // NO minimum confidence: ranking decides, not the absolute %
   COMMIT_RATIO_MIN: 1.25,        // top1 must be >= this x top2 (scale-free; set 1 to disable)
-  MIN_VOTES: 4,                  // a label needs this many qualifying windows to be committed
-  MIN_COMMIT_FRAMES: 10,         // ignore raises shorter than ~0.33s at 30 FPS
-  UNKNOWN_MAJORITY: 0.5,         // if more than this share of windows say "unknown", commit nothing
+  MIN_COMMIT_FRAMES: 3,          // frames needed to commit (kept tiny; duration is the real gate)
+  MIN_CLIP_S: 0.3,               // ignore raises shorter than this many SECONDS (FPS-independent)
+  PREVIEW_EVERY_S: 0.4,          // live preview inference at most this often (time-based, not per frame)
   // Labels treated as "not a sign" (case-insensitive). Match these to labels.json.
   IGNORE_LABELS: ["unknown", "none", "background", "idle", "other", "neutral", "nothing"],
   STATIC_FALLBACK_CONF: 0,       // no minimum; the ratio guard still applies
@@ -167,10 +166,12 @@ export class OnDeviceRecognizer {
     this.active = 0;            // hand-present frames in current raise
     this.frameCount = 0;
     this.lastTop = null;        // {label, conf}
-    this.preds = [];            // every SignNet window prediction during this raise
     this.hold = new GlossHoldState();
     this.committed = [];
     this.lastHandsAt = null;
+    this.clipStartAt = null;
+    this._lastPreviewAt = -Infinity;
+    this._previewBusy = false;
     this.lastDropAt = null;
     this._pendingDone = null;
     this._clipId = (this._clipId || 0) + 1;
@@ -337,11 +338,19 @@ export class OnDeviceRecognizer {
 
     // SignNet owns the raise (or still UNDECIDED): run live preview inference
     // on cadence and record each prediction for the end-of-clip vote.
-    if (inferNow && this.infer && this.buffer.length >= SEQ.MIN_ACTIVE_FRAMES) {
+    if (inferNow && this.infer && this.buffer.length >= SEQ.MIN_ACTIVE_FRAMES &&
+        !this._previewBusy && now - this._lastPreviewAt >= SEQ.PREVIEW_EVERY_S) {
       const clipId = this._clipId;
       const clip = this._activeClip();
       if (clip) {
-        const res = await this.infer(clip, SEQ.FIXED_LEN);
+        this._lastPreviewAt = now;
+        this._previewBusy = true;
+        let res;
+        try {
+          res = await this.infer(clip, SEQ.FIXED_LEN);
+        } finally {
+          this._previewBusy = false;
+        }
         ranSignInfer = true;
         if (clipId !== this._clipId || this.signingState === "IDLE" || this.clipOwner === "SPELL") {
           return this._status(ranSignInfer, false);
@@ -349,7 +358,6 @@ export class OnDeviceRecognizer {
         const top = extractTop1(res);
         if (top) {
           this.lastTop = { label: top.label, conf: Math.round(top.conf * 10000) / 10000 };
-          this.preds.push({ ...top, n: this.buffer.length });
           this.onEvent({
             type: "top1",
             label: top.label,
@@ -371,11 +379,13 @@ export class OnDeviceRecognizer {
 
   _beginRaise(geom, now, canAutoSpell) {
     this._clipId += 1;
+    this.clipStartAt = now;
+    this._lastPreviewAt = -Infinity;
+    this._previewBusy = false;
     this.buffer = [];
     this.dropPendingRows = [];
     this.active = 0;
     this.frameCount = 0;
-    this.preds = [];
     this.lastTop = null;
     this.dropSince = null;
     this.autoSpell.reset();
@@ -448,7 +458,6 @@ export class OnDeviceRecognizer {
       if (now - a.since >= SEQ.ANCHOR_DWELL_S) {
         this.clipOwner = "SPELL";
         this.signingState = "SPELLING";
-        this.preds = [];
         this._route("SPELL", "held_still_in_chest_space");
         this._emitState();
       }
@@ -501,8 +510,8 @@ export class OnDeviceRecognizer {
   async _finalizeOnDrop(now) {
     const owner = this.clipOwner;
     const clip = this._activeClip();
-    const preds = this.preds;
     const activeFrames = this.active;
+    const clipSeconds = (this.lastHandsAt ?? now) - (this.clipStartAt ?? now);
     const spelledWord = this.autoSpell.text;
     const clipId = this._clipId;
 
@@ -513,7 +522,6 @@ export class OnDeviceRecognizer {
     this.dropPendingRows = [];
     this.active = 0;
     this.frameCount = 0;
-    this.preds = [];
     this.lastTop = null;
     this.dropSince = null;
     this.anchor = null;
@@ -541,9 +549,19 @@ export class OnDeviceRecognizer {
       // for a high-confidence static 1-handed BIM sign; otherwise ignore.
       if (clip && this.infer) {
         const finalTop = extractTop1(await this.infer(clip, SEQ.FIXED_LEN));
-        if (finalTop && !isIgnored(finalTop.label) &&
-            finalTop.conf >= SEQ.STATIC_FALLBACK_CONF &&
-            finalTop.ratio >= SEQ.COMMIT_RATIO_MIN) {
+        const ok = Boolean(finalTop && !isIgnored(finalTop.label) &&
+          finalTop.conf >= SEQ.STATIC_FALLBACK_CONF &&
+          finalTop.ratio >= SEQ.COMMIT_RATIO_MIN);
+        this.onEvent({
+          type: "clip_result",
+          owner: "SPELL",
+          frames: activeFrames,
+          seconds: Math.round(clipSeconds * 100) / 100,
+          top: finalTop,
+          accepted: ok,
+          reason: ok ? null : "spell_owner_0_letters_and_sign_fallback_rejected",
+        });
+        if (ok) {
           this.committed.push(finalTop.label);
           this.onEvent({
             type: "committed_word",
@@ -560,18 +578,38 @@ export class OnDeviceRecognizer {
       return false;
     }
 
-    // SignNet owns the raise: add one end-of-clip prediction as an extra vote
+    // SignNet owns the raise: classify the WHOLE clip once (same as demo.py)
     let ranSignInfer = false;
+    let finalTop = null;
     if (clip && this.infer) {
-      const finalTop = extractTop1(await this.infer(clip, SEQ.FIXED_LEN));
+      finalTop = extractTop1(await this.infer(clip, SEQ.FIXED_LEN));
       ranSignInfer = true;
-      if (finalTop) preds.push({ ...finalTop, n: activeFrames });
     }
 
     const floor = this.confMin[this.mode] ?? SEQ.CLIP_CONF_FLOOR;
-    const winner = activeFrames >= SEQ.MIN_COMMIT_FRAMES
-      ? this._pickGloss(preds, floor)
+    const winner = activeFrames >= SEQ.MIN_COMMIT_FRAMES && clipSeconds >= SEQ.MIN_CLIP_S
+      ? this._pickGloss(finalTop, floor)
       : null;
+
+    // Diagnostic: always say what happened to this clip and why (see console tips)
+    let reason = null;
+    if (!this.infer) reason = "no_infer_function";
+    else if (!clip) reason = "too_few_frames_to_classify";
+    else if (!finalTop) reason = "infer_returned_nothing";
+    else if (activeFrames < SEQ.MIN_COMMIT_FRAMES) reason = "too_few_frames";
+    else if (clipSeconds < SEQ.MIN_CLIP_S) reason = "raise_too_short_seconds";
+    else if (isIgnored(finalTop.label)) reason = "ignored_label";
+    else if (finalTop.conf < floor) reason = "below_floor";
+    else if (finalTop.ratio < SEQ.COMMIT_RATIO_MIN) reason = "ambiguous_top2";
+    this.onEvent({
+      type: "clip_result",
+      owner: owner || "SIGN",
+      frames: activeFrames,
+      seconds: Math.round(clipSeconds * 100) / 100,
+      top: finalTop,
+      accepted: Boolean(winner),
+      reason,
+    });
 
     if (winner) {
       this.committed.push(winner.label);
@@ -589,34 +627,14 @@ export class OnDeviceRecognizer {
   }
 
   /**
-   * Choose one gloss for a finished clip, or null (= ignore it).
-   * Highest confidence wins, but only among labels that are not "unknown",
-   * were seen in >= MIN_VOTES unambiguous windows (top1 clearly ahead of top2), and were not
-   * produced during the first few frames (the hand-raise motion).
+   * Accept or ignore the whole-clip prediction. Highest-confidence class wins
+   * (top-1); "unknown"-style labels are ignored; no minimum confidence
+   * (floor is 0); only a clearly ambiguous top1~top2 tie is rejected.
    */
-  _pickGloss(preds, floor) {
-    const usable = preds.filter((p) => p.n >= SEQ.MIN_COMMIT_FRAMES);
-    if (!usable.length) return null;
-
-    const unknownShare = usable.filter((p) => isIgnored(p.label)).length / usable.length;
-    if (unknownShare > SEQ.UNKNOWN_MAJORITY) return null;
-
-    const groups = new Map();
-    for (const p of usable) {
-      if (isIgnored(p.label)) continue;
-      if (p.conf < floor || p.ratio < SEQ.COMMIT_RATIO_MIN) continue;
-      const g = groups.get(p.label) || { label: p.label, votes: 0, best: 0 };
-      g.votes += 1;
-      if (p.conf > g.best) g.best = p.conf;
-      groups.set(p.label, g);
-    }
-
-    let winner = null;
-    for (const g of groups.values()) {
-      if (g.votes < SEQ.MIN_VOTES) continue;
-      if (!winner || g.best > winner.best) winner = g;
-    }
-    return winner ? { label: winner.label, conf: winner.best } : null;
+  _pickGloss(top, floor) {
+    if (!top || isIgnored(top.label)) return null;
+    if (top.conf < floor || top.ratio < SEQ.COMMIT_RATIO_MIN) return null;
+    return { label: top.label, conf: top.conf };
   }
 
   _pushClipRow(row) {
@@ -625,10 +643,12 @@ export class OnDeviceRecognizer {
     if (handsPresent(row)) this.active += 1;
   }
 
+  /** Whole clip so far, like demo.py: every frame from raise to now, resampled
+   * to FIXED_LEN inside infer(). Do NOT truncate to the last N frames: the model
+   * was trained on complete signs time-normalised to 64 frames. */
   _activeClip() {
-    const frames = this.buffer.filter(handsPresent);
-    if (frames.length < SEQ.MIN_ACTIVE_FRAMES) return null;
-    return frames.slice(-SEQ.FIXED_LEN);
+    if (this.active < SEQ.MIN_ACTIVE_FRAMES) return null;
+    return this.buffer.slice();
   }
 
   _emitState() {
