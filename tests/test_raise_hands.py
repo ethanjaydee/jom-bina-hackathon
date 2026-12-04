@@ -53,9 +53,20 @@ def predictor(monkeypatch):
 def predict_frame(predictor, result, now):
     with predictor.lock:
         predictor.raise_gate.update(result, now)
-        if not predictor.raise_gate.can_register:
-            predictor.hold.hands_left()
-    return predictor._infer_and_apply(np.zeros((2, 258), dtype=np.float32), now)
+    # simulate the recognizer update step the feed loop performs, then the
+    # clip classification application (top-1 fixed at ("WORD", 0.99))
+    mode = "BIM"
+    with STATE.lock:
+        mode = STATE.mode
+    raised = predictor.raise_gate.can_register
+    clip, done = predictor._recognizer(mode).update(
+        np.zeros(258, dtype=np.float32), raised, now)
+    if clip is not None:
+        return predictor._infer_and_apply(clip, now, done)
+    if done is not None:
+        with predictor.lock:
+            return predictor._sequence_status(now, done)
+    return None
 
 
 @pytest.mark.parametrize("mode", ["BIM", "ASL"])
@@ -65,22 +76,24 @@ def test_torso_level_hands_register_once_then_rearm_after_hands_leave_zone(
         STATE.mode = mode
     torso_level = signing_result(left_y=0.65, right_y=0.66)
     assert torso_level.pose_landmarks[15].y > torso_level.pose_landmarks[11].y
-    for now in (1.0, 1.1, 1.2, 1.26):
-        predict_frame(predictor, torso_level, now)
-    assert predictor.committed == ["WORD"]
-    assert predictor.raise_gate.state == "registered"
-
-    for now in (1.4, 1.8):
-        predict_frame(predictor, torso_level, now)
-    assert predictor.committed == ["WORD"]
-
     hands_away = signing_result(left_y=0.95, right_y=0.95)
-    for now in (2.0, 2.16):
-        predict_frame(predictor, hands_away, now)
-    assert predictor.raise_gate.state == "ready"
 
-    for now in (2.2, 2.3, 2.4, 2.46):
-        predict_frame(predictor, torso_level, now)
+    def sign_episode(t0):
+        """2 s of signing then hands leave the zone: the shared recognizer
+        opens a clip (3 raised frames), closes it (10 not-raised frames),
+        and the finished clip commits exactly ONE word for the episode."""
+        for i in range(40):                  # 2 s at 20 fps, hands in zone
+            predict_frame(predictor, torso_level, t0 + i * 0.05)
+        for i in range(12):                  # closure: hands below the zone
+            predict_frame(predictor, hands_away, t0 + 2.0 + i * 0.05)
+
+    sign_episode(1.0)
+    assert predictor.committed == ["WORD"]
+    assert predictor.raise_gate.state == "registered" or \
+        predictor.raise_gate.state == "ready"    # (gate rearms 0.15 s after
+    # the hands leave; the exact state depends on the closing frame timing)
+
+    sign_episode(3.0)
     assert predictor.committed == ["WORD", "WORD"]
 
 

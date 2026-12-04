@@ -54,6 +54,7 @@ from demo import (GLOSS_FAST_CONF, GLOSS_HOLD_FAST_SECONDS,  # noqa: F401
                   TASK_MODEL, GlossHoldTracker, RaiseHandsGate, SignSegmenter,
                   SentenceBuilder, classify, draw_overlay, extract,
                   hands_raised, mp_draw, mp_hand_conn)
+from recognizer import GestureRecognizer, classify as shared_classify
 from train import SignNet, normalize as normalize_258, resample
 from train_asl import ASLDataset  # noqa: F401  (kept importable for tests)
 from train_spell import SpellMLP
@@ -494,40 +495,40 @@ class SpellTracker:
 # the training distribution of out/best.pt / asl_best.pt / spell_best.pt
 # 100% - the browser no longer runs any MediaPipe code at all.
 class FramePredictor:
-    """JPEG frame -> Python Holistic landmarks -> 258-keypoint sliding buffer
-    -> SignNet / ASL / Spell inference.
+    """JPEG frame -> Python Holistic landmarks -> 258-keypoint extraction ->
+    the SHARED GestureRecognizer (demo.py's whole-clip segmentation +
+    SentenceBuilder strategy, recognizer.py) -> SignNet / ASL / Spell
+    inference.
 
     Thread safety: one global instance behind a lock (FastAPI serves the
     endpoint on the main/event-loop thread, but tests may call feed()
     directly from other threads).
 
-    Sequence buffers (per mode):
-      * BIM / ASL: a 30-frame sliding window; the hand-present span is
-        resampled to the model's fixed length (inference every frame once 6 hand-active
-        frames are buffered, wall-clock hold gate with 3-run agreement
-        before a gloss commits, 1.6s hands-away pause ends the sentence).
+    Per mode:
+      * BIM / ASL: demo.py's exact SignSegmenter clip logic (START_FRAMES
+        raised frames open a clip, END_FRAMES not-raised frames close it;
+        the finished clip is classified ONCE, top-3 candidates). The
+        RaiseHandsGate is a LAYER ON TOP: a clip only commits when the
+        signing-zone gate is in its can_register window when the clip's
+        classification lands.
       * Spell: demo.py's exact normalize_hand63() (wrist-relative,
-        palm-scaled) is applied to the Holistic hand landmarks and fed to the
-        dwell/commit SpellTracker.
+        palm-scaled) is applied to the Holistic hand landmarks and fed to
+        the dwell/commit SpellTracker.
     """
 
-    MIN_ACTIVE_FRAMES = 6      # hand frames before first inference (~0.1s at
-                               # 60 FPS: the reading appears mid-sign, not
-                               # after it)
-    INFER_EVERY = 1            # run the model on EVERY incoming frame - the
-                               # fast 256x192 path + 1-slot worker keep the
-                               # per-frame cost far below one frame interval,
-                               # so the live reading tracks the hands at full
-                               # streaming rate
-    BUFFER_MAXLEN = 120        # ~2s at 60 FPS; the active span decides length
+    MIN_ACTIVE_FRAMES = 6      # legacy constant, kept for API compat: the
+                               # shared recognizer's clip logic decides when
+                               # inference runs (a finished clip)
+    INFER_EVERY = 1            # legacy constant, kept for API compat
+    BUFFER_MAXLEN = 120        # legacy constant, kept for API compat: the
+                               # shared recognizer owns the window length
     FIXED_LEN = 30             # (30,258) resample target (ASL contract;
                                # classify() resamples BIM to 64 internally)
-    CONSISTENT_NEEDED = 2      # legacy constant, kept for API compat: the
-                               # wall-clock hold gate (GlossHoldTracker) is
-                               # what commits a word now
-    GLOSS_HOLD_S = GLOSS_HOLD_SECONDS        # 0.35s stable hold to register
-    GLOSS_HOLD_GRACE_S = GLOSS_HOLD_GRACE_SECONDS  # 0.1s flicker tolerance
-    PAUSE_S = 1.6              # hands-away pause that ends the sentence
+    CONSISTENT_NEEDED = 2      # legacy constant, kept for API compat
+    GLOSS_HOLD_S = GLOSS_HOLD_SECONDS        # legacy re-export
+    GLOSS_HOLD_GRACE_S = GLOSS_HOLD_GRACE_SECONDS  # legacy re-export
+    PAUSE_S = 1.6              # legacy constant, kept for API compat: the
+                               # shared recognizer uses SENTENCE_PAUSE (3.0)
 
     def __init__(self, worker):
         self.worker = worker
@@ -548,16 +549,41 @@ class FramePredictor:
 
     def reset_buffers(self):
         """Empty every sequence buffer (camera restart / mode switch)."""
-        self.buffer = deque(maxlen=self.BUFFER_MAXLEN)
+        # the SHARED recognizer: the exact demo.py state machine (one per
+        # mode so a mode switch never leaks a half-open clip). conf_min is
+        # resolved lazily per classification (ASL and BIM thresholds differ).
+        self.bim_recognizer = GestureRecognizer(conf_min=None, use_time=True)
+        self.asl_recognizer = GestureRecognizer(conf_min=None, use_time=True)
+        self.client_clock_offset = None    # wall time - client ms (anchor)
+        self.buffer = deque(maxlen=self.BUFFER_MAXLEN)   # compat surface
         self.active = 0        # frames with a visible hand, since last reset
         self.frame_count = 0   # frames since the last inference
         self.last_top = None   # (sign, conf) of the last model output
-        self.hold = GlossHoldTracker()   # wall-clock gloss hold gate
+        self.hold = GlossHoldTracker()   # compat surface (tests read it)
         self.raise_gate = RaiseHandsGate()
         self.committed = []    # words committed to the current sentence
         self.last_hands_at = None   # wall time of the last hand-present frame
         self.spell = SpellTracker()
         self._pending_done = None   # sentence finished by _buffer_frame
+
+    def _recognizer(self, mode):
+        return self.asl_recognizer if mode == "ASL" else self.bim_recognizer
+
+    def _sequence_now(self, client_ms, wall_now):
+        """Client capture timestamp -> the recognizer's sequence clock.
+
+        The first client-timestamped frame anchors offset = wall_now -
+        client_ms; later frames map through the SAME offset, so the
+        recognizer sees the client's own inter-frame deltas (network jitter
+        and drops included - exactly what the hands actually did and when).
+        Frames without a timestamp (HTTP path, pre-protocol clients) use
+        wall time directly."""
+        if client_ms is None:
+            return wall_now
+        with self.lock:
+            if self.client_clock_offset is None:
+                self.client_clock_offset = wall_now - client_ms / 1000.0
+            return self.client_clock_offset + client_ms / 1000.0
 
     def _close_landmarker(self):
         """Tear down the Holistic graph (dimension change / dead graph)."""
@@ -640,23 +666,6 @@ class FramePredictor:
         rh = kp[195:258]
         return bool(np.abs(lh).sum() > 1e-6 or np.abs(rh).sum() > 1e-6)
 
-    def _active_clip(self):
-        """The contiguous hand-present span of the buffer, as (T,258)
-        float32. Frames without hands are dropped so resting frames never
-        dilute the sign motion, matching SignSegmenter's trim behavior.
-        The span is copied into the pre-allocated self.ring (top rows, a
-        fixed (30, 258) buffer) so the PyTorch tensor is built from a
-        stable allocation with zero per-frame churn."""
-        frames = [f for f in self.buffer if self._hands_present(f)]
-        n = len(frames)
-        if n < 2:
-            return None
-        if n > self.FIXED_LEN:
-            frames = frames[-self.FIXED_LEN:]   # newest FIXED_LEN frames
-            n = self.FIXED_LEN
-        self.ring[:n] = frames
-        return self.ring[:n]
-
     def _mode(self):
         with STATE.lock:
             return STATE.mode
@@ -676,9 +685,17 @@ class FramePredictor:
             return {"ok": False, "error": "undecodable JPEG"}
         return self.feed_frame(frame, now=now)
 
-    def feed_frame(self, frame, now=None, record_profile_completion=True):
+    def feed_frame(self, frame, now=None, client_ms=None,
+                   record_profile_completion=True):
         """One decoded BGR frame (the StreamPredictor worker calls this with
         the 256x192 downscaled frame; HTTP feeders go through feed()).
+
+        client_ms: the frame's client capture timestamp (monotonic ms). The
+        recognizer's sequence logic runs on a client-clock basis: the first
+        client-timestamped frame anchors the offset, and subsequent frames
+        use the client's own deltas, so network jitter/drops never distort
+        sign timing. Wall-clock `now` remains the fallback (HTTP path, and
+        all state that is not sequence timing).
 
         Lock discipline: self.lock is held ONLY around MediaPipe detection
         and buffer mutation. The PyTorch funnel (_infer_on_main) blocks on
@@ -688,6 +705,7 @@ class FramePredictor:
         (serialized between feeders by self.infer_lock, which the event
         loop never takes)."""
         now = time.time() if now is None else now
+        seq_now = self._sequence_now(client_ms, now)
         try:
             with self.lock:
                 t_hol = profiling.start("holistic")
@@ -698,7 +716,6 @@ class FramePredictor:
                     # the next frame gets a fresh graph
                     if self._mode() != "SPELL":
                         self.raise_gate.update(None, now)
-                        self.hold.hands_left()
                     return {"ok": True, "transient": True,
                             "raw_top_sign": self.last_top[0] if self.last_top else None,
                             "raw_confidence": self.last_top[1] if self.last_top else 0.0,
@@ -720,34 +737,39 @@ class FramePredictor:
                     spell_vec = normalize_hand63(lms) if lms else None
                     is_spell = True
                     clip = None
+                    sentence_done = None
                 else:
                     self.raise_gate.update(res, now)
-                    if not self.raise_gate.can_register:
-                        self.hold.hands_left()
                     is_spell = False
                     spell_vec = None
                     t_feature = profiling.start("feature_build")
                     kp = extract(res)
                     profiling.stop(t_feature)
                     t_buffer = profiling.start("sequence_buffer")
+                    # THE SHARED RECOGNIZER (demo.py's exact segmentation),
+                    # with the raise gate as a LAYER ON TOP: the segmenter's
+                    # "hands raised" input is the gate's can_register (hands
+                    # in the signing zone and not yet registered), so one
+                    # clip = one signing-zone hand presence, and the clip
+                    # closes END_FRAMES after the hands leave the zone.
+                    # seq_now (client-clock based) makes the frame-count
+                    # thresholds time-based: 30-50% dropped frames no longer
+                    # distort the segmentation timing.
+                    raised = self.raise_gate.can_register
+                    clip, sentence_done = self._recognizer(mode).update(
+                        kp, raised, seq_now)
                     self._buffer_frame(kp, now)
                     profiling.stop(t_buffer)
-                    infer = (self.frame_count >= self.INFER_EVERY and
-                             self.active >= self.MIN_ACTIVE_FRAMES)
-                    clip = None
-                    if infer:
-                        self.frame_count = 0
-                        clip = self._active_clip()
 
             # ---- torch inference: MAIN thread only, never under self.lock --
             if is_spell:
                 result = self._spell_from_vector(spell_vec, now)
             elif clip is not None:
                 with self.infer_lock:
-                    result = self._infer_and_apply(clip, now)
+                    result = self._infer_and_apply(clip, now, sentence_done)
             else:
                 with self.lock:
-                    result = self._sequence_status(now)
+                    result = self._sequence_status(now, sentence_done)
 
             # (the no-inference paths land here unchanged)
 
@@ -763,8 +785,10 @@ class FramePredictor:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
     def _buffer_frame(self, kp, now):
-        """BIM / ASL buffer step (under self.lock): push the 258-float vector
-        into the sliding window and advance the end-of-sign pause clock."""
+        """BIM / ASL legacy buffer bookkeeping (under self.lock): the shared
+        GestureRecognizer owns the actual sequence logic; this only keeps
+        the compat surface (buffer/active/last_hands_at) that tests and
+        stats read."""
         kp = np.asarray(kp, dtype=np.float32).ravel()
         hands = self._hands_present(kp)
         self.buffer.append(kp)
@@ -772,25 +796,6 @@ class FramePredictor:
             self.active += 1
             self.last_hands_at = now
         self.frame_count += 1
-
-        # hands leaving the frame releases the active hold immediately (a
-        # new sign needs its own full GLOSS_HOLD_S hold; the tracker's
-        # cooldown still guards duplicates)
-        if not hands:
-            self.hold.hands_left()
-
-        # end-of-sign pause: advances ONLY while hands are away - a large dt
-        # between two frames (network jitter) must never end a sentence
-        if self.committed and not hands and self.last_hands_at is not None \
-                and now - self.last_hands_at >= self.PAUSE_S:
-            done = list(self.committed)
-            self.committed = []
-            self.buffer.clear()
-            self.active = 0
-            self.frame_count = 0
-            self.last_hands_at = None
-            self.hold.reset()
-            self._pending_done = done
 
     def _spell_from_vector(self, vec, now):
         """Spell path for a pre-extracted (63,) vector (None = no hand in
@@ -835,12 +840,12 @@ class FramePredictor:
                 "gating_state": self.raise_gate.state,
             }
 
-    def _infer_and_apply(self, clip, now):
+    def _infer_and_apply(self, clip, now, sentence_done=None):
         """Sequence inference result application (under infer_lock, NEVER
         under self.lock across the torch funnel): run BIM/ASL classification
-        on the main thread, then apply the wall-clock hold gate
-        (GlossHoldTracker) under self.lock - a gloss commits only after
-        being the stable top-1 (conf >= conf_min) for GLOSS_HOLD_S."""
+        on the main thread (ONE inference per finished clip - demo.py's
+        per-clip classify), then apply the raise gate + conf_min and append
+        the word to the sentence, exactly as demo.py's main loop does."""
         mode = self._mode()
         worker = self.worker
 
@@ -860,26 +865,37 @@ class FramePredictor:
             profiling.stop(t_sign)
         if top is None:                    # funnel skipped: degrade, never crash
             with self.lock:
-                return self._sequence_status(now)
+                self._recognizer(mode).clip_classified(False)
+                return self._sequence_status(now, sentence_done)
         sign, conf = top[0]
         with self.lock:
             self.last_top = (sign, round(float(conf), 4))
-            conf_min = (worker.asl_conf_min if mode == "ASL"
-                        and worker.asl_model is not None else worker.bim_conf_min)
-            if not self.raise_gate.can_register:
-                self.hold.hands_left()
-                return self._sequence_status(now)
             t_gloss = profiling.start("gloss_logic")
-            registered = self.hold.update(sign, float(conf), conf_min, now)
-            if registered and self.raise_gate.register():
-                self.committed.append(registered)
-            result = self._sequence_status(now)
+            rec = self._recognizer(mode)
+            rec.conf_min = (worker.asl_conf_min if mode == "ASL"
+                            and worker.asl_model is not None
+                            else worker.bim_conf_min)
+            # the raise gate is a LAYER ON TOP of the shared recognizer:
+            # the clip's signing episode (not this frame's instantaneous
+            # gate state - the clip closes END_FRAMES after hands leave)
+            # decides whether this is the episode's one commit
+            committed = False
+            if rec.episode_can_commit() and rec.commit(top, now):
+                committed = True
+                self.raise_gate.register()
+            rec.clip_classified(committed)
+            # self.committed mirrors the recognizer's live sentence (the
+            # SentenceBuilder owns the words; conf_min was applied above)
+            self.committed = rec.glosses
+            if sentence_done is not None:
+                sentence_done = list(sentence_done)
+            result = self._sequence_status(now, sentence_done)
             profiling.stop(t_gloss)
             return result
 
-    def _sequence_status(self, now):
+    def _sequence_status(self, now, sentence_done=None):
         """Status dict for the sequence modes (under self.lock)."""
-        done = getattr(self, "_pending_done", None)
+        done = getattr(self, "_pending_done", None) or sentence_done
         self._pending_done = None
         return {
             "raw_top_sign": self.last_top[0] if self.last_top else None,
@@ -971,6 +987,7 @@ class StreamPredictor:
         self.lock = threading.Lock()      # guards slot + wake + counters
         self.wake = threading.Event()     # set when a new frame lands
         self.slot = None                  # 1-slot latest-frame buffer
+        self.slot_client_ms = None        # client capture timestamp of slot
         self.slot_enqueued_at = None
         self.dropped = 0                  # frames overwritten before use
         self.processed = 0                # frames fully processed
@@ -1016,10 +1033,11 @@ class StreamPredictor:
 
     # -- frame intake (called from the event-loop thread) --------------------
 
-    def submit(self, jpeg_bytes):
-        """Push one binary JPEG into the 1-slot buffer; a newer frame
-        overwrites any unread one (latest-frame-wins). Returns the number
-        of frames dropped so far (monotonic counter for tests/telemetry)."""
+    def submit(self, jpeg_bytes, client_ms=None):
+        """Push one binary JPEG (with its optional client capture timestamp,
+        monotonic ms) into the 1-slot buffer; a newer frame overwrites any
+        unread one (latest-frame-wins). Returns the number of frames
+        dropped so far (monotonic counter for tests/telemetry)."""
         with self.lock:
             if self._closed:
                 return self.dropped
@@ -1027,6 +1045,7 @@ class StreamPredictor:
                 self.dropped += 1          # unread slot: stale, overwrite
                 profiling.increment("frames_dropped_latest_wins")
             self.slot = jpeg_bytes
+            self.slot_client_ms = client_ms
             self.slot_enqueued_at = time.perf_counter()
             self.wake.set()
         return self.dropped
@@ -1082,14 +1101,17 @@ class StreamPredictor:
                 if self._closed:
                     return
                 frame_bytes = self.slot
+                client_ms = self.slot_client_ms
                 enqueued_at = self.slot_enqueued_at
                 self.slot = None
+                self.slot_client_ms = None
                 self.slot_enqueued_at = None
             self.wake.clear()
             if frame_bytes is None:
                 continue
             try:
-                response = self._process_frame(frame_bytes, enqueued_at)
+                response = self._process_frame(frame_bytes, enqueued_at,
+                                               client_ms=client_ms)
             except Exception as e:
                 print(f"stream predictor: frame failed "
                       f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
@@ -1103,12 +1125,19 @@ class StreamPredictor:
     # -- per-frame pipeline ---------------------------------------------------
 
     def _decode(self, jpeg_bytes):
-        """JPEG bytes -> (256x192 BGR, native (h,w)), zero-copy when the
-        client already sent the 256x192 inference size (the /demo capture
-        canvas): imdecode's fresh array is used directly, skipping the
-        resize copy entirely. FramePredictor._detect rebuilds the VIDEO-mode
-        landmarker when dimensions change, so the shared landmarker stays
-        dimension-stable at 256x192 after the first frame."""
+        """JPEG bytes -> (aspect-preserving downscaled BGR, native (h,w)).
+
+        The fast path (the /demo capture canvas, 256x192 from a 4:3 camera)
+        skips the resize entirely when the frame is already within the
+        STREAM_INFER bounds. Any other input is scaled to FIT the
+        (256, 192)-width / (256, 256)-height box while PRESERVING ITS ASPECT
+        RATIO: a squeezed frame measurably degrades landmark detection
+        (65% -> 35% top-1 on the 20-clip ASL reference set - the training
+        data is undistorted webcam video), so non-4:3 sources (square test
+        clips, 16:9 cameras) must never be stretched to 256x192.
+        FramePredictor._detect rebuilds the VIDEO-mode landmarker when
+        dimensions change, so a mixed-size stream stays dimension-stable
+        after each rebuild."""
         t_dec = profiling.start("request_jpeg_decode")
         frame = cv2.imdecode(np.frombuffer(jpeg_bytes, np.uint8),
                              cv2.IMREAD_COLOR)
@@ -1119,15 +1148,23 @@ class StreamPredictor:
         h, w = frame.shape[:2]
         if (w, h) == STREAM_INFER_SIZE:
             return frame, native             # already the inference size
+        if w <= STREAM_INFER_W and h <= max(STREAM_INFER_H, STREAM_INFER_W):
+            return frame, native             # small enough: undistorted passthrough
         t_rs = profiling.start("resize_preprocess")
-        small = cv2.resize(frame, STREAM_INFER_SIZE, interpolation=cv2.INTER_LINEAR)
+        scale = min(STREAM_INFER_W / w, max(STREAM_INFER_H, STREAM_INFER_W) / h)
+        small = cv2.resize(frame, (int(w * scale), int(h * scale)),
+                           interpolation=cv2.INTER_LINEAR)
         profiling.stop(t_rs)
         return small, native
 
-    def _process_frame(self, jpeg_bytes, enqueued_at=None):
+    def _process_frame(self, jpeg_bytes, enqueued_at=None, client_ms=None):
         """One frame end-to-end. Runs entirely on the worker thread except
         PyTorch (main-thread funnel). Returns the compact JSON payload, or
         None for undecodable frames (self-heals: the WS loop keeps sending).
+
+        client_ms: the frame's CLIENT capture timestamp (monotonic ms from
+        the browser), used as the recognizer's sequence clock so dropped or
+        jittered frames never distort the sign segmentation timing.
         """
         with profiling.frame_scope():
             if enqueued_at is not None:
@@ -1151,7 +1188,8 @@ class StreamPredictor:
             # FramePredictor's lock discipline. fp.lock serializes WS and HTTP
             # feeders around detection/buffering.
             response = self.fp.feed_frame(
-                small, now=time.time(), record_profile_completion=False)
+                small, now=time.time(), client_ms=client_ms,
+                record_profile_completion=False)
 
             # Compact the landmark payload for the wire: 3-decimal rounded 2D
             # normalized points, face landmarks omitted entirely.
@@ -1655,8 +1693,10 @@ class CameraWorker:
         model, classes = self.model, self.classes
         asl_model, asl_classes = self.asl_model, self.asl_classes
         spell_model, spell_letters = self.spell_model, self.spell_letters
-        seg = SignSegmenter()          # clears the 30-frame sliding buffer
-        builder = SentenceBuilder()    # no leftover glosses/timeouts
+        # the SHARED recognizer (demo.py's exact state machine): local-webcam
+        # and browser-stream sessions run the same recognition logic
+        recognizer = GestureRecognizer(conf_min=None)
+        seg, builder = recognizer.seg, recognizer.builder
         spell = SpellTracker()         # fingerspelling dwell/commit state
         ts_ms = 0                       # restart the VIDEO-mode clock
         # local mode: a dedicated reader thread pays the camera's blocking
@@ -1773,28 +1813,27 @@ class CameraWorker:
                 kp = extract(res)
                 profiling.stop(t_feature)
                 t_segment = profiling.start("segment_logic")
-                clip = seg.update(kp, raised)
+                clip, done = recognizer.update(kp, raised, now)
                 profiling.stop(t_segment)
                 if clip is not None:
                     t_sign = profiling.start("signnet_inference")
                     if mode == "ASL" and asl_model is not None:
                         top = _classify_asl_on_main(asl_model, clip, asl_classes)
-                        word, conf = top[0]
                         conf_min = self.asl_conf_min
                     else:
                         top = _classify_on_main(model, clip, classes)
-                        word, conf = top[0]
                         conf_min = self.bim_conf_min
                     profiling.stop(t_sign)
+                    word, conf = top[0]
                     with STATE.lock:
                         STATE.current_sign = (word, round(float(conf), 4))
-                t_gloss = profiling.start("gloss_logic")
-                if clip is not None and conf >= conf_min:
-                    builder.add(top, now)
+                    t_gloss = profiling.start("gloss_logic")
+                    recognizer.conf_min = conf_min
+                    recognizer.commit(top, now)
                     with STATE.lock:
-                        STATE.glosses = [c[0][0] for c in builder.signs]
-                done = builder.check(now, raised or seg.recording)
-                profiling.stop(t_gloss)
+                        STATE.glosses = [c[0][0] for c in recognizer.builder.signs]
+                    profiling.stop(t_gloss)
+                t_gloss2 = profiling.start("gloss_logic")
                 if done:
                     words = [s[0][0] for s in done]
                     lang = "asl" if (mode == "ASL" and asl_model is not None) else "bim"
@@ -1802,6 +1841,7 @@ class CameraWorker:
                                      kwargs={"source_lang": lang}, daemon=True).start()
                     with STATE.lock:   # sentence finished: reset the gloss strip
                         STATE.glosses = []
+                profiling.stop(t_gloss2)
 
                 # annotate + encode for the MJPEG stream - EVERY frame is
                 # published (hands or not), so the feed never stalls while
@@ -2390,7 +2430,18 @@ async def ws_stream(ws: WebSocket):
                         "ok": False, "error": "models not available"}))
                     continue
                 done_before = predictor.stats()["processed"]
-                predictor.submit(data)
+                # binary frame protocol: [u32 client_ms LE][JPEG bytes].
+                # The client timestamp is the frame's CAPTURE time on the
+                # browser's monotonic clock; frames without the header
+                # (pre-protocol clients, tests) fall back to server wall
+                # time. A packet under 4 bytes cannot carry a header.
+                client_ms = None
+                if len(data) >= 4:
+                    maybe_jpeg = data[4:]
+                    if maybe_jpeg[:2] == b"\xff\xd8":      # SOI after header
+                        client_ms = int.from_bytes(data[:4], "little")
+                        data = maybe_jpeg
+                predictor.submit(data, client_ms=client_ms)
                 profiling.record(
                     "frame_receive_submit_ms",
                     (time.perf_counter() - received_at) * 1000.0,
