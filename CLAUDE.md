@@ -47,6 +47,9 @@ Railway image.
   setup can crash when torch inference runs on a worker thread.
 - `ISYARATKU_FRAME_SOURCE=browser` selects browser-supplied frames for cloud
   deployment. Unset or `local` retains the server's local-webcam behavior.
+- Railway production uses `PORT=8080` and a matching domain target port. The
+  container binds to `$PORT` and defaults to 8000 locally; keep those Railway
+  settings aligned.
 - Do not modify the trained model weights, label files, dataset, voice clips,
   root task files, virtual environment, or `.env` as part of routine
   frontend/server changes.

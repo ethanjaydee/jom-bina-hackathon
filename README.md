@@ -225,7 +225,8 @@ required.
   `railway variable set KEY=value`** — when setting from a Windows CRLF
   `.env` via bash, strip the trailing `\r` or the API key will fail
   authentication with a 404.
-- Domain target port must be 8000: `railway domain update <domain> --port 8000`.
+- The Railway domain target port must match the service `PORT` (currently
+  8080). The app listens on `$PORT` and defaults to 8000 locally.
 - Redeploy after changes: `railway up` (builds the Dockerfile in the cloud).
 
 ## Demo tuning
