@@ -319,3 +319,14 @@ The translated sentence remains in state for display/replay until another
 successful translation or an explicit Clear action. Tests cover success,
 offline fallback, empty failure, and glosses arriving during an in-flight
 request.
+
+**Production deployment:** commits `a80931cf` and `8e8c32b2` were pushed to
+`main`. The first `railway up` deployment (`88809b48-4f7d-4a65-8763-010c42228d36`)
+started on port 8080, but its first live `GET /` returned 502. It was rolled
+back to the prior successful image; Railway restored that image as deployment
+`198f21c4-034a-4ce9-ac07-bb48f4d87073`. After startup logs showed no
+application error, a retry deployed as
+`37a34f13-d377-4669-9e78-1dc69d94ffe7`. The retry is online: live `GET /`,
+`/api/state` (`gating_state=ready`), and `/api/source` (`source=browser`) return
+200, and the lazy-loaded demo bundle contains both hint states. The existing
+domain remains active on target port 8080.
