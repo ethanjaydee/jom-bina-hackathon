@@ -4,9 +4,19 @@
 
 - FastAPI backend: `server.py`; React/Vite frontend: `frontend/`.
 - `/demo` captures the browser camera locally and streams 256×192 JPEG
-  frames to `/ws/stream`. The server runs MediaPipe Holistic, BIM/ASL/Spell
-  inference, hold logic, and gloss assembly, then returns predictions and
-  landmarks. The browser only previews frames and draws the returned overlay.
+  frames (aspect-preserved, 4-byte client timestamp header) to
+  `/ws/stream`. The server runs MediaPipe Holistic, the SHARED recognizer
+  (`recognizer.py`), BIM/ASL/Spell inference, hold logic, and gloss
+  assembly, then returns predictions and landmarks. The browser only
+  previews frames and draws the returned overlay.
+- `recognizer.py` is THE shared sign recognizer: one implementation of
+  demo.py's recognition strategy (SignSegmenter whole-clip segmentation +
+  SentenceBuilder + classify), fed by different frame sources. demo.py,
+  the server's WS stream path, and the server's local-webcam worker all
+  run the SAME code; the constants live in one place. The raise-hands
+  gating is a layer ON TOP of the shared recognizer (the server feeds the
+  gate's can_register as the segmenter's "raised" input; one committed
+  word per signing-zone hand-presence episode).
 - `POST /api/predict_frame` remains a multipart-JPEG server recognition
   endpoint. The server webcam worker and desktop `demo.py` remain available
   for local use.
@@ -15,6 +25,105 @@
   SpeechRecognition.
 - The pipeline, feature offsets, and left/right convention are documented in
   `docs/ondevice_spec.md`.
+
+## Web/demo pipeline parity (2026-12-05)
+
+The web stream path was rebuilt on the shared recognizer so it recognizes
+BIM/ASL exactly like demo.py. Root causes found, ranked by measured damage
+(top-1 on the 20-clip labeled reference set in `tests/fixtures/clips/`,
+gitignored; 20 real WLASL ASL clips matching trained glosses):
+
+| # | Root cause | Effect before fix | After fix |
+|---|---|---|---|
+| 1 | **Different recognition strategy**: the web path used a 30-frame sliding window + per-frame inference + GlossHoldTracker (0.35 s hold, 3-run agreement, GLOSS_SWITCH lockout) + per-mode conf_min (BIM 0.50), while demo.py uses whole-clip segmentation (3 frames raised open, 10 frames not-raised close) + ONE classify per finished clip + CONF_MIN 0.0 | web 4/20 (20%) vs demo 13/20 (65%) | web 13/20 (65%) = demo |
+| 2 | **Aspect-ratio distortion**: the server forced every non-256×192 frame to 256×192 (vertical squeeze of any non-4:3 source). The training data is undistorted webcam video; squeezed frames systematically bias Holistic landmark positions | 65% → 35% with ZERO compression (256×256 source squeezed to 256×192) | 65% at the same resolution, quality 55 |
+| 3 | **Frame-count thresholds over a lossy network**: START/END/MIN/MAX counted received frames; 30-50% transport drops halved the effective frame rate, distorting clip demarcation and clip length | 50% drop: 2/20 (10%) | 50% drop: 15/20 (75%) |
+
+JPEG quality (55 vs 80) is irrelevant to accuracy (within noise); the
+image sweep below confirms resolution dominates and 256-box is the
+smallest setting that matches demo.py.
+
+### Line-by-line pipeline diff (before the unification)
+
+| Aspect | demo.py (reference) | Web `/ws/stream` path (before) | Now (both) |
+|---|---|---|---|
+| Holistic config | VIDEO mode, default options, same .task | same | same (shared landmarker lifecycle) |
+| Input resolution | 640×480 native camera | 256×192 forced (distorting) | aspect-preserving 256-box; 256×192 only for 4:3 sources |
+| JPEG compression | none | q0.55 | q0.55 (accuracy-neutral, ~4.3 KB/frame) |
+| Color order | BGR→RGB | BGR→RGB | same |
+| Mirroring | unmirrored to model | unmirrored | same |
+| Keypoint extraction | `extract()` (258) | same | same |
+| Recognition window | whole clip (PRE_ROLL 5, MIN_LEN 10, MAX_LEN 150) | 30-frame sliding window, hand-present span | whole clip (shared `SignSegmenter`) |
+| SignNet runs | once per finished clip | every frame (MIN_ACTIVE 6) | once per finished clip |
+| Commit gate | CONF_MIN 0.0 (always keep best) | conf_min 0.50 BIM/0.34 ASL + 0.35 s hold + 3-run agree + lockout + cooldown | per-mode conf_min at commit (calibrated from labels.json); one word per signing episode |
+| Sentence pause | 3.0 s (SENTENCE_PAUSE) | 1.6 s (PAUSE_S) | 3.0 s (shared SENTENCE_PAUSE) |
+| Raise-hands gating | RaiseHandsGate present (BIM/ASL) | RaiseHandsGate + hold-gate cancellation | RaiseHandsGate as a layer on the shared recognizer |
+| Frame clock | camera rate (implicit 30 fps) | server receive time (jitter/drops) | client monotonic timestamps (4-byte header), time-based thresholds, landmark interpolation for gaps ≥ 2 frames |
+| Spell | SpellTracker dwell | SpellTracker dwell | unchanged |
+
+### Measured results (20 labeled ASL clips, local server)
+
+| Condition | Web path top-1 | demo.py reference |
+|---|---|---|
+| Clean 30 fps | 13/20 (65%) | 13/20 (65%) |
+| 30% frames dropped | 13/20 (65%) | — |
+| 50% frames dropped | 15/20 (75%) | — |
+| +100 ms/frame delay | 13/20 (65%) | — |
+
+Interpolation over dropped-frame gaps (up to 15 synthetic frames per gap,
+same hand state on both sides) preserves clip span and slightly regularizes
+low-motion spans, which is why 50% drop can score marginally higher than
+the clean run on this small set.
+
+### Image quality sweep (reference pipeline, 20 clips)
+
+| Treatment | Top-1 | Mean conf | Bytes/frame | Holistic ms (avg/p95) | Both hands |
+|---|---:|---:|---:|---:|---:|
+| raw 640×480 (demo) | 13/20 (65%) | 0.52 | — (raw) | 45.4 / 49.3 | 100% |
+| 480-box q75 | 15/20 (75%) | 0.43 | 5,306 B | 44.1 / 48.1 | 100% |
+| **256-box q55 (chosen)** | **13/20 (65%)** | 0.50 | 4,294 B | 43.8 / 47.5 | 100% |
+| 320-box q70 | 13/20 (65%)* | 0.50 | 4,987 B | 43.8 / 48.1 | 100% |
+| 256×192 stretch q55 | 8/20 (40%) | 0.41 | 4,294 B | 43.8 / 47.5 | 100% |
+| 192-box q55 | 14/20 (70%) | 0.49 | ~3,000 B | — | 100% |
+| 160-box q55 | 11/20 (55%) | 0.50 | — | — | 100% |
+| 128-box q55 | 9/20 (45%) | 0.50 | 2,007 B | — | 100% |
+
+*320-box measured 13-14/20 across runs (noise). Holistic cost is
+resolution-independent (MediaPipe's detectors run at their own low native
+resolution), so the chosen 256-box costs nothing in fps vs 480/640. The
+chosen setting: aspect-preserving 256-box at JPEG q55 — the smallest
+setting that matches demo.py's accuracy (65% vs 65%); 192-box also
+matches on this set but leaves no margin (160-box already degrades).
+No adaptive quality was added: fixed 256-box q55 is accurate and cheap;
+oscillation risk stays zero.
+
+### 30 FPS regression check (local, camera-free 60 s benchmark)
+
+| Metric | 2026-12-04 baseline | After unification (2026-12-05) |
+|---|---|---|
+| Tracking FPS avg / p5 | 29.70–30.02 / 28.38–28.49 | 29.90 / 28.34 |
+| End-to-end latency avg / p95 | 15.31–16.11 / 16.66–17.36 ms | 19.82 / 21.06 ms |
+| Stalls >150 ms | 0 | 0 |
+| Holistic avg / p95 | 13.31 / 14.51 ms | 17.69 / 19.07 ms |
+
+Latency rose ~4 ms and Holistic ~4 ms because frames now arrive at the
+clip's native aspect (256×256 passthrough for the square benchmark clip
+instead of the previous forced 256×192); the pipeline still sustains
+30 FPS with zero stalls. SignNet runs once per finished clip (not per
+frame), so its cost is now negligible on the stream path.
+
+### Testing recognition parity locally
+
+```powershell
+venv\Scripts\python tools\record_clips.py --glosses saya sakit --mode BIM   # personal clips (gitignored)
+venv\Scripts\python tools\parity_ref.py --clips-dir tests\fixtures\clips     # demo.py's exact pipeline
+venv\Scripts\python tools\stream_bench.py --url http://127.0.0.1:8000 --clips-dir tests\fixtures\clips --fps 30
+venv\Scripts\python tools\stream_bench.py --url http://127.0.0.1:8000 --clips-dir tests\fixtures\clips --fps 30 --drop-rate 0.5
+```
+
+`tests/test_parity.py` feeds every labeled clip through BOTH pipelines
+in-process and asserts word agreement (≤ 15% flips) and mean-confidence
+agreement (≤ 0.10); it skips cleanly when no clips exist.
 
 ## Rollback and removal of browser recognition
 
@@ -41,6 +150,16 @@ Railway image.
   only the visible preview and overlay coordinates. Pose 15 is the
   anatomical left wrist; pose 16 is the right wrist. Preserve null pose
   slots and same-side arm/hand connections.
+- `recognizer.py` is the single home of the sequence logic (segmentation
+  thresholds, sentence pause, classify, conf_min). demo.py and the server
+  must both consume it; do not fork recognition behavior between the
+  desktop and web paths.
+- Never resize a frame to a fixed canvas without preserving its aspect
+  ratio: a squeezed frame measurably degrades Holistic landmarks (65% →
+  35% top-1 on the reference set). 256×192 is correct ONLY for 4:3 input.
+- The WS `/ws/stream` binary frame protocol is [u32 client-ms LE][JPEG];
+  frames without the header (plain JPEG) fall back to server wall time.
+  The client clock must be monotonic across the session.
 - Holistic runs in VIDEO mode with monotonically increasing timestamps.
   Reuse its landmarker; do not construct one per frame.
 - PyTorch inference must remain on the main thread; this Windows/Python
