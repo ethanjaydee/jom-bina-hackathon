@@ -254,6 +254,13 @@ export default function useBrowserCamera(active, onPrediction) {
         const captureStartedAt = performance.now();
         drawCtx.drawImage(v2, 0, 0, canvas2.width, canvas2.height);
         recordProfileStage("canvas_capture_ms", performance.now() - captureStartedAt);
+        // CLIENT TIMESTAMP: the monotonic ms when THIS camera frame was
+        // captured (rVFC presentationTime when available). The server
+        // builds its time-based sequence logic on this clock, so network
+        // jitter/drops cannot distort the sign segmentation timing.
+        const frameTimeMs = lastVideoFrameAt != null
+          ? lastVideoFrameAt
+          : sentAt;
         const encode = offscreen
           ? () => canvas2.convertToBlob({ type: "image/jpeg", quality: JPEG_QUALITY })
           : () => new Promise((resolve) =>
@@ -269,7 +276,13 @@ export default function useBrowserCamera(active, onPrediction) {
           blob.arrayBuffer().then((buf) => {
             recordProfileStage("upload_buffer_prepare_ms", performance.now() - uploadStartedAt);
             const sendStartedAt = performance.now();
-            ws.send(buf);
+            // binary frame format: 4-byte little-endian client timestamp
+            // (ms, monotonic) followed by the JPEG bytes
+            const payload = new Uint8Array(4 + buf.byteLength);
+            new DataView(payload.buffer).setUint32(0, Math.min(
+              Math.max(Math.round(frameTimeMs), 0), 0xFFFFFFFF), true);
+            payload.set(new Uint8Array(buf), 4);
+            ws.send(payload);
             recordProfileStage("websocket_send_call_ms", performance.now() - sendStartedAt);
           }).catch(() => { releaseSlot(seq); });
         }).catch(() => { releaseSlot(seq); });
