@@ -47,3 +47,6 @@ coverage/
 # React frontend build artifacts / node tooling
 frontend/node_modules/
 frontend/dist/
+
+# Personal recorded sign clips (never commit video)
+tests/fixtures/clips/
