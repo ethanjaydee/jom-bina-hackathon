@@ -32,7 +32,8 @@ export const SEQ = {
   BUFFER_MAXLEN: 150,            // demo.py MAX_LEN
   MIN_ACTIVE_FRAMES: 3,          // bare minimum frames to classify at all (works at very low FPS)
   INFER_EVERY: 1,
-  FIXED_LEN: 64,                 // MUST equal train.py FIXED_LEN (64); was 30 -> wrong time scale/velocities
+  FIXED_LEN: 64,                 // BIM SignNet input length (train.py FIXED_LEN)
+  FIXED_LEN_BY_MODE: { BIM: 64, ASL: 30 },   // ASL SignNet was trained/exported at (1,30,351)
   PAUSE_S: 1.6,
 
   // Raise/drop clip segmentation (#1)
@@ -347,7 +348,7 @@ export class OnDeviceRecognizer {
         this._previewBusy = true;
         let res;
         try {
-          res = await this.infer(clip, SEQ.FIXED_LEN);
+          res = await this.infer(clip, this._fixedLen());
         } finally {
           this._previewBusy = false;
         }
@@ -474,6 +475,11 @@ export class OnDeviceRecognizer {
     }
   }
 
+  /** Model input length for the current mode (BIM 64, ASL 30). */
+  _fixedLen() {
+    return SEQ.FIXED_LEN_BY_MODE[this.mode] ?? SEQ.FIXED_LEN;
+  }
+
   _reanchor(hand, now) {
     const prev = this.anchor || {};
     this.anchor = {
@@ -548,7 +554,7 @@ export class OnDeviceRecognizer {
       // Anchored raise dropped with 0 letters built: only fall back to SignNet
       // for a high-confidence static 1-handed BIM sign; otherwise ignore.
       if (clip && this.infer) {
-        const finalTop = extractTop1(await this.infer(clip, SEQ.FIXED_LEN));
+        const finalTop = extractTop1(await this.infer(clip, this._fixedLen()));
         const ok = Boolean(finalTop && !isIgnored(finalTop.label) &&
           finalTop.conf >= SEQ.STATIC_FALLBACK_CONF &&
           finalTop.ratio >= SEQ.COMMIT_RATIO_MIN);
@@ -582,7 +588,7 @@ export class OnDeviceRecognizer {
     let ranSignInfer = false;
     let finalTop = null;
     if (clip && this.infer) {
-      finalTop = extractTop1(await this.infer(clip, SEQ.FIXED_LEN));
+      finalTop = extractTop1(await this.infer(clip, this._fixedLen()));
       ranSignInfer = true;
     }
 
