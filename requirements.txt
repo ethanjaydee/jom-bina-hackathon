@@ -11,7 +11,7 @@ mediapipe==0.10.35
 opencv-python==5.1.0.95
 
 # Web server (Stitch frontend + API bridge)
-fastapi==0.165.0
+fastapi==0.165.1
 uvicorn[standard]==0.55.0
 python-multipart==0.0.34
 
