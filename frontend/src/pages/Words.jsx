@@ -7,7 +7,7 @@ import SectionHeader from "../components/SectionHeader";
  * DATA SOURCE: GET /api/words (the server reads the label files
  * out/labels.json / out/asl_labels.json / out/spell_labels.json directly).
  * The lists are NEVER hand-typed - they update automatically when the
- * labels change. No camera is started and no ONNX model is loaded here.
+ * labels change. No camera is started on this static vocabulary page.
  *
  * DISPLAY NAMES: raw glosses like "beli_2" are variants of the same word.
  * Assumptions (documented for the reviewer):
@@ -31,7 +31,7 @@ const MODES = [
 ];
 
 const MODE_NOTES = {
-  bim: "Tahan isyarat selama ~1/3 saat (bar progres di WordHud) sebelum ia direkodkan.",
+  bim: "Tahan isyarat selama ~1/3 saat sebelum ia direkodkan.",
   asl: "Hold a sign for about a third of a second before it registers. ASL is a smaller 20-word model with lower accuracy than BIM (46% Top-1 test / 66% val vs BIM's 95.4%).",
   spell: "Tahan setiap huruf ~1 saat untuk mengeja; kata diserah selepas 2.5s (atau butang Commit Word).",
 };

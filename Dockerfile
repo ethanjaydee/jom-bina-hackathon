@@ -1,23 +1,16 @@
 # IsyaratKu cloud deployment image (Railway / any Docker host).
 # Multi-stage: node builds the React frontend, python serves the FastAPI app
 # + MediaPipe + SignNet inference. Browser mode (ISYARATKU_FRAME_SOURCE=
-# browser) reads JPEG frames from the visitor's webcam via /api/predict_frame.
+# browser) reads JPEG frames from the visitor's webcam via /ws/stream.
 
 # ---- stage 1: build the React frontend ------------------------------------
 FROM node:20-slim AS frontend
 WORKDIR /build
 COPY frontend/package.json frontend/package-lock.json ./
-# --ignore-scripts: onnxruntime-node (a devDependency used ONLY by the
-# local vitest parity tests) has a postinstall that downloads CUDA
-# provider binaries from NuGet and hard-fails inside a linux container
-# ("Failed to find runtimes/win-x64/native/libonnxruntime_providers_cuda.so").
-# The deployed bundle never imports it (onnxruntime-web is the browser
-# runtime). esbuild DOES need its postinstall, so run that one manually.
-RUN npm ci --ignore-scripts --no-audit --no-fund \
+RUN npm ci --no-audit --no-fund \
       --fetch-retries=5 --fetch-retry-maxtimeout=120000 \
       --fetch-timeout=600000 \
-      --registry=https://registry.npmjs.org/ \
- && node node_modules/esbuild/install.js
+      --registry=https://registry.npmjs.org/
 COPY frontend/ ./
 # vite output goes to dist/ (standard)
 RUN npm run build

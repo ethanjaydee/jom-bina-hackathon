@@ -6,15 +6,15 @@ const STEPS = [
     title: "Webcam Capture",
     color: "#22d3ee",
     icon: "videocam",
-    body: "Any standard webcam becomes the sensor — no gloves, wearables, or depth cameras. Frames are captured at 30 FPS entirely on-device, so raw video never leaves your machine.",
-    detail: "Standard webcam · 30 FPS · fully local",
+    body: "Any standard webcam becomes the sensor — no gloves, wearables, or depth cameras. The browser sends small JPEG frames over HTTPS; the server performs all landmark extraction and recognition.",
+    detail: "Standard webcam · compact JPEG stream · server recognition",
   },
   {
     n: "02",
     title: "MediaPipe Skeletal Extraction",
     color: "#2dd4bf",
     icon: "polyline",
-    body: "Google MediaPipe Holistic turns each frame into 258 skeletal values: 33 pose landmarks, plus 21 landmarks per hand — fingertips, joints, and wrist positions rendered as the luminous constellation overlay.",
+    body: "The server's MediaPipe Holistic pipeline turns each frame into 258 skeletal values: 33 pose landmarks, plus 21 landmarks per hand — fingertips, joints, and wrist positions rendered as the luminous constellation overlay.",
     detail: "33 pose + 2 × 21 hand landmarks = 258 values/frame",
   },
   {

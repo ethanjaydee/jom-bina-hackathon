@@ -5,10 +5,8 @@ import Footer from "./components/Footer";
 import Starfield from "./components/Starfield";
 import Home from "./pages/Home";
 
-// Route-level code splitting: the landing pages stay in the main bundle
-// (first paint), while /demo (translator + on-device hooks) and /words
-// load as separate chunks - so visiting / or /features never downloads
-// the on-device recognizer code, and /words stays model-free.
+// Route-level code splitting keeps the landing pages in the main bundle while
+// /demo and /words load as separate chunks.
 const HowItWorks = lazy(() => import("./pages/HowItWorks"));
 const Features = lazy(() => import("./pages/Features"));
 const Community = lazy(() => import("./pages/Community"));

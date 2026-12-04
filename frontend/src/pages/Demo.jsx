@@ -4,10 +4,6 @@ import WordHud from "../components/WordHud";
 import HandIllustration from "../components/HandIllustration";
 import useLiveState from "../hooks/useLiveState";
 import useBrowserCamera from "../hooks/useBrowserCamera";
-import useOnDeviceCamera from "../ondevice/useOnDeviceCamera";
-import { onDeviceSupported } from "../ondevice/support";
-import { SEQ } from "../ondevice/recognizer";
-import DebugOverlay from "../components/DebugOverlay";
 
 const STATUS_TEXT = {
   idle: "Kamera sedia — tekan Launch Kamera",
@@ -84,15 +80,8 @@ export default function Demo() {
   const [input, setInput] = useState("");
   const lastSpokenId = useRef(0);
   const lastSentence = useRef("");
-  const stopRequested = useRef(false);            // user asked for OFF: no retries
   const toggleCooldown = useRef(null);            // 400ms post-transition timer
   const toggleInFlight = useRef(false);           // true only while a call runs
-  // on-device (default) vs server (fallback) recognition mode
-  const [onDevice, setOnDevice] = useState(null); // null=probing, true/false
-  const [onDeviceBackend, setOnDeviceBackend] = useState(null);
-  const onDeviceRef = useRef(null);
-  const onDeviceGlossesRef = useRef([]);          // glosses accumulated on-device
-  const onDeviceSpellRef = useRef({ letter: null, conf: 0, word: "" });
 
   const live = useLiveState(true);
   const flashTimer = useRef(null);
@@ -113,76 +102,7 @@ export default function Demo() {
       dispLmRef.current = null;
     }
   }, []);
-  // ---- on-device recognition events ---------------------------------------
-  // The same HUD state the server path publishes via /api/state, mirrored
-  // locally: top-1 prediction, committed glosses, spell letter/word, and
-  // finished sentences -> existing translation endpoint + TTS.
-  const [onDeviceCamStatus, setOnDeviceCamStatus] = useState("idle");
-  const [onDeviceCamPerf, setOnDeviceCamPerf] = useState(null);
-  const onDeviceCamSharedRef = useRef(null);     // <video> element (shared ref)
-  const handleOnDeviceEvent = useCallback((ev) => {
-    if (!ev) return;
-    if (ev.type === "landmarks") {
-      prevLmRef.current = dispLmRef.current || ev.landmarks;
-      landmarksRef.current = ev.landmarks;
-      return;
-    }
-    if (ev.type === "top1") {
-      onDeviceSpellRef.current.letter = null;
-      setHudSign({ gloss: ev.label, confidence: ev.conf });
-      // hold progress (WordHud rAF reads this ref; no React state churn):
-      // the recognizer reports the hold window in SECONDS (its own clock);
-      // only the fill FRACTION matters, so clock origins never mix
-      const holdApi = holdUiRef.current;
-      if (holdApi && ev.mode !== "SPELL") {
-        const since = ev.holdLabel === ev.label && ev.holdSince ? ev.holdSince : 0;
-        // holdTarget is the hold the current streak races (the confidence
-        // fast path shortens it); predictions below the agreement floor
-        // send since=0 -> the bar stays empty (no flicker at this short hold)
-        holdApi.setHold(ev.label && since
-          ? { label: ev.label, since,
-              fraction: Math.max(0, Math.min((ev.now - since) / (ev.holdTarget || SEQ.GLOSS_HOLD_SECONDS), 1)) }
-          : null);
-      }
-      return;
-    }
-    if (ev.type === "committed_word") {
-      onDeviceGlossesRef.current = [...onDeviceGlossesRef.current, ev.label];
-      return;
-    }
-    if (ev.type === "spell_appended") {
-      onDeviceSpellRef.current = { letter: ev.letter, conf: ev.conf ?? 0, word: ev.word };
-      return;
-    }
-    if (ev.type === "spellCommit" && ev.word) {
-      onDeviceGlossesRef.current = [...onDeviceGlossesRef.current, ev.word];
-      onDeviceSpellRef.current = { letter: null, conf: 0, word: "" };
-      post("/api/inject", { glosses: [ev.word] });
-      setChat((c) => [...c, { kind: "incoming", label: "Maya (via BIM Camera)", text: ev.word }]);
-      return;
-    }
-    if (ev.type === "sentence" && ev.words && ev.words.length) {
-      // send ONLY the gloss list to the existing translation endpoint
-      post("/api/inject", { glosses: ev.words });
-      const text = ev.words.join(" ");
-      setChat((c) => [...c, { kind: "incoming", label: "Maya (via BIM Camera)", text }]);
-    }
-  }, []);
-  const [hudSign, setHudSign] = useState(null);   // local (on-device) current sign
-  const holdUiRef = useRef(null);                 // WordHud hold-progress API
-
-  const browserCam = useBrowserCamera(false, handlePrediction); // server fallback path
-  // on-device loop: idle until start(); the heavy MediaPipe/ONNX bundle is
-  // dynamically imported inside start(), so the server-mode page stays lean
-  const onDeviceCam = useOnDeviceCamera(handleOnDeviceEvent);
-  const onDeviceCamRef = useRef(onDeviceCam);
-  onDeviceCamRef.current = onDeviceCam;
-  // track the on-device loop's live status/perf for the HUD (rerender-safe)
-  useEffect(() => {
-    setOnDeviceCamStatus(onDeviceCam.status);
-    if (onDeviceCam.perf) setOnDeviceCamPerf(onDeviceCam.perf);
-    if (onDeviceCam.backend) setOnDeviceBackend(onDeviceCam.backend);
-  }, [onDeviceCam.status, onDeviceCam.perf, onDeviceCam.backend]);
+  const browserCam = useBrowserCamera(false, handlePrediction);
 
   const flashStatus = useCallback((text) => {
     setFlash(text);
@@ -194,130 +114,13 @@ export default function Demo() {
   useEffect(() => () => stopAudio(), []);
 
   // ---- camera lifecycle -------------------------------------------------
-  // ON-DEVICE MODE (default when the browser supports it): landmarks +
-  // SignNet/Spell inference run entirely in the visitor's browser (MediaPipe
-  // tasks-vision + ONNX, self-hosted assets); only finished gloss lists go
-  // to the server (translation). SERVER MODE (fallback): the browser streams
-  // JPEG frames to /ws/stream, where the Python MediaPipe Holistic pipeline
-  // runs - same left/right conventions, same models.
-  // The VISIBLE feed is the local <video> itself in BOTH modes (zero-lag
-  // preview); isToggling + a 400ms cooldown make overlapping requests
-  // impossible.
-  const probeOnDevice = useCallback(async () => {
-    if (onDeviceRef.current !== null) return onDeviceRef.current;
-    const supported = onDeviceSupported();
-    onDeviceRef.current = supported;
-    setOnDevice(supported);
-    return supported;
-  }, []);
-
-  // ---- runtime performance fallback probe ---------------------------------
-  // Judge the on-device loop on COMPLETED-RESULT throughput (frames the
-  // worker has finished and RETURNED, not camera frames and not frames
-  // posted to a busy worker) plus p50 end-to-end latency. The decision
-  // logic is probeDecision() in ondevice/profiling.js (unit-tested with
-  // simulated slow results). The probe RETRIES while undecidable: the old
-  // one-shot t=6s timer silently passed on slow machines because fewer
-  // than 8 stats samples had arrived - exactly the machines that needed
-  // the fallback. It also gives the worker's runtime engine switch (GPU ->
-  // CPU delegate) a chance to rescue the session BEFORE giving up on
-  // on-device mode, and re-arms after a switch so the alternate engine is
-  // judged on its own numbers.
-  const perfProbeRef = useRef(null);
-  const probeSustainRef = useRef(null);          // retry interval handle
-  const clearProbeTimers = useCallback(() => {
-    clearTimeout(perfProbeRef.current);
-    perfProbeRef.current = null;
-    clearInterval(probeSustainRef.current);
-    probeSustainRef.current = null;
-  }, []);
-  const startServerFallback = useCallback(() => {
-    try { onDeviceCamRef.current.stop(); } catch { /* already stopped */ }
-    onDeviceRef.current = false;
-    setOnDevice(false);
-    setCamActive(false);
-    clearProbeTimers();
-    post("/api/start?source=browser").then((r) => {
-      if (r && r.ok) {
-        browserCam.start();
-        setCamActive(true);
-        flashStatus("Mod pelayan (peranti perlahan)");
-      }
-    });
-  }, [browserCam, flashStatus, clearProbeTimers]);
-  const schedulePerfProbe = useCallback(() => {
-    clearProbeTimers();
-    let switchAttempted = false;                 // requested one engine switch
-    let switchDeadline = 0;                      // grace window after a switch
-    const judge = () => {
-      if (stopRequested.current) { clearProbeTimers(); return; }
-      const cam = onDeviceCamRef.current;
-      const healthy = cam.measureInitialFps();
-      if (healthy === true) {
-        clearProbeTimers();                      // healthy: stop probing
-        return;
-      }
-      if (healthy === false && !stopRequested.current) {
-        // BEFORE giving up on on-device mode: force the worker's engine
-        // switch (GPU -> CPU delegate) once and judge the NEW engine with
-        // a ~6s grace window - the slow engine was the measured problem,
-        // the alternate may well sustain 15+ fps.
-        const now = performance.now();
-        if (!switchAttempted) {
-          switchAttempted = true;
-          if (cam.requestEngineSwitch && cam.requestEngineSwitch()) {
-            switchDeadline = now + 6000;         // judge the alternate engine
-            return;                              // keep the interval running
-          }
-        }
-        if (now < switchDeadline) return;        // still inside the grace window
-        startServerFallback();
-      }
-      // healthy === null: still measuring - the interval retries
-    };
-    perfProbeRef.current = setTimeout(() => {
-      perfProbeRef.current = null;
-      judge();
-      probeSustainRef.current = setInterval(judge, 2500);
-    }, 5000);                                    // first attempt after warm-up
-  }, [clearProbeTimers, startServerFallback]);
-
   const startCamera = useCallback(async () => {
-    if (toggleInFlight.current) return;           // overlap guard (precise)
+    if (toggleInFlight.current) return;
     toggleInFlight.current = true;
     setIsToggling(true);
-    stopRequested.current = false;
-    const cam = onDeviceCamRef.current;           // stable on-device loop
     try {
-      const useOnDevice = await probeOnDevice();
-      if (useOnDevice) {
-        // on-device: no server camera session, everything local. NOTE:
-        // restarts re-use the SAME worker pipeline (the landmarker is
-        // created once per session; mode changes never re-create it).
-        await cam.start();
-        setCamActive(true);
-        schedulePerfProbe();                      // runtime fallback probe
-        flashStatus("Kamera dimulakan 🎥 (on-device)");
-      } else {
-        const r = await post("/api/start?source=browser");
-        if (r && r.ok) {
-          browserCam.start();
-          setCamActive(true);
-          flashStatus("Kamera dimulakan 🎥");
-        } else {
-          flashStatus("Kamera tidak tersedia");
-        }
-      }
-    } catch (e) {
-      // on-device failed mid-flight (model download, GPU init, ...):
-      // fall back to the server pipeline for this session
-      try {
-        cam.stop();
-      } catch { /* already stopped */ }
-      onDeviceRef.current = false;
-      setOnDevice(false);
-      const r = await post("/api/start?source=browser");
-      if (r && r.ok) {
+      const result = await post("/api/start?source=browser");
+      if (result && result.ok) {
         browserCam.start();
         setCamActive(true);
         flashStatus("Kamera dimulakan 🎥");
@@ -326,36 +129,27 @@ export default function Demo() {
       }
     } finally {
       toggleInFlight.current = false;
-      // brief cooldown so a rapid stop->start (or double click) can't race
       clearTimeout(toggleCooldown.current);
       toggleCooldown.current = setTimeout(() => setIsToggling(false), 400);
     }
-  }, [browserCam, flashStatus, probeOnDevice, schedulePerfProbe]);
+  }, [browserCam, flashStatus]);
 
   const stopCamera = useCallback(async () => {
-    if (toggleInFlight.current && !stopRequested.current) return;
+    if (toggleInFlight.current) return;
     toggleInFlight.current = true;
     setIsToggling(true);
-    stopRequested.current = true;           // we WANT off: no auto-retries
-      try {
-        setCamActive(false);                  // unmount local <video> FIRST
-        if (onDeviceRef.current) {
-          clearProbeTimers();
-          onDeviceCamRef.current.stop();      // releases camera + models
-        } else {
-          browserCam.stop();
-          await post("/api/camera/stop");
-        }
-      } finally {
+    try {
+      setCamActive(false);
+      browserCam.stop();
+      await post("/api/camera/stop");
+    } finally {
       toggleInFlight.current = false;
       clearTimeout(toggleCooldown.current);
       toggleCooldown.current = setTimeout(() => setIsToggling(false), 400);
     }
   }, [browserCam]);
 
-  const effectiveActive = camActive && (onDeviceRef.current
-    ? onDeviceCamRef.current.status === "live"
-    : browserCam.status === "live");
+  const effectiveActive = camActive && browserCam.status === "live";
 
   // auto-start when entering /demo; stop when navigating away (cleanup +
   // pagehide beacon for hard navigation/close).
@@ -371,7 +165,6 @@ export default function Demo() {
       window.removeEventListener("beforeunload", onLeave);
       clearTimeout(toggleCooldown.current);
       toggleCooldown.current = null;
-      clearProbeTimers();
       stopCamera();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -392,10 +185,6 @@ export default function Demo() {
     if (m === mode) return;
     const prev = mode;
     setMode(m);
-    // both engines switch: the server mode state AND the local recognizer
-    onDeviceGlossesRef.current = [];
-    onDeviceSpellRef.current = { letter: null, conf: 0, word: "" };
-    if (onDeviceRef.current) onDeviceCamRef.current.setMode(m);
     const r = await post("/api/mode", { mode: m });
     if (!r || !r.ok) setMode(prev);       // revert on failure
     else flashStatus(
@@ -404,18 +193,6 @@ export default function Demo() {
   };
 
   const handleCommitWord = async () => {
-    if (onDeviceRef.current) {
-      // the worker commits asynchronously and posts the word back via the
-      // spellCommit event; use the live buffer for the immediate flash
-      const word = onDeviceSpellRef.current.word;
-      onDeviceCamRef.current.spellCommit();
-      if (word) {
-        flashStatus(`Kata "${word}" dimasukkan ✦`);
-        return;
-      }
-      flashStatus("Tiada perkataan untuk dimasukkan");
-      return;
-    }
     const r = await post("/api/spell/commit");
     if (r && r.ok) flashStatus(`Kata "${r.word}" dimasukkan ✦`);
     else flashStatus("Tiada perkataan untuk dimasukkan");
@@ -423,11 +200,6 @@ export default function Demo() {
 
   const handleTranslate = async () => {
     flashStatus("Menterjemah dengan ILMU...");
-    if (onDeviceRef.current && onDeviceGlossesRef.current.length) {
-      // on-device: push the locally accumulated gloss list for translation
-      await post("/api/inject", { glosses: onDeviceGlossesRef.current });
-      return;
-    }
     await post("/api/translate");
   };
 
@@ -436,9 +208,6 @@ export default function Demo() {
     lastSentence.current = "";
     setChat([]);
     landmarksRef.current = null;
-    onDeviceGlossesRef.current = [];
-    onDeviceSpellRef.current = { letter: null, conf: 0, word: "" };
-    setHudSign(null);
     flashStatus("Dibersihkan ✨");
   };
 
@@ -492,20 +261,9 @@ export default function Demo() {
   };
 
   const statusLabel = flash || STATUS_TEXT[live.status] || STATUS_TEXT.idle;
-  // current sign: on-device mode keeps it locally (the server never sees
-  // frames); server mode reads /api/state as before
-  const currentSign = onDeviceRef.current ? hudSign : live.current_sign;
-  const spellLetterLive = mode === "Spell"
-    ? (onDeviceRef.current
-        ? (onDeviceSpellRef.current.letter
-            ? { letter: onDeviceSpellRef.current.letter,
-                confidence: onDeviceSpellRef.current.conf }
-            : null)
-        : live.spell_letter)
-    : null;
-  const spelledWordLive = mode === "Spell"
-    ? (onDeviceRef.current ? onDeviceSpellRef.current.word : live.spelled_word)
-    : "";
+  const currentSign = live.current_sign;
+  const spellLetterLive = mode === "Spell" ? live.spell_letter : null;
+  const spelledWordLive = mode === "Spell" ? live.spelled_word : "";
 
   // ---- skeleton overlay canvas (60 FPS rAF + lerp smoothing) -------------
   // The overlay runs in its own requestAnimationFrame loop: every display
@@ -528,8 +286,7 @@ export default function Demo() {
   useEffect(() => {
     if (!effectiveActive) return undefined;
     const canvas = overlayCanvasRef.current;
-    const video = (onDeviceCamRef.current ? onDeviceCamRef.current.videoRef.current : null)
-      || browserCam.videoRef.current;
+    const video = browserCam.videoRef.current;
     if (!canvas || !video) return undefined;
     const ctx = canvas.getContext("2d");
 
@@ -708,14 +465,8 @@ export default function Demo() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectiveActive, browserCam.videoRef]);
 
-  // ?debug=1: the profiling overlay (reads module-level stats, no React
-  // churn in the frame loop itself)
-  const showDebug = typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("debug") === "1";
-
   return (
     <section className="w-full py-6 lg:py-10 relative">
-      {showDebug && <DebugOverlay />}
       {/* Mode toggle (BIM | ASL | Spell) */}
       <div className="flex justify-center items-center gap-3 mb-6 flex-wrap">
         <div
@@ -811,18 +562,13 @@ export default function Demo() {
                 {/* Local webcam rendered DIRECTLY (single element, mirrored):
                     zero server round-trip for video pixels, so the picture
                     can never flicker against a delayed cloud echo. All
-                    landmark detection runs in the ORIGINAL Python MediaPipe
-                    Holistic pipeline on the server (POST /api/predict_frame);
+                    landmark detection runs in the Python MediaPipe
+                    Holistic pipeline on the server (/ws/stream);
                     the transparent canvas overlay on top just draws the
-                    lightweight 2D points that endpoint returns. */}
+                    lightweight 2D points returned for each frame. */}
                 <video
                   ref={(el) => {
-                    // shared ref: on-device hook or server-stream hook
                     browserCam.videoRef.current = el;
-                    if (onDeviceCamRef.current) {
-                      onDeviceCamRef.current.videoRef.current = el;
-                    }
-                    if (onDeviceCamSharedRef.current) onDeviceCamSharedRef.current = el;
                   }}
                   autoPlay
                   playsInline
@@ -855,10 +601,9 @@ export default function Demo() {
                   status={live.status}
                   spellLetter={spellLetterLive}
                   spelledWord={spelledWordLive}
-                  onHoldRef={holdUiRef}
                 />
 
-                {(browserCam.status === "error" || onDeviceCamStatus === "error") && (
+                {browserCam.status === "error" && (
                   <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-2 px-6 text-center" style={{ background: "rgba(5,8,24,0.85)" }}>
                     <span className="material-symbols-outlined" style={{ color: "#facc15", fontSize: 32 }}>videocam_off</span>
                     <p className="font-body-md text-on-surface">Camera access was denied or is unavailable.</p>
@@ -874,10 +619,7 @@ export default function Demo() {
                   <span className="w-1 h-2 rounded-full" style={{ background: "#2dd4bf" }} />
                 </div>
 
-                {/* live latency/FPS readout — bottom-left, clear of the
-                    top-left WordHud card and the bottom-right visualizer.
-                    In on-device mode it also shows the small "On-device"
-                    engine tag (next to FPS, per the mode contract). */}
+                {/* Live server latency and FPS, clear of the WordHud. */}
                 {effectiveActive && (
                   <div
                     className="absolute bottom-3 left-3 z-10 font-label-sm font-bold pointer-events-none flex items-center gap-2"
@@ -890,23 +632,7 @@ export default function Demo() {
                       opacity: 0.85,
                     }}
                   >
-                    {onDeviceRef.current && onDeviceCamPerf ? (
-                      <>
-                        <span
-                          className="px-2 py-0.5 rounded-full"
-                          style={{
-                            background: "rgba(34,211,238,0.18)",
-                            border: "1px solid rgba(34,211,238,0.4)",
-                            color: "#22d3ee",
-                            fontSize: "0.65rem",
-                            letterSpacing: "0.04em",
-                          }}
-                        >
-                          On-device{onDeviceBackend ? ` · ${onDeviceBackend}` : ""}
-                        </span>
-                        ~{onDeviceCamPerf.fps} FPS • {onDeviceCamPerf.latencyMs} ms
-                      </>
-                    ) : browserCam.perf ? (
+                    {browserCam.perf ? (
                       `~${browserCam.perf.fps} FPS • ${browserCam.perf.latencyMs} ms`
                     ) : null}
                   </div>
@@ -934,7 +660,7 @@ export default function Demo() {
                 </svg>
               </button>
               <p className="font-body-sm text-on-surface-variant">
-                Camera starts only when you launch it — and releases the moment you leave this page.
+                Camera frames are processed by the server and the camera stops when you leave this page.
               </p>
             </div>
           </div>
@@ -945,9 +671,9 @@ export default function Demo() {
               <span className="material-symbols-outlined" style={{ color: "#2dd4bf", fontSize: 20 }}>polyline</span>
               Recognised Glosses <span style={{ color: "#facc15", fontSize: "0.75rem" }}>✨</span>
             </h3>
-            {(onDeviceRef.current ? onDeviceGlossesRef.current : live.glosses)?.length ? (
+            {live.glosses?.length ? (
               <div className="flex flex-wrap gap-2">
-                {(onDeviceRef.current ? onDeviceGlossesRef.current : live.glosses).map((g, i) => (
+                {live.glosses.map((g, i) => (
                   <span key={`${g}-${i}`} className="gloss-chip">{g}</span>
                 ))}
               </div>

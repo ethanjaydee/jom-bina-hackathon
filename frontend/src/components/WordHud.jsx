@@ -1,70 +1,14 @@
-import { useEffect, useRef } from "react";
 /**
  * Word HUD overlay: glassmorphic pill floating over the live camera feed.
  * Shows the actively detected sign (gloss + confidence + mode) from
  * /api/state, or a subtle "Listening for signs..." idle indicator.
  * In Spell mode the live fingerspelled letter + spelled-word buffer take
  * over the pill (e.g. "Letter: A (96%)  Word: ALI").
- *
- * HOLD PROGRESS (BIM/ASL only): a thin bar under the current word that
- * fills over SEQ.GLOSS_HOLD_SECONDS and turns solid when the sign registers.
- * The fill is driven by requestAnimationFrame + refs on a DOM node - never
- * per-frame React state (same contract as the landmark overlay canvas).
- * The recognizer's top1 event reports the hold window (label + since +
- * now in seconds); between events the rAF clock advances the fill.
  */
-export default function WordHud({ currentSign, mode, status, spellLetter, spelledWord,
-                                  onHoldRef }) {
+export default function WordHud({ currentSign, mode, status, spellLetter, spelledWord }) {
   const hasSign = currentSign && currentSign.gloss;
   const confidence = hasSign ? Math.round((currentSign.confidence || 0) * 100) : 0;
   const isSpell = mode === "Spell";
-
-  const holdBarRef = useRef(null);      // the fill <div> (width via style)
-  const holdInfoRef = useRef(null);     // {label, since} set by the top1 event
-  const rafRef = useRef(null);
-
-  // the parent (Demo.jsx) registers this ref so its on-device event handler
-  // can publish hold info WITHOUT re-rendering on every prediction
-  if (onHoldRef) onHoldRef.current = { setHold: (info) => { holdInfoRef.current = info; } };
-
-  useEffect(() => {
-    if (isSpell) return undefined;      // Spell mode has its own dwell (no bar)
-    let lastAt = performance.now();
-    const tick = () => {
-      rafRef.current = requestAnimationFrame(tick);
-      const now = performance.now();
-      const dt = (now - lastAt) / 1000;
-      lastAt = now;
-      const el = holdBarRef.current;
-      if (!el) return;
-      const info = holdInfoRef.current;
-      if (!info || !info.label || !info.since) {
-        el.style.transform = "scaleX(0)";
-        el.style.background = "#2dd4bf";
-        el.style.boxShadow = "none";
-        return;
-      }
-      // main-thread performance.now()/1000 clock == the worker's now()
-      // source modulo origin; the recognizer sends wall-clock seconds, so
-      // the fraction is computed from the event's own timestamps. The
-      // rAF tick interpolates between events so the short hold (0.25-0.35s)
-      // fills smoothly instead of stepping every 3rd frame; a CSS
-      // transition smooths the residual per-event jumps (no flash).
-      const frac = Math.min(Math.max((info.fraction != null
-        ? info.fraction + (info.live ? dt : 0)
-        : 0), 0), 1);
-      info.fraction = frac;
-      info.live = true;
-      el.style.transform = `scaleX(${frac})`;
-      el.style.background = frac >= 1 ? "#facc15" : "#22d3ee";
-      el.style.boxShadow = frac >= 1 ? "0 0 8px rgba(250,204,21,0.8)" : "none";
-    };
-    tick();
-    return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    };
-  }, [isSpell]);
 
   return (
     <div className="absolute top-3 left-3 right-3 z-10 flex items-start justify-between gap-2 pointer-events-none">
@@ -124,23 +68,6 @@ export default function WordHud({ currentSign, mode, status, spellLetter, spelle
             </span>
           )}
         </div>
-        {/* hold progress: fills over SEQ.GLOSS_HOLD_SECONDS, solid when registered */}
-        {!isSpell && (
-          <div
-            className="hud-pill overflow-hidden"
-            style={{ height: 5, width: 140, borderRadius: 999, padding: 0, opacity: 0.9 }}
-            aria-hidden="true"
-          >
-            <div
-              ref={holdBarRef}
-              style={{
-                height: "100%", width: "100%", transformOrigin: "left center",
-                transform: "scaleX(0)", background: "#22d3ee",
-                transition: "transform 90ms linear", borderRadius: 999,
-              }}
-            />
-          </div>
-        )}
       </div>
 
       {/* Active mode tag + status */}

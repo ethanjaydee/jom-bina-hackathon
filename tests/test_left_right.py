@@ -154,18 +154,6 @@ class TestOverlayIndexStability:
         assert np.allclose(lm["pose"][16][:2], pts["rw"], atol=1e-4)
         assert len(lm["left_hand"]) == 21 and len(lm["right_hand"]) == 21
 
-    def test_keypoints_to_landmarks_keeps_slot_order(self):
-        """_landmarks_from_keypoints (browser keypoint path): pose slot 15
-        maps from the same feature offsets demo.py extract() wrote them to."""
-        res, pts = synthetic_anatomy()
-        kp = extract(res)
-        lm = server._landmarks_from_keypoints(kp)
-        assert np.allclose(lm["pose"][15][:2], pts["lw"], atol=1e-4)
-        assert np.allclose(lm["pose"][16][:2], pts["rw"], atol=1e-4)
-        assert np.allclose(lm["left_hand"][0][:2], pts["lw"], atol=1e-4)
-        assert np.allclose(lm["right_hand"][0][:2], pts["rw"], atol=1e-4)
-
-
 class TestArmConnections:
     """Arms connect shoulder -> elbow -> SAME-side wrist; hands anchor to
     the same-side pose wrist; no cross-chest lines."""

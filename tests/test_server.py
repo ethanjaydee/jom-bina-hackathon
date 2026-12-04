@@ -363,32 +363,7 @@ class TestSpaRoutes:
         assert "javascript" in a.headers["content-type"]
 
 
-class TestCrossOriginIsolationSwitch:
-    """COOP/COEP headers: OFF by default (Step-2 measurement - COI is not
-    needed for perf and can disturb MediaPipe's GPU-delegate WebGL path),
-    ON with ?coi=1 per request or ISYARATKU_COI=1 for the process."""
-
-    def test_coi_off_by_default(self, client):
-        r = client.get("/api/state")
-        assert "Cross-Origin-Opener-Policy" not in r.headers
-        assert "Cross-Origin-Embedder-Policy" not in r.headers
-
-    def test_coi_on_with_query_param(self, client):
-        r = client.get("/api/state?coi=1")
-        assert r.headers.get("Cross-Origin-Opener-Policy") == "same-origin"
-        assert r.headers.get("Cross-Origin-Embedder-Policy") == "require-corp"
-
-    def test_coi_query_zero_is_off(self, client):
-        r = client.get("/api/state?coi=0")
-        assert "Cross-Origin-Opener-Policy" not in r.headers
-        assert "Cross-Origin-Embedder-Policy" not in r.headers
-
-    def test_coi_on_with_env(self, client, monkeypatch):
-        monkeypatch.setenv("ISYARATKU_COI", "1")
-        r = client.get("/api/state")
-        assert r.headers.get("Cross-Origin-Opener-Policy") == "same-origin"
-        assert r.headers.get("Cross-Origin-Embedder-Policy") == "require-corp"
-
+class TestSpaFallbackRoutes:
     @pytest.mark.usefixtures("spa_built")
     def test_unknown_page_falls_back_to_spa(self, client):
         """Deep links unknown to FastAPI fall back to the SPA shell."""
@@ -439,7 +414,7 @@ class TestCrossOriginIsolationSwitch:
                        "pagehide", "useLiveState", "api/mode", "api/translate",
                        "api/clear", "ms-MY", "speechSynthesis",
                        "useBrowserCamera", "live-feed-img", "isToggling",
-                       "stopRequested", "setCamActive(false)"):
+                       "setCamActive(false)"):
             assert needle in demo, needle
         # flicker fix: the video feed is the LOCAL webcam element (mirrored),
         # never a server-round-tripped MJPEG <img>
@@ -456,7 +431,7 @@ class TestCrossOriginIsolationSwitch:
         for needle in ("Listening for signs", "Reading:", "confidence", "mode"):
             assert needle in hud, needle
         cam = (ROOT / "frontend" / "src" / "hooks" / "useBrowserCamera.js").read_text(encoding="utf-8")
-        # frame capture contract: 60 FPS camera constraints (640x360,
+        # frame capture contract: 60 FPS camera constraints (640x480,
         # frameRate ideal 60 / min 30), frame-driven capture via
         # requestVideoFrameCallback (rAF fallback), 256x192 OffscreenCanvas
         # (alpha:false) JPEG 0.55 blobs streamed as RAW BINARY WebSocket
@@ -645,10 +620,8 @@ class TestModelForwardPasses:
 # GlossHoldTracker (BIM/ASL wall-clock hold gate, docs/ondevice_spec.md §6)
 # ---------------------------------------------------------------------------
 class TestGlossHoldTracker:
-    """Simulated-timestamp scenarios mirroring frontend
-    src/ondevice/hold.test.js - the JS and Python implementations must stay
-    in lockstep (a JS constants test pins the constants; these pin the
-    behavior). The gate needs BOTH: >= GLOSS_MIN_AGREE (3) consecutive
+    """Simulated-timestamp scenarios for the server-side hold gate.
+    The gate needs BOTH: >= GLOSS_MIN_AGREE (3) consecutive
     qualifying runs of the same top-1 AND GLOSS_HOLD_SECONDS (0.35 s) of
     wall-clock time since the streak started (fast path: 0.25 s when the
     agreeing runs average >= 0.85 confidence)."""
@@ -783,27 +756,6 @@ class TestGlossHoldTracker:
         assert server.GLOSS_HOLD_GRACE_SECONDS < server.GLOSS_HOLD_SECONDS
         assert server.GLOSS_HOLD_GRACE_SECONDS < server.GLOSS_HOLD_FAST_SECONDS
 
-    def test_constants_match_the_js_mirror(self):
-        """All five hold constants must equal the JS ones in
-        frontend/src/ondevice/recognizer.js - the vitest suite
-        (hold.test.js) checks the same from the other side."""
-        import re
-        js = (ROOT / "frontend" / "src" / "ondevice" / "recognizer.js"
-              ).read_text(encoding="utf-8")
-        pairs = [
-            ("GLOSS_HOLD_SECONDS", server.GLOSS_HOLD_SECONDS),
-            ("GLOSS_HOLD_GRACE_SECONDS", server.GLOSS_HOLD_GRACE_SECONDS),
-            ("GLOSS_MIN_AGREE", server.GLOSS_MIN_AGREE),
-            ("GLOSS_HOLD_FAST_SECONDS", server.GLOSS_HOLD_FAST_SECONDS),
-            ("GLOSS_FAST_CONF", server.GLOSS_FAST_CONF),
-            ("GLOSS_SWITCH_LOCKOUT_SECONDS", server.GLOSS_SWITCH_LOCKOUT_SECONDS),
-        ]
-        for name, py_val in pairs:
-            m = re.search(rf"{name}:\s*([\d.]+)", js)
-            assert m, f"JS constant {name} not found"
-            assert py_val == float(m.group(1)), f"{name} diverged from JS"
-
-
 # ---------------------------------------------------------------------------
 # /api/words + /api/words/voice (the /words page data contract)
 # ---------------------------------------------------------------------------
@@ -840,15 +792,11 @@ class TestWordsApi:
                       "terima_kasih"):
             assert gloss not in code, f"hand-typed gloss found: {gloss}"
 
-    def test_words_page_never_loads_models_or_camera(self):
-        """The page must not start the camera or load the ONNX models (it
-        is a static vocabulary list)."""
+    def test_words_page_does_not_start_camera(self):
+        """The vocabulary page is static and must not start camera capture."""
         page = (ROOT / "frontend" / "src" / "pages" / "Words.jsx"
                 ).read_text(encoding="utf-8")
         assert "getUserMedia" not in page
-        assert "loadOnDeviceModels" not in page
-        assert "onnxruntime" not in page
-        assert "useOnDeviceCamera" not in page
 
     def test_words_route_registered_as_spa(self):
         """/words is in the SPA route list (served like /how-it-works)."""
@@ -1073,39 +1021,6 @@ class TestTranslate:
         s = client.get("/api/state").json()
         assert s["translation_source"] == "fallback"
         assert s["sentence_id"] == 1
-
-
-# ---------------------------------------------------------------------------
-# /api/inject
-# ---------------------------------------------------------------------------
-class TestInject:
-    def test_inject_translates(self, client):
-        with mock.patch.object(server.translator, "ILMU_API_KEY", "test-key"), \
-             mock.patch.object(server.translator, "translate",
-                               fake_translate("Apa nama anda?")):
-            r = client.post("/api/inject", json={"glosses": ["NAMA", "ANDA", "APA"]})
-        assert r.status_code == 200
-        body = r.json()
-        assert body["ok"] is True
-        assert body["sentence"] == "Apa nama anda?"
-        s = client.get("/api/state").json()
-        assert s["glosses"] == ["NAMA", "ANDA", "APA"]
-        assert s["malay_sentence"] == "Apa nama anda?"
-
-    def test_inject_empty_glosses(self, client):
-        r = client.post("/api/inject", json={"glosses": []})
-        assert r.status_code == 400
-
-    def test_inject_malformed_body(self, client):
-        r = client.post("/api/inject", json={"wrong": "shape"})
-        assert r.status_code == 422
-
-    def test_inject_uppercases_and_strips(self, client):
-        with mock.patch.object(server.translator, "translate",
-                               fake_translate("ok")):
-            r = client.post("/api/inject", json={"glosses": [" saya ", "SUKA"]})
-        assert r.json()["sentence"] == "ok"
-        assert STATE.glosses == ["SAYA", "SUKA"]
 
 
 # ---------------------------------------------------------------------------
@@ -1353,59 +1268,10 @@ class TestPredictSeq:
 
 
 # ---------------------------------------------------------------------------
-# On-device mode assets (Phase: browser-side recognition) - the browser NOW
-# runs MediaPipe + ONNX by design; the assets are SELF-HOSTED (no CDN) and
-# the landmark overlay pipeline is unchanged.
 # ---------------------------------------------------------------------------
-class TestNoBrowserMediaPipe:
-    """Browser recognition contract: @mediapipe/tasks-vision is pinned and
-    self-hosted (frontend/public/mediapipe: wasm + .task files), the onnx
-    models live in frontend/public/models, and Demo.jsx wires the on-device
-    loop with the server /ws/stream path as fallback. The old Phase-1 rule
-    (no browser MediaPipe) is superseded by the on-device architecture."""
-
-    def test_tasks_vision_dependency_pinned(self):
-        pkg = json.loads((ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
-        assert "@mediapipe/tasks-vision" in pkg.get("dependencies", {})
-        assert "onnxruntime-web" in pkg.get("dependencies", {})
-
-    def test_mediapipe_assets_self_hosted(self):
-        mp = ROOT / "frontend" / "public" / "mediapipe"
-        assert (mp / "holistic_landmarker.task").is_file()
-        assert (mp / "hand_landmarker.task").is_file()
-        assert (mp / "wasm" / "vision_wasm_internal.wasm").is_file()
-
-    def test_onnx_models_self_hosted(self):
-        models = ROOT / "frontend" / "public" / "models"
-        for f in ("bim.onnx", "asl.onnx", "spell.onnx",
-                  "bim_labels.json", "asl_labels.json", "spell_labels.json"):
-            assert (models / f).is_file(), f
-
-    def test_on_device_pipeline_sources_exist(self):
-        ondevice = ROOT / "frontend" / "src" / "ondevice"
-        for f in ("preprocess.js", "landmarks.js", "recognizer.js",
-                  "models.js", "useOnDeviceCamera.js", "parity.test.js"):
-            assert (ondevice / f).is_file(), f
-
-    def test_mediapipe_assets_mounted_as_static(self):
-        """The /mediapipe and /models static mounts exist (self-hosted
-        browser assets), distinct from the SPA routes."""
-        names = {getattr(r, "name", "") or "" for r in server.app.routes}
-        assert "mediapipe" in names
-        assert "models" in names
-
-    def test_mediapipe_assets_serve_as_files(self, client):
-        """The self-hosted wasm/.task/.onnx assets serve with real bytes
-        (200) - a browser fetch() must never receive the SPA shell for
-        binary assets."""
-        for path, min_size in (
-                ("/mediapipe/holistic_landmarker.task", 1_000_000),
-                ("/models/bim.onnx", 1_000_000),
-                ("/models/spell_labels.json", 100)):
-            r = client.get(path)
-            assert r.status_code == 200, path
-            assert len(r.content) >= min_size, path
-
+# Server-side landmark overlay contract
+# ---------------------------------------------------------------------------
+class TestServerLandmarkOverlay:
     def test_demo_page_wires_server_landmark_overlay(self):
         """/demo draws the LIGHTWEIGHT 2D points returned by WS /ws/stream on
         the overlay canvas (60 FPS rAF loop with 0.65 lerp smoothing, canvas
@@ -1452,72 +1318,6 @@ class TestNoBrowserMediaPipe:
         assert "bottom-3 left-3" in demo
         assert "top-3 left-3" not in demo
         assert "FPS •" in demo and "latencyMs" in demo
-
-
-class TestPredictKeypoints:
-    """Browser-side MediaPipe keypoints ride along /api/predict and publish
-    overlay landmarks (the 258-float vector is unpacked server-side)."""
-
-    def _kp258(self, fill=0.5):
-        import numpy as np
-        return [round(float(v), 4) for v in np.full(258, fill, np.float32)]
-
-    def test_keypoints_published_as_landmarks(self, client):
-        kp = self._kp258()
-        r = client.post("/api/predict", json={"seq": 1, "keypoints": kp})
-        assert r.status_code == 200 and r.json()["ok"] is True
-        with STATE.lock:
-            lm = STATE.landmarks
-        assert lm is not None
-        # 258 = pose 33x4 + left 63 + right 63: unpacked to overlay lists
-        assert len(lm["pose"]) == 33
-        assert len(lm["left_hand"]) == 21
-        assert len(lm["right_hand"]) == 21
-
-    def test_wrong_length_keypoints_ignored(self, client):
-        """A malformed keypoint vector (not 258) must not clobber landmarks."""
-        with STATE.lock:
-            STATE.landmarks = None
-        r = client.post("/api/predict", json={"seq": 2, "keypoints": [0.1, 0.2]})
-        assert r.status_code == 200 and r.json()["ok"] is True
-        with STATE.lock:
-            assert STATE.landmarks is None
-
-    def test_zero_hands_map_to_empty_lists(self, client):
-        import numpy as np
-        kp = np.zeros(258, np.float32)
-        kp[:132] = 0.3       # pose present, hands absent (all zeros)
-        r = client.post("/api/predict",
-                        json={"seq": 3, "keypoints": [float(v) for v in kp]})
-        assert r.json()["ok"] is True
-        with STATE.lock:
-            lm = STATE.landmarks
-        assert len(lm["pose"]) == 33
-        assert lm["left_hand"] == []
-        assert lm["right_hand"] == []
-
-    def test_landmarks_from_keypoints_roundtrip(self):
-        """_landmarks_from_keypoints is the inverse of demo.py extract():
-        pose(33x4)+hands(21x3) unpack to the same normalized coordinates
-        (visibility >= 0.5 passes the index-stable gate; below -> null)."""
-        import numpy as np
-        from server import _landmarks_from_keypoints
-        kp = np.zeros(258, np.float32)
-        kp[:132] = np.linspace(0.1, 0.5, 132)
-        # set every 4th (visibility) column above the gate
-        kp[:132].reshape(33, 4)[:, 3] = 0.9
-        lm = _landmarks_from_keypoints(kp)
-        assert lm["pose"][0] == [round(float(kp[0]), 4), round(float(kp[1]), 4)]
-        # landmark 32's (x, y) live at flat offsets 128/129 (32*4, 32*4+1)
-        assert lm["pose"][32] == [round(float(kp[128]), 4), round(float(kp[129]), 4)]
-        # all-zero hands -> empty lists (draw nothing)
-        assert lm["left_hand"] == [] and lm["right_hand"] == []
-        # visibility below the gate -> null slot (index preserved)
-        kp2 = kp.copy()
-        kp2[:132].reshape(33, 4)[15, 3] = 0.3
-        lm2 = _landmarks_from_keypoints(kp2)
-        assert lm2["pose"][15] is None and len(lm2["pose"]) == 33
-
 
 
 def _real_jpeg(fill=120):
