@@ -17,6 +17,7 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 import cv2
+import numpy as np
 from websockets.sync.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -64,12 +65,12 @@ def _websocket_url(base, path):
     return urlunsplit((scheme, parsed.netloc, path, "", ""))
 
 
-def _http_json(base, path, payload=None):
+def _http_json(base, path, payload=None, method=None):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     headers = {"Accept": "application/json"}
     if data is not None:
         headers["Content-Type"] = "application/json"
-    request = Request(base + path, data=data, headers=headers)
+    request = Request(base + path, data=data, headers=headers, method=method)
     with urlopen(request, timeout=15) as response:
         return json.loads(response.read().decode("utf-8"))
 
@@ -94,20 +95,136 @@ def _summary(values):
     }
 
 
-def _read_clip_frame(capture):
+def _read_clip_frame(capture, quality=JPEG_QUALITY, size=(WIDTH, HEIGHT),
+                     client_ms=None, loop=True):
+    """One clip frame as the real browser client sends it: [u32 client_ms
+    LE][JPEG] when client_ms is given, raw JPEG otherwise.
+
+    The frame is downscaled to FIT the (w, h) box while preserving its
+    aspect ratio (the browser capture canvas does the same: a 4:3 camera
+    yields exactly (w, h), anything else keeps its own aspect) - a squeezed
+    frame measurably degrades Holistic landmark detection.
+
+    loop=True (the 60-second benchmark) rewinds and keeps streaming; loop
+   =False (batch per-clip mode) raises RuntimeError at the video's end so
+    the caller can switch to the neutral hands-down tail."""
     ok, frame = capture.read()
-    if not ok:
+    if not ok and loop:
         capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
         ok, frame = capture.read()
     if not ok or frame is None:
-        raise RuntimeError("clip has no readable frames")
-    frame = cv2.resize(frame, (WIDTH, HEIGHT), interpolation=cv2.INTER_LINEAR)
+        raise RuntimeError("clip exhausted")
+    frame = _fit_size(frame, size)
     ok, encoded = cv2.imencode(
-        ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]
+        ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality]
     )
     if not ok:
         raise RuntimeError("OpenCV failed to JPEG-encode a clip frame")
-    return encoded.tobytes()
+    jpeg = encoded.tobytes()
+    if client_ms is None:
+        return jpeg
+    return int(max(int(client_ms), 0) & 0xFFFFFFFF).to_bytes(
+        4, "little") + jpeg
+
+
+def _fit_size(frame, size):
+    """Aspect-preserving downscale into a (w, h) box (no upscale)."""
+    h, w = frame.shape[:2]
+    box_w, box_h = size
+    if w <= box_w and h <= box_h:
+        return frame
+    scale = min(box_w / w, box_h / h)
+    return cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))),
+                      interpolation=cv2.INTER_LINEAR)
+
+
+def _tail_size(capture, size):
+    """The PROCESSED size of the capture's frames (for the neutral tail):
+    the native frame dimensions after the same aspect-preserving fit the
+    clip frames go through, so the tail never changes the stream's frame
+    dimensions."""
+    native_w = capture.get(cv2.CAP_PROP_FRAME_WIDTH) or size[0]
+    native_h = capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or size[1]
+    probe = np.zeros((int(native_h), int(native_w), 3), np.uint8)
+    fitted = _fit_size(probe, size)
+    return (fitted.shape[1], fitted.shape[0])
+
+
+def _neutral_frames(size, quality):
+    """A small rotation of blank frames (hands down): the tail a real signer
+    sends after finishing a sign, which closes the recognizer's clip.
+    Pre-encoded once per run; each has a slightly different brightness so
+    Holistic's tracker never sees a frozen repeated frame."""
+    frames = []
+    for brightness in (0, 8, 3, 12, 5):
+        frame = np.full((size[1], size[0], 3), brightness, np.uint8)
+        ok, encoded = cv2.imencode(
+            ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        if ok:
+            frames.append(encoded.tobytes())
+    if not frames:
+        raise RuntimeError("OpenCV failed to JPEG-encode neutral frames")
+    return frames
+
+
+def _next_neutral_frame(frames, client_ms):
+    """Neutral frames round-robin with the 4-byte client timestamp header."""
+    _next_neutral_frame.index = getattr(
+        _next_neutral_frame, "index", -1) + 1
+    jpeg = frames[_next_neutral_frame.index % len(frames)]
+    return int(max(int(client_ms), 0) & 0xFFFFFFFF).to_bytes(
+        4, "little") + jpeg
+
+
+def _clip_manifest(clip_path):
+    """A clip's sidecar JSON (written by tools/record_clips.py), if any:
+    {"gloss": ..., "mode": ..., "hands": ...}. Returns {} when absent."""
+    sidecar = clip_path.with_suffix(".json")
+    try:
+        return json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _stream_clip(base, clip_path, target_fps, quality, size, drop_rate=0.0,
+                 delay_ms=0.0, mode=None, reset=True):
+    """Stream ONE clip through the real /ws/stream protocol at the given
+    JPEG quality/size, then return (prediction, report, manifest).
+
+    prediction: the last committed gloss (from the final "glosses" list) plus
+    the highest-confidence raw top-1 seen while hands were present - the
+    closest per-clip analog of demo.py's per-clip classify() output.
+
+    drop_rate: fraction of frames dropped client-side (network simulation).
+    delay_ms: extra per-frame delay (network jitter simulation).
+    """
+    manifest = _clip_manifest(clip_path)
+    if mode is None:
+        mode = manifest.get("mode", "BIM")
+    if reset:
+        _http_json(base, "/api/profile?reset=1")
+        _http_json(base, "/api/mode", {"mode": mode})
+        _http_json(base, "/api/clear", method="POST")
+
+    width, height = size
+    capture = cv2.VideoCapture(str(clip_path))
+    if not capture.isOpened():
+        raise RuntimeError(f"could not open clip: {clip_path}")
+    seconds = _clip_seconds(capture)
+
+    report = run_benchmark(
+        base, clip_path, seconds=seconds, target_fps=target_fps,
+        quality=quality, size=size, drop_rate=drop_rate, delay_ms=delay_ms,
+        collect_predictions=True, loop_clip=False)
+    return report, manifest
+
+
+def _clip_seconds(capture):
+    frames = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+    fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+    capture.release()
+    seconds = frames / fps if fps else 0
+    return max(seconds + 1.0, 2.0)   # small tail so the final frames land
 
 
 def _cgroup_delta(before, after):
@@ -158,7 +275,18 @@ def _ping_worker(base, stop_event, rtts, errors):
         errors.append(f"ping socket failed: {type(error).__name__}")
 
 
-def run_benchmark(base, clip_path, seconds, target_fps):
+def run_benchmark(base, clip_path, seconds, target_fps, quality=JPEG_QUALITY,
+                  size=(WIDTH, HEIGHT), drop_rate=0.0, delay_ms=0.0,
+                  collect_predictions=False, loop_clip=True):
+    """Stream `clip_path` for `seconds` at `target_fps`.
+
+    quality/size: JPEG quality (int 1-100) and (w, h) capture size for the
+    image-quality sweep. drop_rate (0..1) simulates network frame loss and
+    delay_ms adds per-frame jitter, for the timing-robustness experiments.
+    collect_predictions=True also records per-response raw top-1 predictions
+    (used by the --clip batch mode to score per-clip accuracy).
+    loop_clip=False (batch per-clip mode) ends the video once and streams a
+    neutral hands-down tail so the recognizer's clip closes and commits."""
     capture = cv2.VideoCapture(str(clip_path))
     if not capture.isOpened():
         raise RuntimeError(f"could not open clip: {clip_path}")
@@ -197,6 +325,8 @@ def run_benchmark(base, clip_path, seconds, target_fps):
     receiver_errors = []
     receiver_stop = threading.Event()
     receiver_counts = {"late": 0, "hands_present": 0}
+    predictions = []           # per-response (sign, conf) while hands present
+    committed_glosses = []
     client_dropped = 0
     sent_count = 0
 
@@ -216,8 +346,17 @@ def run_benchmark(base, clip_path, seconds, target_fps):
                 body = json.loads(message)
             except (TypeError, json.JSONDecodeError):
                 continue
-            if isinstance(body, dict) and body.get("hands_present"):
-                receiver_counts["hands_present"] += 1
+            if isinstance(body, dict):
+                if body.get("hands_present"):
+                    receiver_counts["hands_present"] += 1
+                if collect_predictions and body.get("raw_top_sign"):
+                    # raw top-1 of the last CLASSIFIED clip (parity with
+                    # demo.py's per-clip classify output, before conf_min)
+                    predictions.append(
+                        (body.get("raw_top_sign"),
+                         body.get("raw_confidence") or 0.0))
+                if collect_predictions and body.get("glosses"):
+                    committed_glosses[:] = body["glosses"]
             with lock:
                 if outstanding:
                     _, sent_at = outstanding.popleft()
@@ -235,9 +374,30 @@ def run_benchmark(base, clip_path, seconds, target_fps):
 
     period = 1.0 / target_fps
     started_at = time.perf_counter()
-    deadline = started_at + seconds
+    # the run budget must cover the delay's rate reduction: with delay_ms
+    # per frame the effective send rate is 1/(period + delay), so the same
+    # clip content needs proportionally longer to stream
+    effective_period = period + (delay_ms / 1000.0 if delay_ms else 0.0)
+    deadline = started_at + seconds * (effective_period / period)
     next_frame_at = started_at
     local_seq = 0
+    # the client's synthetic capture clock: each sent frame carries the
+    # wall-clock ms it was "captured" at (like the browser's rVFC
+    # presentationTime), so the server's time-based sequence logic sees the
+    # true frame cadence even under artificial drop_rate/delay_ms.
+    # MONOTONIC ACROSS RUNS: a real browser's performance.now() never
+    # rewinds; restarting the clock per clip would send timestamps that
+    # jump backward relative to the previous run, which the server's
+    # anchored client clock maps to a regressing sequence time.
+    client_clock_ms = time.perf_counter() * 1000.0
+    # when the video's frames run out, keep streaming NEUTRAL frames (hands
+    # down): the signer lowering their hands, which closes the recognizer's
+    # clip so a per-clip prediction can commit. They match the clip's
+    # PROCESSED frame dimensions so the landmarker never sees a mid-run
+    # dimension flip (a graph rebuild stall).
+    clip_exhausted = False
+    neutral_size = None
+    neutral_frames = None
     try:
         while time.perf_counter() < deadline:
             now = time.perf_counter()
@@ -261,10 +421,40 @@ def run_benchmark(base, clip_path, seconds, target_fps):
                 continue
 
             local_seq += 1
+            # read the camera frame regardless: a real camera keeps
+            # producing while the network drops - the drop is TRANSPORT
+            # level (this frame is read but never sent)
+            if clip_exhausted:
+                payload = None
+            else:
+                try:
+                    payload = _read_clip_frame(capture, quality=quality,
+                                               size=size,
+                                               client_ms=int(client_clock_ms),
+                                               loop=loop_clip)
+                except RuntimeError:
+                    clip_exhausted = True   # no more video: neutral tail
+                    if neutral_frames is None:
+                        # build the tail at the clip's PROCESSED size: the
+                        # capture is positioned at its end; the last frame's
+                        # aspect decides the neutral frame dimensions
+                        neutral_frames = _neutral_frames(_tail_size(capture, size), quality)
+                    payload = None
+            if payload is None:
+                payload = _next_neutral_frame(neutral_frames,
+                                              int(client_clock_ms))
+            if drop_rate > 0 and (local_seq % max(1, int(1.0 / drop_rate)) == 0):
+                # simulated network loss: the frame was captured but lost
+                # in transit - never sent (the client clock still advanced,
+                # so the server sees a genuine timestamp gap to fill)
+                client_clock_ms += period * 1000.0
+                continue
             capture_started_at = time.perf_counter()
             with lock:
                 outstanding.append((local_seq, capture_started_at))
-            payload = _read_clip_frame(capture)
+            client_clock_ms += period * 1000.0
+            if delay_ms:
+                time.sleep(delay_ms / 1000.0)
             websocket.send(payload)
             sent_count += 1
     finally:
@@ -324,6 +514,9 @@ def run_benchmark(base, clip_path, seconds, target_fps):
         "websocket_ping_rtt_ms": _summary(rtts),
         "warnings": ping_errors + receiver_errors,
     }
+    if collect_predictions:
+        result["predictions"] = predictions
+        result["committed_glosses"] = committed_glosses
     return result
 
 
@@ -387,6 +580,68 @@ def _print_report(report):
         print(f"warning: {warning}")
 
 
+def _parse_size(text):
+    try:
+        width, height = (int(part) for part in text.lower().split("x"))
+        if width <= 0 or height <= 0:
+            raise ValueError
+        return (width, height)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"--size must look like 256x192 (got {text!r})")
+
+
+def _batch_mode(base, clips, target_fps, quality, size, drop_rate, delay_ms):
+    """Stream each clip through the real web protocol and score predictions.
+
+    Prints one line per clip (intended gloss -> predicted gloss / best raw
+    top-1 with confidence) and a summary (top-1 accuracy over clips with a
+    known gloss, mean confidence of the best prediction)."""
+    rows = []
+    for clip_path in clips:
+        manifest = _clip_manifest(clip_path)
+        expected = manifest.get("gloss")
+        mode = manifest.get("mode", "BIM")
+        report, _ = _stream_clip(
+            base, clip_path, target_fps=target_fps, quality=quality, size=size,
+            drop_rate=drop_rate, delay_ms=delay_ms, mode=mode)
+        predictions = report.get("predictions") or []
+        committed = report.get("committed_glosses") or []
+        if predictions:
+            # the LAST classification is the clip's verdict (one
+            # classification per closed clip); use it for parity with
+            # demo.py's per-clip classify output
+            best_sign, best_conf = predictions[-1]
+            peak_sign, peak_conf = max(predictions, key=lambda p: p[1])
+        else:
+            best_sign, best_conf = None, 0.0
+            peak_sign, peak_conf = None, 0.0
+        predicted = committed[-1] if committed else best_sign
+        match = expected is not None and predicted == expected
+        rows.append({
+            "clip": clip_path.name,
+            "mode": mode,
+            "expected": expected,
+            "predicted": predicted,
+            "best_raw": best_sign,
+            "peak_raw": peak_sign,
+            "best_conf": round(best_conf, 3),
+            "match": match,
+            "frames_sent": report["sent_frames"],
+            "tracking_fps": round(report["tracking_fps_avg"], 1),
+        })
+        print(f"  {clip_path.name}: expected={expected} predicted={predicted} "
+              f"raw={best_sign} ({best_conf:.2f}) "
+              f"{'OK' if match else 'MISS'}")
+    known = [r for r in rows if r["expected"] is not None]
+    correct = sum(1 for r in known if r["match"])
+    mean_conf = (sum(r["best_conf"] for r in rows) / len(rows)) if rows else 0.0
+    print(f"\nBatch summary: {correct}/{len(known)} correct "
+          f"({(correct / len(known) * 100 if known else 0):.0f}%), "
+          f"mean best confidence {mean_conf:.2f}, {len(rows)} clip(s)")
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8000",
@@ -397,15 +652,48 @@ def main():
                         help="target frame submission rate (default: 30)")
     parser.add_argument("--clip", type=Path, default=DEFAULT_CLIP,
                         help=f"short clip path (default: {DEFAULT_CLIP})")
+    parser.add_argument("--clips-dir", type=Path, default=None,
+                        help="BATCH MODE: stream every *.mp4 in this directory "
+                        "through the real web protocol and report predictions "
+                        "(sidecar .json from record_clips.py supplies the gloss)")
+    parser.add_argument("--quality", type=int, default=JPEG_QUALITY,
+                        help=f"JPEG quality 1-100 (default: {JPEG_QUALITY})")
+    parser.add_argument("--size", type=_parse_size, default=(WIDTH, HEIGHT),
+                        help="capture size WxH (default: 256x192)")
+    parser.add_argument("--drop-rate", type=float, default=0.0,
+                        help="simulated network fraction of dropped frames 0-1 "
+                        "(default: 0)")
+    parser.add_argument("--delay-ms", type=float, default=0.0,
+                        help="simulated per-frame network delay in ms "
+                        "(default: 0)")
     args = parser.parse_args()
     if args.seconds <= 0 or args.fps <= 0:
         parser.error("--seconds and --fps must be positive")
-    clip_path = args.clip.resolve()
-    if not clip_path.is_file():
-        parser.error(f"clip not found: {clip_path}")
+    if not 0.0 <= args.drop_rate < 1.0:
+        parser.error("--drop-rate must be in [0, 1)")
+    if not 0.0 <= args.delay_ms <= 2000.0:
+        parser.error("--delay-ms must be in [0, 2000]")
     base = _base_url(args.url)
     try:
-        report = run_benchmark(base, clip_path, args.seconds, args.fps)
+        if args.clips_dir is not None:
+            clips_dir = args.clips_dir.resolve()
+            if not clips_dir.is_dir():
+                parser.error(f"clips directory not found: {clips_dir}")
+            clips = sorted(clips_dir.glob("*.mp4"))
+            if not clips:
+                parser.error(f"no .mp4 clips in {clips_dir}")
+            rows = _batch_mode(base, clips, args.fps, args.quality, args.size,
+                               args.drop_rate, args.delay_ms)
+            out_path = clips_dir / "batch_report.json"
+            out_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+            print(f"wrote {out_path}")
+            return
+        clip_path = args.clip.resolve()
+        if not clip_path.is_file():
+            parser.error(f"clip not found: {clip_path}")
+        report = run_benchmark(base, clip_path, args.seconds, args.fps,
+                               quality=args.quality, size=args.size,
+                               drop_rate=args.drop_rate, delay_ms=args.delay_ms)
     except (OSError, RuntimeError, ValueError, TimeoutError) as error:
         parser.exit(1, f"benchmark failed: {type(error).__name__}: {error}\n")
     _print_report(report)
