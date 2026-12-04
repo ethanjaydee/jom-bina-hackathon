@@ -24,6 +24,8 @@ const CHEST_TOP_OFFSET_SW = 0.35;
 const CHEST_HALF_WIDTH_SW = 0.95;
 
 /** HolisticLandmarker result -> (258,) Float32Array (preallocated). */
+let _dbgOnce = false; 
+
 export function extractHolistic(res, out) {
   out.fill(0);
   const pose = res.landmarks && res.landmarks[0];
@@ -37,6 +39,11 @@ export function extractHolistic(res, out) {
   }
   writeHand(out, LEFT_HAND_BASE, res.leftHandLandmarks && res.leftHandLandmarks[0]);
   writeHand(out, RIGHT_HAND_BASE, res.rightHandLandmarks && res.rightHandLandmarks[0]);
+  if (!_dbgOnce && (isHandBlockPresent(out, LEFT_HAND_BASE) || isHandBlockPresent(out, RIGHT_HAND_BASE))) {
+    _dbgOnce = true;
+    console.log("holistic keys:", Object.keys(res),
+                "pose block has data:", out.slice(0, 132).some(v => v !== 0));
+  }
   return out;
 }
 
@@ -80,6 +87,7 @@ export function extractPoseHands(poseLms, hands, out) {
     used[slot === LEFT_HAND_BASE ? "left" : "right"] = true;
     writeHand(out, slot, lms);
   }
+  
   return out;
 }
 
