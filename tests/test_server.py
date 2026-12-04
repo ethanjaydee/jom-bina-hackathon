@@ -10,6 +10,7 @@ import threading
 import time
 import unittest.mock as mock
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -41,6 +42,7 @@ def client():
     # reset shared state between tests
     with STATE.lock:
         STATE.glosses = []
+        STATE.gloss_generation = 0
         STATE.current_sign = None
         STATE.status = "idle"
         STATE.malay_sentence = ""
@@ -48,6 +50,7 @@ def client():
         STATE.sentence_id = 0
         STATE.translating = False
         STATE.mode = "BIM"
+        STATE.gating_state = "ready"
         STATE.frame_jpeg = None
         STATE.spelled_word = ""
         STATE.spell_letter = None
@@ -474,6 +477,7 @@ class TestState:
         assert s["translation_source"] == ""
         assert s["sentence_id"] == 0
         assert s["mode"] == "BIM"
+        assert s["gating_state"] == "ready"
         # camera state machine fields (rapid-toggle fix)
         assert s["camera_state"] == "STOPPED"
         assert s["inference_active"] is False
@@ -497,6 +501,17 @@ class TestState:
         s = client.get("/api/state").json()
         assert s["mode"] == "ASL"
         assert s["current_sign"]["confidence"] == 0.94
+
+    def test_api_state_tracks_websocket_gating_state(self, client):
+        response = server._stream_payload({
+            "ok": True,
+            "gating_state": "registered",
+            "glosses": [],
+            "raw_top_sign": None,
+            "hands_present": False,
+        })
+        assert response["gating_state"] == "registered"
+        assert client.get("/api/state").json()["gating_state"] == "registered"
 
 
 # ---------------------------------------------------------------------------
@@ -904,7 +919,8 @@ class TestSpellCommit:
         assert r.status_code == 200
         body = r.json()
         assert body["ok"] is True and body["word"] == "ALI"
-        assert "ALI" in body["glosses"]
+        assert body["glosses"] == []
+        assert STATE.malay_sentence == "Nama saya Ali."
         s = client.get("/api/state").json()
         assert s["spelled_word"] == ""      # buffer cleared after commit
 
@@ -1020,6 +1036,7 @@ class TestTranslate:
                 threading.Event().wait(0.02)
         s = client.get("/api/state").json()
         assert s["malay_sentence"] == "Saya mengalami sakit kepala."
+        assert s["glosses"] == []
         assert s["translation_source"] == "ilmu"
         assert s["status"] == "ready"
 
@@ -1044,6 +1061,54 @@ class TestTranslate:
         s = client.get("/api/state").json()
         assert s["translation_source"] == "fallback"
         assert s["sentence_id"] == 1
+        assert s["glosses"] == []
+        assert s["malay_sentence"] == "saya suka makan."
+
+    def test_in_flight_translation_preserves_new_glosses(self, client):
+        started = threading.Event()
+        release = threading.Event()
+        predictor = SimpleNamespace(
+            lock=threading.RLock(), committed=["SAYA", "SAKIT"])
+        with STATE.lock:
+            STATE.glosses = ["SAYA", "SAKIT"]
+
+        def delayed_translate(_glosses, source_lang="bim"):
+            started.set()
+            assert release.wait(5)
+            return "Saya sakit."
+
+        with mock.patch.object(server, "FRAME_PREDICTOR", predictor), \
+             mock.patch.object(server.translator, "ILMU_API_KEY", "test-key"), \
+             mock.patch.object(server.translator, "translate", delayed_translate):
+            r = client.post("/api/translate")
+            assert r.status_code == 200 and started.wait(2)
+            with STATE.lock:
+                STATE.glosses.extend(["SAYA", "AIR"])
+            predictor.committed.extend(["SAYA", "AIR"])
+            release.set()
+            for _ in range(100):
+                with STATE.lock:
+                    if not STATE.translating:
+                        break
+                threading.Event().wait(0.02)
+
+        s = client.get("/api/state").json()
+        assert s["glosses"] == ["SAYA", "AIR"]
+        assert s["malay_sentence"] == "Saya sakit."
+        assert s["sentence_id"] == 1
+        assert predictor.committed == ["SAYA", "AIR"]
+
+    def test_empty_translation_keeps_glosses_and_previous_sentence(self, client):
+        with STATE.lock:
+            STATE.glosses = ["SAYA", "SAKIT"]
+            STATE.malay_sentence = "Ayat lama."
+            STATE.sentence_id = 4
+        with mock.patch.object(server.translator, "translate", return_value=""):
+            assert _run_translation(["SAYA", "SAKIT"]) is False
+        s = client.get("/api/state").json()
+        assert s["glosses"] == ["SAYA", "SAKIT"]
+        assert s["malay_sentence"] == "Ayat lama."
+        assert s["sentence_id"] == 4
 
 
 # ---------------------------------------------------------------------------
@@ -1340,6 +1405,10 @@ class TestServerLandmarkOverlay:
         # the top-left WordHud card)
         assert "bottom-3 left-3" in demo
         assert "top-3 left-3" not in demo
+        assert "audio visualizer bars corner" not in demo
+        assert "Raise your hands above your shoulders to register a word." in demo
+        assert "live.gating_state === \"registered\"" in demo
+        assert 'width: "min(38%, 15rem)"' in demo
         assert "FPS •" in demo and "latencyMs" in demo
 
 
@@ -1712,7 +1781,8 @@ class TestPredictFrameEndToEnd:
         # full response contract fields
         for key in ("seq", "current_sign", "confidence", "raw_top_sign",
                     "raw_confidence", "glosses", "spelled_word",
-                    "malay_sentence", "status", "sentence_id", "landmarks"):
+                    "malay_sentence", "status", "sentence_id", "gating_state",
+                    "landmarks"):
             assert key in r, key
         assert r["seq"] == 1000 + len(clip) - 1       # echoed back
         assert r["mode"] == "ASL"
@@ -1911,8 +1981,8 @@ class TestWsStream:
 
     CONTRACT = ("ok", "mode", "current_sign", "confidence", "raw_top_sign",
                 "raw_confidence", "glosses", "spelled_word",
-                "malay_sentence", "status", "sentence_id", "hands_present",
-                "landmarks")
+                "malay_sentence", "status", "sentence_id", "gating_state",
+                "hands_present", "landmarks")
 
     def test_binary_frames_stream_full_contract(self, live_server):
         """Binary JPEG in -> one compact JSON payload out per frame, with

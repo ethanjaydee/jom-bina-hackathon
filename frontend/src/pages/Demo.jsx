@@ -615,13 +615,30 @@ export default function Demo() {
                   </div>
                 )}
 
-                {/* audio visualizer bars corner */}
-                <div className="absolute bottom-3 right-3 z-10 flex items-center gap-1 pointer-events-none">
-                  <span className="w-1 h-3 rounded-full" style={{ background: "#2dd4bf" }} />
-                  <span className="w-1 h-5 rounded-full" style={{ background: "#facc15" }} />
-                  <span className="w-1 h-4 rounded-full" style={{ background: "#22d3ee" }} />
-                  <span className="w-1 h-2 rounded-full" style={{ background: "#2dd4bf" }} />
-                </div>
+                {effectiveActive && mode !== "Spell" && (
+                  <div
+                    className="absolute bottom-3 right-3 z-10 pointer-events-none font-label-sm"
+                    aria-live="polite"
+                    style={{
+                      width: "min(38%, 15rem)",
+                      padding: "0.35rem 0.5rem",
+                      borderRadius: "0.5rem",
+                      border: "1px solid rgba(255,255,255,0.18)",
+                      background: "rgba(5,8,24,0.76)",
+                      backdropFilter: "blur(6px)",
+                      WebkitBackdropFilter: "blur(6px)",
+                      color: "rgba(255,255,255,0.94)",
+                      textAlign: "right",
+                      lineHeight: 1.3,
+                      textShadow: "0 1px 3px rgba(0,0,0,0.95)",
+                      overflowWrap: "anywhere",
+                    }}
+                  >
+                    {live.gating_state === "registered"
+                      ? "Lower your hands"
+                      : "Raise your hands above your shoulders to register a word. Lower them to get ready for the next word."}
+                  </div>
+                )}
 
                 {/* Live server latency and FPS, clear of the WordHud. */}
                 {effectiveActive && (

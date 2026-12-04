@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import demo
-from conftest import FakeRes, fake_hand, fake_pose, synth_clip
+from conftest import FakeLandmark, FakeRes, fake_hand, fake_pose, synth_clip
 from train import SignNet
 
 
@@ -35,18 +35,26 @@ class TestExtract:
 # hands_raised()
 # ---------------------------------------------------------------------------
 class TestHandsRaised:
+    @staticmethod
+    def pose_with_wrists(left_y=0.8, right_y=0.8):
+        pose = fake_pose()
+        pose[15] = FakeLandmark(0.4, left_y, 0.0, 0.9)
+        pose[16] = FakeLandmark(0.6, right_y, 0.0, 0.9)
+        return pose
+
     def test_no_hands(self):
-        assert demo.hands_raised(FakeRes(fake_pose(), None, None)) is False
+        assert demo.hands_raised(FakeRes(self.pose_with_wrists(), None, None)) is False
 
     def test_raised_hand(self):
-        assert demo.hands_raised(FakeRes(fake_pose(), fake_hand(0.2), None)) is True
+        assert demo.hands_raised(FakeRes(
+            self.pose_with_wrists(left_y=0.2), fake_hand(0.2), None)) is True
 
     def test_lowered_hand(self):
-        assert demo.hands_raised(FakeRes(fake_pose(), fake_hand(1.0), None)) is False
+        assert demo.hands_raised(FakeRes(
+            self.pose_with_wrists(left_y=0.8), fake_hand(1.0), None)) is False
 
-    def test_hand_without_pose_counts_as_raised(self):
-        # documented default: no pose -> any hand counts as raised
-        assert demo.hands_raised(FakeRes(None, fake_hand(1.0), None)) is True
+    def test_hand_without_pose_is_not_raised(self):
+        assert demo.hands_raised(FakeRes(None, fake_hand(0.2), None)) is False
 
 
 # ---------------------------------------------------------------------------

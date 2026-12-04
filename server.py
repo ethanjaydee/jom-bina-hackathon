@@ -50,9 +50,10 @@ import profiling
 from demo import (GLOSS_FAST_CONF, GLOSS_HOLD_FAST_SECONDS,  # noqa: F401
                   GLOSS_HOLD_GRACE_SECONDS, GLOSS_HOLD_SECONDS,  # noqa: F401
                   GLOSS_MIN_AGREE, GLOSS_SWITCH_LOCKOUT_SECONDS,  # noqa: F401
-                  TASK_MODEL,
-                  GlossHoldTracker, SignSegmenter, SentenceBuilder, classify,
-                  draw_overlay, extract, hands_raised, mp_draw, mp_hand_conn)
+                  LOWER_DEBOUNCE_SECONDS, LOWER_MARGIN, RAISE_MARGIN,  # noqa: F401
+                  TASK_MODEL, GlossHoldTracker, RaiseHandsGate, SignSegmenter,
+                  SentenceBuilder, classify, draw_overlay, extract,
+                  hands_raised, mp_draw, mp_hand_conn)
 from train import SignNet, normalize as normalize_258, resample
 from train_asl import ASLDataset  # noqa: F401  (kept importable for tests)
 from train_spell import SpellMLP
@@ -115,6 +116,7 @@ class AppState:
     def __init__(self):
         self.lock = threading.Lock()
         self.glosses = []            # raw glosses of the current sentence
+        self.gloss_generation = 0     # invalidates an in-flight clear after /api/clear
         self.current_sign = None     # (gloss, confidence) of the last classified clip
         self.status = "idle"         # idle | detecting | translating | ready
         self.malay_sentence = ""     # last translated sentence
@@ -125,6 +127,7 @@ class AppState:
         self.frame_event = threading.Event()  # set whenever a frame lands
         self.translating = False     # a translation request is in flight
         self.mode = "BIM"            # recognition mode: BIM | ASL | SPELL (UI toggle)
+        self.gating_state = "ready"  # ready | raised | registered (BIM/ASL)
         self.spelled_word = ""       # live fingerspelling buffer (Spell mode)
         self.spell_letter = None     # (letter, confidence) currently held under the hand
         self.landmarks = None        # last landmarks JSON snapshot for canvas overlays
@@ -145,6 +148,7 @@ def _snapshot():
             "translation_source": STATE.translation_source,
             "sentence_id": STATE.sentence_id,
             "mode": STATE.mode,
+            "gating_state": STATE.gating_state,
             "spelled_word": STATE.spelled_word,
             "spell_letter": dict(zip(("letter", "confidence"), STATE.spell_letter))
             if STATE.spell_letter else None,
@@ -211,16 +215,19 @@ def _landmarks_json(res, frame):
 # ----------------------------------------------------------------------------
 # Translation (runs on the calling thread's request, but off the camera thread)
 # ----------------------------------------------------------------------------
-def _run_translation(glosses, source_lang="bim"):
+def _run_translation(glosses, source_lang="bim", gloss_generation=None):
     """Translate glosses -> Malay sentence and publish the result. Thread-safe.
 
     source_lang: "bim" (BIM glosses, Malay keywords) or "asl" (ASL glosses,
-    English keywords). Never raises: any failure (network, API error) leaves
-    state consistent and simply produces no new sentence.
+    English keywords). API exceptions use the offline sentence fallback;
+    empty results leave the current sentence and glosses untouched.
     """
+    glosses = list(glosses or [])
     with STATE.lock:
         if STATE.translating:
             return False
+        if gloss_generation is None:
+            gloss_generation = STATE.gloss_generation
         STATE.translating = True
         STATE.status = "translating"
     try:
@@ -230,17 +237,38 @@ def _run_translation(glosses, source_lang="bim"):
         except Exception as e:
             print(f"translation error: {type(e).__name__}: {e}", file=sys.stderr)
             sentence = translator.offline_fallback(glosses)
-        source = "ilmu" if used_key and sentence != translator.offline_fallback(glosses) \
-            else "fallback"
-        with STATE.lock:
+        fallback_sentence = translator.offline_fallback(glosses)
+        if not sentence or not sentence.strip():
+            return False
+        source = "ilmu" if used_key and sentence != fallback_sentence else "fallback"
+        predictor = FRAME_PREDICTOR
+
+        def publish():
+            if STATE.gloss_generation == gloss_generation:
+                if STATE.glosses[:len(glosses)] == glosses:
+                    del STATE.glosses[:len(glosses)]
+                if predictor is not None \
+                        and predictor.committed[:len(glosses)] == glosses:
+                    del predictor.committed[:len(glosses)]
             STATE.malay_sentence = sentence
             STATE.translation_source = source
             STATE.sentence_id += 1
             STATE.status = "ready"
+
+        if predictor is None:
+            with STATE.lock:
+                publish()
+        else:
+            with predictor.lock:
+                with STATE.lock:
+                    publish()
         return True
     finally:
         with STATE.lock:
             STATE.translating = False
+            if STATE.status == "translating":
+                STATE.status = "ready" if STATE.malay_sentence else (
+                    "detecting" if STATE.glosses else "idle")
 
 
 # ----------------------------------------------------------------------------
@@ -525,6 +553,7 @@ class FramePredictor:
         self.frame_count = 0   # frames since the last inference
         self.last_top = None   # (sign, conf) of the last model output
         self.hold = GlossHoldTracker()   # wall-clock gloss hold gate
+        self.raise_gate = RaiseHandsGate()
         self.committed = []    # words committed to the current sentence
         self.last_hands_at = None   # wall time of the last hand-present frame
         self.spell = SpellTracker()
@@ -672,7 +701,8 @@ class FramePredictor:
                             "raw_confidence": self.last_top[1] if self.last_top else 0.0,
                             "glosses": list(self.committed),
                             "sentence_done": None,
-                            "hands_present": False}
+                            "hands_present": False,
+                            "gating_state": self.raise_gate.state}
                 mode = self._mode()
 
                 # 2D landmark snapshot for the /demo overlay canvas (no ML in
@@ -688,6 +718,9 @@ class FramePredictor:
                     is_spell = True
                     clip = None
                 else:
+                    self.raise_gate.update(res.pose_landmarks, now)
+                    if not self.raise_gate.can_register:
+                        self.hold.hands_left()
                     is_spell = False
                     spell_vec = None
                     t_feature = profiling.start("feature_build")
@@ -796,6 +829,7 @@ class FramePredictor:
                 "glosses": _snapshot()["glosses"],
                 "sentence_done": done,
                 "hands_present": letter is not None,
+                "gating_state": self.raise_gate.state,
             }
 
     def _infer_and_apply(self, clip, now):
@@ -829,9 +863,12 @@ class FramePredictor:
             self.last_top = (sign, round(float(conf), 4))
             conf_min = (worker.asl_conf_min if mode == "ASL"
                         and worker.asl_model is not None else worker.bim_conf_min)
+            if not self.raise_gate.can_register:
+                self.hold.hands_left()
+                return self._sequence_status(now)
             t_gloss = profiling.start("gloss_logic")
             registered = self.hold.update(sign, float(conf), conf_min, now)
-            if registered:
+            if registered and self.raise_gate.register():
                 self.committed.append(registered)
             result = self._sequence_status(now)
             profiling.stop(t_gloss)
@@ -847,6 +884,7 @@ class FramePredictor:
             "glosses": list(self.committed),
             "sentence_done": done,
             "hands_present": bool(self.buffer) and self._hands_present(self.buffer[-1]),
+            "gating_state": self.raise_gate.state,
         }
 
     def status(self):
@@ -1945,6 +1983,7 @@ def set_mode(body: ModeBody):
                             "(run train_spell.py)"}, status_code=400)
     with STATE.lock:
         STATE.mode = mode
+        STATE.gating_state = "ready"
         if mode != "SPELL":
             STATE.spelled_word = ""
             STATE.spell_letter = None
@@ -2167,18 +2206,22 @@ async def predict_frame(file: UploadFile = File(...), seq: int = Form(0)):
     # publish the live Top-1 (pre-threshold) for the HUD
     with STATE.lock:
         mode = STATE.mode
+        STATE.gating_state = result.get("gating_state", STATE.gating_state)
         if result.get("raw_top_sign"):
             STATE.current_sign = (result["raw_top_sign"],
                                   result.get("raw_confidence", 0.0))
         if mode != "SPELL" and result.get("glosses"):
             STATE.glosses = list(result["glosses"])
+        gloss_generation = STATE.gloss_generation
 
     done = result.get("sentence_done")
     if done:
         lang = "asl" if (mode == "ASL" and WORKER is not None
                          and WORKER.asl_model is not None) else "bim"
         threading.Thread(target=_run_translation, args=(done,),
-                         kwargs={"source_lang": lang}, daemon=True).start()
+                         kwargs={"source_lang": lang,
+                                 "gloss_generation": gloss_generation},
+                         daemon=True).start()
 
     # full response contract: echoed seq + raw Top-1 + committed glosses +
     # spelled word + Malay sentence + lightweight 2D overlay landmarks
@@ -2400,17 +2443,21 @@ def _stream_payload(result):
     # publish live Top-1 + committed glosses (same contract as /api/predict_frame)
     with STATE.lock:
         mode = STATE.mode
+        STATE.gating_state = result.get("gating_state", STATE.gating_state)
         if result.get("raw_top_sign"):
             STATE.current_sign = (result["raw_top_sign"],
                                   result.get("raw_confidence", 0.0))
         if mode != "SPELL" and result.get("glosses"):
             STATE.glosses = list(result["glosses"])
+        gloss_generation = STATE.gloss_generation
     done = result.get("sentence_done")
     if done:
         lang = "asl" if (mode == "ASL" and WORKER is not None
                          and WORKER.asl_model is not None) else "bim"
         threading.Thread(target=_run_translation, args=(done,),
-                         kwargs={"source_lang": lang}, daemon=True).start()
+                         kwargs={"source_lang": lang,
+                                 "gloss_generation": gloss_generation},
+                         daemon=True).start()
 
     snap = _snapshot()
     raw_top = result.get("raw_top_sign")
@@ -2429,6 +2476,7 @@ def _stream_payload(result):
         "malay_sentence": snap.get("malay_sentence"),
         "status": snap.get("status"),
         "sentence_id": snap.get("sentence_id", 0),
+        "gating_state": snap.get("gating_state", "ready"),
         "hands_present": result.get("hands_present", False),
         "landmarks": result.get("landmarks"),
     }
@@ -2482,6 +2530,7 @@ def start_camera(source: str = ""):
             if STATE.status in ("idle", "ready"):
                 STATE.status = "detecting"
             STATE.latest_pred_seq = 0
+            STATE.gating_state = "ready"
         if FRAME_PREDICTOR is not None:
             with FRAME_PREDICTOR.lock:
                 FRAME_PREDICTOR.reset_buffers()
@@ -2495,6 +2544,7 @@ def start_camera(source: str = ""):
             # a fresh camera session restarts the client's frame sequence:
             # reset the seq gate so early frames are never dropped as stale
             STATE.latest_pred_seq = 0
+            STATE.gating_state = "ready"
         if FRAME_PREDICTOR is not None:
             with FRAME_PREDICTOR.lock:
                 FRAME_PREDICTOR.reset_buffers()
@@ -2520,6 +2570,7 @@ def camera_stop_beacon():
 @app.post("/api/clear")
 def clear():
     with STATE.lock:
+        STATE.gloss_generation += 1
         STATE.glosses = []
         STATE.current_sign = None
         STATE.malay_sentence = ""
@@ -2534,10 +2585,13 @@ def clear():
 def translate_now():
     with STATE.lock:
         glosses = list(STATE.glosses)
+        gloss_generation = STATE.gloss_generation
     if not glosses:
         return JSONResponse({"ok": False, "error": "no glosses to translate"}, status_code=400)
     # run on a worker thread so an 8s API call never blocks the HTTP response
-    threading.Thread(target=_run_translation, args=(glosses,), daemon=True).start()
+    threading.Thread(target=_run_translation, args=(glosses,),
+                     kwargs={"gloss_generation": gloss_generation},
+                     daemon=True).start()
     return {"ok": True, "status": "translating"}
 
 

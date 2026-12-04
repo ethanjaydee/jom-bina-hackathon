@@ -54,9 +54,9 @@ CAMERA = 0
 CONF_MIN = 0.0         # signs below this confidence are dropped. 0 = always keep the most likely
                        # word. Raise it (e.g. 0.15) if random movements turn into words.
 LOW_CONF = 0.50        # a guess below this is only marked with a ? on screen
-RAISE_FACTOR = 1.3     # hands count as "raised" above shoulders + this * shoulder width.
-                       # Hands resting on your desk should NOT count: raise it if they do not
-                       # trigger recording when you sign, lower it if resting hands trigger it.
+RAISE_MARGIN = 0.005   # wrist must clear its shoulder by 0.5% of shoulder width
+LOWER_MARGIN = 0.05    # hysteresis before both wrists count as lowered
+LOWER_DEBOUNCE_SECONDS = 0.15
 START_FRAMES = 3       # raised frames in a row before recording starts
 END_FRAMES = 10        # not-raised frames in a row that end a sign
 PRE_ROLL = 5           # frames kept from just before the sign started
@@ -120,16 +120,90 @@ def extract(res) -> np.ndarray:
     return np.concatenate([pose, hand(res.left_hand_landmarks), hand(res.right_hand_landmarks)])
 
 
+def pose_wrist_status(pose_landmarks):
+    """Return (raised, lowered) from same-side pose wrist/shoulder slots.
+
+    Missing or low-visibility landmarks are unknown, never inferred from a
+    hand slot or another body side.
+    """
+    if not pose_landmarks or len(pose_landmarks) <= 16:
+        return False, False
+
+    def point(index):
+        landmark = pose_landmarks[index]
+        if landmark is None:
+            return None
+        visibility = getattr(landmark, "visibility", 1.0)
+        x, y = getattr(landmark, "x", None), getattr(landmark, "y", None)
+        if visibility < 0.5 or x is None or y is None \
+                or not np.isfinite(x) or not np.isfinite(y):
+            return None
+        return float(x), float(y)
+
+    left_shoulder, right_shoulder = point(11), point(12)
+    left_wrist, right_wrist = point(15), point(16)
+    if not left_shoulder or not right_shoulder:
+        return False, False
+    shoulder_width = abs(left_shoulder[0] - right_shoulder[0])
+    if shoulder_width <= 1e-4:
+        return False, False
+
+    raised = (
+        bool(left_wrist and left_wrist[1] <
+             left_shoulder[1] - RAISE_MARGIN * shoulder_width)
+        or bool(right_wrist and right_wrist[1] <
+                right_shoulder[1] - RAISE_MARGIN * shoulder_width)
+    )
+    lowered = bool(left_wrist and right_wrist and
+        left_wrist[1] > left_shoulder[1] + LOWER_MARGIN * shoulder_width
+        and right_wrist[1] > right_shoulder[1] + LOWER_MARGIN * shoulder_width
+    )
+    return raised, lowered
+
+
 def hands_raised(res) -> bool:
-    wrists = [h[0].y for h in (res.left_hand_landmarks, res.right_hand_landmarks) if h]
-    if not wrists:
-        return False
-    if not res.pose_landmarks:
+    raised, _ = pose_wrist_status(getattr(res, "pose_landmarks", None))
+    return raised
+
+
+class RaiseHandsGate:
+    """One BIM/ASL gloss per raise, re-armed after a debounced lowering."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.state = "ready"
+        self.raised_now = False
+        self.lowered_since = None
+
+    def update(self, pose_landmarks, now):
+        self.raised_now, lowered = pose_wrist_status(pose_landmarks)
+        if self.state == "ready":
+            if self.raised_now:
+                self.state = "raised"
+            return self.state
+
+        if lowered:
+            if self.lowered_since is None:
+                self.lowered_since = now
+            elif now - self.lowered_since >= LOWER_DEBOUNCE_SECONDS:
+                self.state = "ready"
+                self.lowered_since = None
+        else:
+            self.lowered_since = None
+        return self.state
+
+    @property
+    def can_register(self):
+        return self.state == "raised" and self.raised_now
+
+    def register(self):
+        if not self.can_register:
+            return False
+        self.state = "registered"
+        self.lowered_since = None
         return True
-    p = res.pose_landmarks
-    shoulder_y = (p[11].y + p[12].y) / 2
-    width = abs(p[11].x - p[12].x)
-    return min(wrists) < shoulder_y + RAISE_FACTOR * width
 
 
 # Arm-anchored overlay drawing: the SAME MediaPipe draw_landmarks() look

@@ -14,6 +14,7 @@ const INITIAL = {
   translation_source: "",
   sentence_id: 0,
   mode: "BIM",
+  gating_state: "ready",
   spelled_word: "",
   spell_letter: null,
 };

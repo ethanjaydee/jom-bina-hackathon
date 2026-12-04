@@ -103,9 +103,9 @@ class TestSlotAssignment:
         res, _ = synthetic_anatomy(lw=(0.30, 0.20), rw=(0.70, 0.60))
         assert hands_raised(res) is True   # left hand up, right down
         res2, _ = synthetic_anatomy(lw=(0.30, 0.60), rw=(0.70, 0.60))
-        # both down but within RAISE_FACTOR * width of the shoulder line
-        # (0.45 + 1.3 * 0.24 = 0.762): 0.60 < 0.762 -> still "raised"
-        assert hands_raised(res2) is True
+        # A wrist must be above its same-side shoulder by RAISE_MARGIN;
+        # hands at y=0.60 are below both shoulders at y=0.45.
+        assert hands_raised(res2) is False
 
 
 class TestOverlayIndexStability:
