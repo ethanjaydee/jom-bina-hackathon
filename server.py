@@ -50,7 +50,7 @@ import profiling
 from demo import (GLOSS_FAST_CONF, GLOSS_HOLD_FAST_SECONDS,  # noqa: F401
                   GLOSS_HOLD_GRACE_SECONDS, GLOSS_HOLD_SECONDS,  # noqa: F401
                   GLOSS_MIN_AGREE, GLOSS_SWITCH_LOCKOUT_SECONDS,  # noqa: F401
-                  LOWER_DEBOUNCE_SECONDS, LOWER_MARGIN, RAISE_MARGIN,  # noqa: F401
+                  LOWER_DEBOUNCE_SECONDS, SIGNING_ZONE_MAX_Y,  # noqa: F401
                   TASK_MODEL, GlossHoldTracker, RaiseHandsGate, SignSegmenter,
                   SentenceBuilder, classify, draw_overlay, extract,
                   hands_raised, mp_draw, mp_hand_conn)
@@ -696,6 +696,9 @@ class FramePredictor:
                 if res is None:
                     # graph missing/rebuilding THIS frame only: transient,
                     # the next frame gets a fresh graph
+                    if self._mode() != "SPELL":
+                        self.raise_gate.update(None, now)
+                        self.hold.hands_left()
                     return {"ok": True, "transient": True,
                             "raw_top_sign": self.last_top[0] if self.last_top else None,
                             "raw_confidence": self.last_top[1] if self.last_top else 0.0,
@@ -718,7 +721,7 @@ class FramePredictor:
                     is_spell = True
                     clip = None
                 else:
-                    self.raise_gate.update(res.pose_landmarks, now)
+                    self.raise_gate.update(res, now)
                     if not self.raise_gate.can_register:
                         self.hold.hands_left()
                     is_spell = False

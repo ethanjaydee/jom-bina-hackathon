@@ -53,8 +53,9 @@ class TestHandsRaised:
         assert demo.hands_raised(FakeRes(
             self.pose_with_wrists(left_y=0.8), fake_hand(1.0), None)) is False
 
-    def test_hand_without_pose_is_not_raised(self):
-        assert demo.hands_raised(FakeRes(None, fake_hand(0.2), None)) is False
+    def test_hand_without_visible_hips_uses_frame_boundary(self):
+        assert demo.hands_raised(FakeRes(None, fake_hand(0.2), None)) is True
+        assert demo.hands_raised(FakeRes(None, fake_hand(0.95), None)) is False
 
 
 # ---------------------------------------------------------------------------

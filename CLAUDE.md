@@ -242,22 +242,32 @@ for remote sessions rather than interpolating or inflating the tracking FPS.
 ## Raise-to-register and translation sentence reset (2026-12-04)
 
 **Status: implemented and covered by tests.** BIM/ASL use the shared
-server-side `RaiseHandsGate` in `demo.py`'s pose-slot helpers and
-`server.py`'s `FramePredictor`; Spell retains its separate dwell tracker.
-Pose slots are anatomical and unmirrored: either wrist (15/16) must be above
-its same-side shoulder (11/12) by `RAISE_MARGIN = 0.005` (0.5% of shoulder
-width). A pending hold is cancelled as soon as neither wrist meets that raise
-condition. Once a gloss commits, the gate locks until BOTH wrists are below
-their same-side shoulder by `LOWER_MARGIN = 0.05` for
-`LOWER_DEBOUNCE_SECONDS = 0.15`; unknown/null pose slots cannot arm or unlock
-the gate. The exposed `gating_state` values are `ready`, `raised`, and
-`registered` and are included in `/api/state`, `/api/predict_frame`, and
-`/ws/stream`. The camera hint replaces the decorative four bars at the
-bottom-right; the FPS readout remains bottom-left.
+server-side `RaiseHandsGate` in `demo.py` and `server.py`'s `FramePredictor`;
+Spell retains its separate dwell tracker. The shoulder-elevation requirement
+and `RAISE_MARGIN`/`LOWER_MARGIN` are removed. A valid detected left/right
+hand activates the gate when its hand wrist (or matching pose wrist 15/16)
+is above the visible hip line (pose 23/24); if hips are not visible, the
+fallback signing-zone boundary is `y <= 0.90` of normalized frame height.
+Hands at or below the hip line or beyond that fallback boundary are inactive.
+A pending hold is cancelled when neither hand remains active. After a gloss
+commits, the gate stays locked until both hand slots are absent or inactive
+continuously for `LOWER_DEBOUNCE_SECONDS = 0.15`. Invalid hand landmarks cannot
+arm the gate or satisfy the rearm debounce; missing hips use the fallback
+boundary only when a valid hand was detected. A successful Holistic result
+with no detected hands is treated as inactive, while a failed or malformed
+observation resets the rearm debounce. The exposed `gating_state` values are
+`ready`, `raised`, and `registered` and are included in `/api/state`,
+`/api/predict_frame`, and
+`/ws/stream`. The bottom-right camera hint reads “Raise hands to sign,”
+“Signing...,” or “Registered — lower hands”; the FPS readout remains
+bottom-left.
 
-### Raise-gate validation risk
+### Historical shoulder-height validation (not the current gate)
 
-The margin sweep used the BIM validation cache
+The following measurements and class list describe the removed
+shoulder-elevation gate only. They are retained as historical measurements
+and do not indicate that these signs are rejected by the current
+signing-zone gate. The margin sweep used the BIM validation cache
 `out/cache/val_2804328385322699068_1796060853601497600_681330.pt` (1,484
 clips, 83,841 usable frames across 117 labels) and the ASL validation split in
 `data/asl_cache.pt` (32 clips, 960 usable frames across 12 of 20 labels).
@@ -268,9 +278,9 @@ With a zero margin, 23.98% of BIM and 7.50% of ASL validation frames meet the
 line; at the selected positive margin of 0.005, the rates are 23.78% and
 7.29%. The tested 0.01 and 0.02 margins admitted fewer frames, so 0.005 was
 chosen to minimize the observed loss while keeping a positive margin. These
-are frame fractions, not measured word-recognition accuracies. The many
-below-shoulder classes are a real gating risk: these signs may not register
-without changing the requested raise-first interaction.
+are frame fractions, not measured word-recognition accuracies. Under the
+removed gate, below-shoulder classes were at risk of being rejected; that
+shoulder-height limitation no longer applies.
 
 Labels with **<50%** of their usable validation frames above the shoulder at
 the selected margin (frame fraction):

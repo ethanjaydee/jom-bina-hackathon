@@ -47,6 +47,8 @@ def synthetic_anatomy(lw=(0.70, 0.40), rw=(0.30, 0.40), lh_up=True, rh_up=True,
     for idx, (x, y) in ((11, ls), (12, rs), (13, le), (14, re),
                         (15, lwp), (16, rwp)):
         pose[idx] = FakeLandmark(x, y, 0.0, 0.9)
+    pose[23] = FakeLandmark(0.62, 0.75, 0.0, 0.9)
+    pose[24] = FakeLandmark(0.38, 0.75, 0.0, 0.9)
     pose[15].visibility = l_vis
     pose[16].visibility = r_vis
 
@@ -99,13 +101,14 @@ class TestSlotAssignment:
         # a display-mirrored copy of the wrist x is 1 - x, and connecting
         # that to the SAME-side pose wrist still works (see overlay tests)
 
-    def test_hands_raised_uses_wrist_y_not_side(self):
+    def test_hands_raised_uses_hand_presence_in_signing_zone(self):
         res, _ = synthetic_anatomy(lw=(0.30, 0.20), rw=(0.70, 0.60))
-        assert hands_raised(res) is True   # left hand up, right down
+        assert hands_raised(res) is True
         res2, _ = synthetic_anatomy(lw=(0.30, 0.60), rw=(0.70, 0.60))
-        # A wrist must be above its same-side shoulder by RAISE_MARGIN;
-        # hands at y=0.60 are below both shoulders at y=0.45.
-        assert hands_raised(res2) is False
+        # Torso-level hands are below the shoulders but above the hip line.
+        assert hands_raised(res2) is True
+        res3, _ = synthetic_anatomy(lw=(0.30, 0.95), rw=(0.70, 0.95))
+        assert hands_raised(res3) is False
 
 
 class TestOverlayIndexStability:

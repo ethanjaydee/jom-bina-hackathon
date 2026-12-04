@@ -1406,7 +1406,9 @@ class TestServerLandmarkOverlay:
         assert "bottom-3 left-3" in demo
         assert "top-3 left-3" not in demo
         assert "audio visualizer bars corner" not in demo
-        assert "Raise your hands above your shoulders to register a word." in demo
+        assert '"Raise hands to sign"' in demo
+        assert '"Signing..."' in demo
+        assert '"Registered — lower hands"' in demo
         assert "live.gating_state === \"registered\"" in demo
         assert 'width: "min(38%, 15rem)"' in demo
         assert "FPS •" in demo and "latencyMs" in demo

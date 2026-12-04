@@ -635,8 +635,10 @@ export default function Demo() {
                     }}
                   >
                     {live.gating_state === "registered"
-                      ? "Lower your hands"
-                      : "Raise your hands above your shoulders to register a word. Lower them to get ready for the next word."}
+                      ? "Registered — lower hands"
+                      : live.gating_state === "raised"
+                        ? "Signing..."
+                        : "Raise hands to sign"}
                   </div>
                 )}
 

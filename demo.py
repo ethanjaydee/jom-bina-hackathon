@@ -54,9 +54,8 @@ CAMERA = 0
 CONF_MIN = 0.0         # signs below this confidence are dropped. 0 = always keep the most likely
                        # word. Raise it (e.g. 0.15) if random movements turn into words.
 LOW_CONF = 0.50        # a guess below this is only marked with a ? on screen
-RAISE_MARGIN = 0.005   # wrist must clear its shoulder by 0.5% of shoulder width
-LOWER_MARGIN = 0.05    # hysteresis before both wrists count as lowered
 LOWER_DEBOUNCE_SECONDS = 0.15
+SIGNING_ZONE_MAX_Y = 0.90
 START_FRAMES = 3       # raised frames in a row before recording starts
 END_FRAMES = 10        # not-raised frames in a row that end a sign
 PRE_ROLL = 5           # frames kept from just before the sign started
@@ -120,54 +119,70 @@ def extract(res) -> np.ndarray:
     return np.concatenate([pose, hand(res.left_hand_landmarks), hand(res.right_hand_landmarks)])
 
 
-def pose_wrist_status(pose_landmarks):
-    """Return (raised, lowered) from same-side pose wrist/shoulder slots.
-
-    Missing or low-visibility landmarks are unknown, never inferred from a
-    hand slot or another body side.
-    """
-    if not pose_landmarks or len(pose_landmarks) <= 16:
-        return False, False
-
-    def point(index):
-        landmark = pose_landmarks[index]
-        if landmark is None:
-            return None
+def _landmark_point(landmark, visibility_required=False):
+    if landmark is None:
+        return None
+    x, y = getattr(landmark, "x", None), getattr(landmark, "y", None)
+    if x is None or y is None or not np.isfinite(x) or not np.isfinite(y):
+        return None
+    if not 0.0 <= x <= 1.0 or not 0.0 <= y <= 1.0:
+        return None
+    if visibility_required:
         visibility = getattr(landmark, "visibility", 1.0)
-        x, y = getattr(landmark, "x", None), getattr(landmark, "y", None)
-        if visibility < 0.5 or x is None or y is None \
-                or not np.isfinite(x) or not np.isfinite(y):
+        if visibility is not None and visibility < 0.5:
             return None
-        return float(x), float(y)
+    return float(x), float(y)
 
-    left_shoulder, right_shoulder = point(11), point(12)
-    left_wrist, right_wrist = point(15), point(16)
-    if not left_shoulder or not right_shoulder:
-        return False, False
-    shoulder_width = abs(left_shoulder[0] - right_shoulder[0])
-    if shoulder_width <= 1e-4:
+
+def _hand_in_signing_zone(pose_landmarks, hand_landmarks, wrist_index):
+    """Return (active, known) for a detected hand and its same-side wrist."""
+    if hand_landmarks is None or len(hand_landmarks) == 0:
+        return False, True
+    if len(hand_landmarks) < 21:
         return False, False
 
-    raised = (
-        bool(left_wrist and left_wrist[1] <
-             left_shoulder[1] - RAISE_MARGIN * shoulder_width)
-        or bool(right_wrist and right_wrist[1] <
-                right_shoulder[1] - RAISE_MARGIN * shoulder_width)
-    )
-    lowered = bool(left_wrist and right_wrist and
-        left_wrist[1] > left_shoulder[1] + LOWER_MARGIN * shoulder_width
-        and right_wrist[1] > right_shoulder[1] + LOWER_MARGIN * shoulder_width
-    )
-    return raised, lowered
+    hand_points = [_landmark_point(landmark) for landmark in hand_landmarks]
+    if not any(point is not None for point in hand_points):
+        return False, False
+    wrist = hand_points[0]
+    if wrist is None and pose_landmarks and len(pose_landmarks) > wrist_index:
+        wrist = _landmark_point(pose_landmarks[wrist_index],
+                                visibility_required=True)
+    if wrist is None:
+        return False, False
+
+    hip_ys = []
+    if pose_landmarks:
+        for index in (23, 24):
+            if len(pose_landmarks) > index:
+                hip = _landmark_point(pose_landmarks[index],
+                                       visibility_required=True)
+                if hip is not None:
+                    hip_ys.append(hip[1])
+    if hip_ys:
+        return wrist[1] < sum(hip_ys) / len(hip_ys), True
+    return wrist[1] <= SIGNING_ZONE_MAX_Y, True
+
+
+def _active_hands(result):
+    """Return whether a hand is active and whether both hand slots are known."""
+    if result is None:
+        return False, False
+    pose = getattr(result, "pose_landmarks", None)
+    left_active, left_known = _hand_in_signing_zone(
+        pose, getattr(result, "left_hand_landmarks", None), 15)
+    right_active, right_known = _hand_in_signing_zone(
+        pose, getattr(result, "right_hand_landmarks", None), 16)
+    return left_active or right_active, left_known and right_known
 
 
 def hands_raised(res) -> bool:
-    raised, _ = pose_wrist_status(getattr(res, "pose_landmarks", None))
-    return raised
+    active, _ = _active_hands(res)
+    return active
 
 
 class RaiseHandsGate:
-    """One BIM/ASL gloss per raise, re-armed after a debounced lowering."""
+    """One BIM/ASL gloss per signing-zone hand presence."""
 
     def __init__(self):
         self.reset()
@@ -177,14 +192,17 @@ class RaiseHandsGate:
         self.raised_now = False
         self.lowered_since = None
 
-    def update(self, pose_landmarks, now):
-        self.raised_now, lowered = pose_wrist_status(pose_landmarks)
+    def update(self, result, now):
+        self.raised_now, known = _active_hands(result)
         if self.state == "ready":
             if self.raised_now:
                 self.state = "raised"
             return self.state
 
-        if lowered:
+        if self.state == "raised" and not self.raised_now:
+            self.state = "ready"
+            self.lowered_since = None
+        elif self.state == "registered" and not self.raised_now and known:
             if self.lowered_since is None:
                 self.lowered_since = now
             elif now - self.lowered_since >= LOWER_DEBOUNCE_SECONDS:
