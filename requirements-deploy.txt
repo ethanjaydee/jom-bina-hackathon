@@ -15,3 +15,6 @@ python-multipart==0.0.34
 httpx==0.29.0
 python-dotenv==1.2.4
 edge-tts==7.4.2
+# FastAPI 0.165.x calls opentelemetry._logs.get_logger() with positional
+# version/schema_url args; opentelemetry-api 1.46.0 made them keyword-only.
+opentelemetry-api==1.45.2
