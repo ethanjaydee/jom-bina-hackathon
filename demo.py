@@ -45,6 +45,26 @@ from train import SignNet, predict_ready   # same preprocessing as training
 
 import profiling
 
+# The shared recognizer owns the sequence logic (segmentation, sentence
+# building, classify): demo.py and the server's stream path run the SAME
+# code, fed by different frame sources. Constants stay importable from
+# here (tests pin demo.<name>), with recognizer.py as the single source.
+from recognizer import (  # noqa: F401  (re-exported; tests pin demo.<name>)
+    DEFAULT_CONF_MIN,
+    END_FRAMES,
+    LOW_CONF,
+    MAX_LEN,
+    MIN_LEN,
+    PRE_ROLL,
+    SENTENCE_PAUSE,
+    START_FRAMES,
+    GestureRecognizer,
+    SentenceBuilder,
+    SignSegmenter,
+    classify,
+    clip_name,
+)
+
 # ----------------------------------------------------------------------------
 # SETTINGS (tune these while testing)
 # ----------------------------------------------------------------------------
@@ -53,15 +73,8 @@ LABELS_PATH = "out/labels.json"
 CAMERA = 0
 CONF_MIN = 0.0         # signs below this confidence are dropped. 0 = always keep the most likely
                        # word. Raise it (e.g. 0.15) if random movements turn into words.
-LOW_CONF = 0.50        # a guess below this is only marked with a ? on screen
 LOWER_DEBOUNCE_SECONDS = 0.15
 SIGNING_ZONE_MAX_Y = 0.90
-START_FRAMES = 3       # raised frames in a row before recording starts
-END_FRAMES = 10        # not-raised frames in a row that end a sign
-PRE_ROLL = 5           # frames kept from just before the sign started
-MIN_LEN = 10           # ignore clips shorter than this (accidental twitches)
-MAX_LEN = 150          # force-classify clips longer than this
-SENTENCE_PAUSE = 3.0   # seconds without signing that end a sentence
 GLOSS_HOLD_SECONDS = 0.35    # a BIM/ASL sign registers only after its top-1
                              # prediction stays stable (conf >= conf_min)
                              # for this long (wall-clock, not frame counts)
@@ -289,75 +302,6 @@ def draw_overlay(frame, res):
     hand(res.left_hand_landmarks, 15)
     hand(res.right_hand_landmarks, 16)
 
-
-# ----------------------------------------------------------------------------
-# Sign start/end detection
-# ----------------------------------------------------------------------------
-class SignSegmenter:
-    def __init__(self):
-        self.pre = deque(maxlen=PRE_ROLL)
-        self.reset()
-
-    def reset(self):
-        self.pre.clear()
-        self.clip = []
-        self.recording = False
-        self.up = 0
-        self.down = 0
-
-    def update(self, feat, raised):
-        """Feed one frame. Returns a finished clip (T,258) when a sign ends, else None."""
-        if not self.recording:
-            self.up = self.up + 1 if raised else 0
-            self.pre.append(feat)
-            if self.up >= START_FRAMES:
-                self.recording = True
-                self.clip = list(self.pre)
-                self.down = 0
-            return None
-
-        self.clip.append(feat)
-        self.down = 0 if raised else self.down + 1
-        if self.down >= END_FRAMES or len(self.clip) >= MAX_LEN:
-            keep = len(self.clip) - max(self.down - 3, 0)   # trim resting frames, keep a few
-            clip = self.clip[:keep]
-            self.reset()
-            return np.stack(clip) if len(clip) >= MIN_LEN else None
-        return None
-
-
-class SentenceBuilder:
-    """Collects recognized signs and ends the sentence after a long enough pause.
-    Each sign is its list of top-3 (word, confidence) candidates, best first."""
-
-    def __init__(self):
-        self.signs = []
-        self.last_activity = time.time()
-
-    @property
-    def words(self):
-        return [cands[0][0] for cands in self.signs]
-
-    def text(self, n=8):
-        """Last n best-guess words for the screen; a ? marks a low-confidence guess."""
-        return " ".join(w + ("?" if c < LOW_CONF else "") for w, c in (s[0] for s in self.signs[-n:]))
-
-    def add(self, cands, now):
-        self.signs.append(cands)
-        self.last_activity = now
-
-    def check(self, now, busy):
-        """Call once per frame. busy = hands raised or a sign being recorded.
-        Returns the finished sentence (list of signs) after SENTENCE_PAUSE, else None."""
-        if busy:
-            self.last_activity = now
-            return None
-        if self.signs and now - self.last_activity >= SENTENCE_PAUSE:
-            done, self.signs = self.signs, []
-            return done
-        return None
-
-
 class GlossHoldTracker:
     """Wall-clock hold gate for BIM/ASL glosses.
 
@@ -503,11 +447,6 @@ class GlossHoldTracker:
         self._release()
 
 
-def clip_name(gloss):
-    """File name for a word's audio. Must match make_voice.py."""
-    return re.sub(r"[^\w\-]+", "_", gloss)
-
-
 class Speaker:
     """Plays voice/<word>.mp3 one clip after another in a background thread.
     Uses the Windows built-in media player (MCI), so no extra packages are needed.
@@ -651,14 +590,6 @@ class SentenceTranslator:
                 self.speaker.say(w)
 
 
-@torch.no_grad()
-def classify(model, clip, classes):
-    x = predict_ready(clip)                                   # (FIXED_LEN, 351)
-    probs = torch.softmax(model(torch.from_numpy(x)[None]), 1)[0]
-    top = torch.topk(probs, min(3, len(classes)))
-    return [(classes[int(i)], float(v)) for v, i in zip(top.values, top.indices)]
-
-
 def main():
     labels_file = Path(LABELS_PATH)
     if not labels_file.is_file():
@@ -693,8 +624,10 @@ def main():
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)  # conversion + drawing than 1280x720
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)      # always grab the freshest frame
 
-    seg = SignSegmenter()
-    builder = SentenceBuilder()
+    # the SHARED recognizer: the same state machine the server's stream path
+    # runs (recognizer.py), fed here by the local webcam at the camera rate.
+    rec = GestureRecognizer(conf_min=CONF_MIN)
+    seg, builder = rec.seg, rec.builder
     speaker = Speaker(VOICE_DIR) if SPEAK_MODE != "off" else None
     translator_ui = SentenceTranslator(speaker, enabled=TRANSLATE_SENTENCES)
     previous, last_top, last_time = "", [], 0.0
@@ -728,7 +661,7 @@ def main():
             now = time.time()
             t_ext = profiling.start("extract_segment")
             raised = hands_raised(res)
-            clip = seg.update(extract(res), raised)
+            clip, done = rec.update(extract(res), raised, now)
             profiling.stop(t_ext)
             if clip is not None:
                 t_sign = profiling.start("signnet_infer")
@@ -736,13 +669,11 @@ def main():
                 profiling.stop(t_sign)
                 last_time = now
                 word, conf = last_top[0]
-                if conf >= CONF_MIN:
-                    builder.add(last_top, now)
+                if rec.commit(last_top, now):
                     if speaker and SPEAK_MODE == "word":
                         speaker.say(word)
                 print(f"{len(clip)} frames -> " + ", ".join(f"{w} {c:.2f}" for w, c in last_top))
 
-            done = builder.check(now, raised or seg.recording)
             if done:
                 previous = " ".join(s[0][0] for s in done)
                 print("sentence:", previous)
