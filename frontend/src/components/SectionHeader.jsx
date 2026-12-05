@@ -7,7 +7,7 @@ export default function SectionHeader({ eyebrow, title, description, icon = "✦
       <span className="ik-eyebrow">
         {icon} {eyebrow} {icon}
       </span>
-      <h2 className="font-body-lg font-bold text-on-surface" style={{ fontSize: "clamp(1.875rem, 4vw, 2.625rem)", lineHeight: 1.2 }}>
+      <h2 className="font-display text-on-surface" style={{ fontSize: "clamp(1.875rem, 4vw, 2.625rem)", lineHeight: 1.2, fontWeight: 500 }}>
         {title}
       </h2>
       {description && (

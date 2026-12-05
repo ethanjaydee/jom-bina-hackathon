@@ -8,6 +8,7 @@
  */
 
 import StarSphere from "./StarSphere";
+import FormingConstellations from "./FormingConstellations";
 
 // Deterministic pseudo-random placement: same sky on every render, no
 // hydration flicker, no Math.random() in the render path.
@@ -128,6 +129,10 @@ export default function Starfield() {
           }}
         />
       ))}
+
+      {/* Constellations forming dot to dot — threads travel between stars,
+          nodes pop in as reached, hold, then dissolve and repeat */}
+      <FormingConstellations />
 
       {/* Scattered twinkling star glyphs (starry-night site's .star layer) */}
       {STARS.map((s, i) => (

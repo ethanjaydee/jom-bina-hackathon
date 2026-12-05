@@ -153,6 +153,104 @@
   box-shadow: 0 0 10px 2px rgba(240, 197, 90, 0.9);
 }
 
+/* Forming constellations: one thread travels dot-to-dot through the star
+   nodes (stroke-dash draw), each node pops in with a small overshoot as
+   the line reaches it, the finished pattern holds and glows, then
+   dissolves and the cycle loops. Each pattern has its own --const-cycle
+   duration and start delay (see FormingConstellations.jsx). All keyframes
+   use fixed percentages — keyframe selectors cannot use var() — so every
+   pattern has exactly 6 nodes and shares these timelines.
+
+   Timeline of one cycle: 2%   the thread tip appears at the first star
+                          2-60%  travels star to star (one segment ≈ 9.5%)
+                          node i pops in at (2 + 9.5·i)%, right as the
+                          thread reaches it
+                          60-80% finished constellation holds and glows
+                          80-92% dissolves, 92-100% quiet before restart */
+
+@keyframes ik-const-draw {
+  0%       { stroke-dashoffset: 100; opacity: 0; }
+  2%       { stroke-dashoffset: 100; opacity: 1; }
+  60%      { stroke-dashoffset: 0;   opacity: 1; }
+  80%      { stroke-dashoffset: 0;   opacity: 1; }
+  92%, 100% { stroke-dashoffset: 0;  opacity: 0; }
+}
+.ik-constellation-path {
+  stroke-dasharray: 100;
+  stroke-dashoffset: 100;
+  animation: ik-const-draw var(--const-cycle, 18s) linear infinite;
+  animation-delay: var(--const-delay, 0s);
+  filter: drop-shadow(0 0 2px rgba(69, 198, 216, 0.6));
+}
+
+/* Node pop keyframes — one per node position (0-5), timed to the segment
+   completion points of ik-const-draw. */
+@keyframes ik-const-pop-0 {
+  0%     { opacity: 0; transform: scale(0); }
+  2%     { opacity: 1; transform: scale(1.8); }
+  4%     { transform: scale(1); }
+  80%    { opacity: 1; transform: scale(1); }
+  92%, 100% { opacity: 0; transform: scale(0.6); }
+}
+@keyframes ik-const-pop-1 {
+  0%, 11.5% { opacity: 0; transform: scale(0); }
+  13.5%  { opacity: 1; transform: scale(1.8); }
+  15.5%  { transform: scale(1); }
+  80%    { opacity: 1; transform: scale(1); }
+  92%, 100% { opacity: 0; transform: scale(0.6); }
+}
+@keyframes ik-const-pop-2 {
+  0%, 21% { opacity: 0; transform: scale(0); }
+  23%    { opacity: 1; transform: scale(1.8); }
+  25%    { transform: scale(1); }
+  80%    { opacity: 1; transform: scale(1); }
+  92%, 100% { opacity: 0; transform: scale(0.6); }
+}
+@keyframes ik-const-pop-3 {
+  0%, 30.5% { opacity: 0; transform: scale(0); }
+  32.5%  { opacity: 1; transform: scale(1.8); }
+  34.5%  { transform: scale(1); }
+  80%    { opacity: 1; transform: scale(1); }
+  92%, 100% { opacity: 0; transform: scale(0.6); }
+}
+@keyframes ik-const-pop-4 {
+  0%, 40% { opacity: 0; transform: scale(0); }
+  42%    { opacity: 1; transform: scale(1.8); }
+  44%    { transform: scale(1); }
+  80%    { opacity: 1; transform: scale(1); }
+  92%, 100% { opacity: 0; transform: scale(0.6); }
+}
+@keyframes ik-const-pop-5 {
+  0%, 49.5% { opacity: 0; transform: scale(0); }
+  51.5%  { opacity: 1; transform: scale(1.8); }
+  53.5%  { transform: scale(1); }
+  80%    { opacity: 1; transform: scale(1); }
+  92%, 100% { opacity: 0; transform: scale(0.6); }
+}
+.ik-constellation-node {
+  fill: #f0c55a;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation-name: ik-const-pop-0;
+  animation-duration: var(--const-cycle, 18s);
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+  animation-delay: var(--const-delay, 0s);
+  filter: drop-shadow(0 0 3px rgba(240, 197, 90, 0.9));
+}
+/* The polyline is child 1; the six circles are children 2-7 */
+.ik-constellation-node:nth-child(2) { animation-name: ik-const-pop-0; }
+.ik-constellation-node:nth-child(3) { animation-name: ik-const-pop-1; }
+.ik-constellation-node:nth-child(4) { animation-name: ik-const-pop-2; }
+.ik-constellation-node:nth-child(5) { animation-name: ik-const-pop-3; }
+.ik-constellation-node:nth-child(6) { animation-name: ik-const-pop-4; }
+.ik-constellation-node:nth-child(7) { animation-name: ik-const-pop-5; }
+
+.ik-constellation {
+  width: 100%;
+  height: 100%;
+}
+
 /* NOTE: no prefers-reduced-motion guard — the OS-level "animation effects"
    toggle (off by default on many Windows machines) was silently disabling
    every star animation on the site. Animations are decorative only, so
