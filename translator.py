@@ -32,6 +32,8 @@ except ImportError:
     except ImportError:
         _HTTP = None
 
+from recognizer import clean_gloss, clean_gloss_list
+
 if _HAS_DOTENV:
     load_dotenv()                      # reads .env if present, no-op otherwise
 
@@ -74,10 +76,31 @@ SYSTEM_PROMPT = (
 )
 
 
+def _normalize_glosses(glosses: list) -> list:
+    """Validate + normalize the gloss list at the translator boundary.
+
+    The translator's interface is STRINGS ONLY: entries may be plain label
+    strings or (label, conf) candidate pairs (normalized to the clean
+    top-1 label, variant suffixes like "beli_2" stripped, underscores
+    turned to spaces); anything else - a nested candidate list, a dict, a
+    number - raises TypeError so it can NEVER be str()-printed into the
+    ILMU request or the fallback sentence."""
+    try:
+        return clean_gloss_list(glosses)
+    except ValueError as e:
+        raise TypeError(f"translate(): {e}") from e
+
+
 def offline_fallback(glosses: list) -> str:
     """Readable phrase from raw glosses when the API is unavailable.
-    Never raises, works fully offline."""
-    words = [str(g).strip().replace("_", " ") for g in (glosses or []) if str(g).strip()]
+    Never raises, works fully offline. Glosses are normalized through the
+    same validated list the ILMU request uses (plain strings, variant
+    labels mapped to the base word); a non-string entry a caller smuggled
+    past the boundary is dropped, not str()-printed."""
+    try:
+        words = _normalize_glosses(glosses)
+    except TypeError:
+        return ""
     if not words:
         return ""
     is_question = any(w.upper() in QUESTION_GLOSSES for w in words)
@@ -141,10 +164,11 @@ def _gloss_meaning_reflected(sentence: str, glosses: list) -> bool:
     words = set(tokens)
     reflected = 0
     for gloss in glosses:
-        parts = [p.lower() for p in str(gloss).replace("_", " ").split()
+        label = clean_gloss(gloss) if not isinstance(gloss, str) else gloss
+        parts = [p.lower() for p in label.replace("_", " ").split()
                  if len(p) >= 3]
         if not parts:
-            parts = [str(gloss).lower()]
+            parts = [label.lower()]
         hit = any(
             w in words
             or (len(w) >= 4 and any(t.startswith(w[: max(4, len(w) - 2)])
@@ -211,14 +235,22 @@ def translate(glosses: list, source_lang: str = "bim") -> str:
     source_lang "asl": glosses are American Sign Language English keywords
     (e.g. HELP ME) and are translated into natural Malay.
 
+    The interface accepts ONLY plain gloss strings (or (label, conf) pairs,
+    normalized to their clean top-1 label): anything else raises TypeError
+    at this boundary - a candidate list, dict or number is never str()-ed
+    into the request. The ILMU request carries only the clean glosses and
+    the source language, nothing else.
+
     Uses ILMU GLM 5.3 Flash when ILMU_API_KEY is set and reachable within
-    TIMEOUT seconds; otherwise falls back to offline_fallback(). Never raises.
+    TIMEOUT seconds; otherwise falls back to offline_fallback(). Never
+    raises (except the TypeError above for a malformed gloss list).
     """
+    glosses = _normalize_glosses(glosses)
     fallback = offline_fallback(glosses)
     if not glosses or not ILMU_API_KEY:
         return fallback
     try:
-        prompt = " ".join(str(g).upper().strip() for g in glosses)
+        prompt = " ".join(g.upper().strip() for g in glosses)
         system = SYSTEM_PROMPT
         if source_lang and str(source_lang).lower() == "asl":
             system = SYSTEM_PROMPT + (
@@ -243,9 +275,9 @@ def translate(glosses: list, source_lang: str = "bim") -> str:
         text = message.get("content") or ""
         if not text.strip():
             raise ValueError("empty completion content (model hit token limit?)")
-        # log the exact gloss list sent and the raw reply (ISYARATKU_PROFILE
-        # surface; the API key is never printed)
-        print(f"ilmu request glosses={list(glosses)} source={source_lang} "
+        # log the EXACT clean gloss strings sent and the raw reply
+        # (ISYARATKU_PROFILE surface; the API key is never printed)
+        print(f"ilmu request glosses={glosses} source={source_lang} "
               f"raw_reply={text!r}", file=sys.stderr, flush=True)
         # the multi-sentence check runs on the RAW reply: a model that adds
         # a second sentence (greeting/explanation/follow-up) is rejected
