@@ -4,6 +4,75 @@
 
 - FastAPI backend: `server.py`; React/Vite frontend: `frontend/`.
 
+## Translator-input + confidence-gate fixes (2026-12-05, later session)
+
+**Bug:** the offline fallback sentence was the raw top-3 candidate lists
+(e.g. `[('saya', 0.248), ('siapa', 0.197), ...]`), and ILMU hallucinated
+the alternates (suka, siapa, adik perempuan, marah, anak) into the
+"sentence". The chips were correct - only the translator input was wrong.
+
+**Root cause 1 (candidate lists in the translator input):** commit
+`6577243b` ("server: run the web stream path on the shared recognizer")
+made `/api/predict_frame` and `_stream_payload` (the `/ws/stream` path)
+pass the recognizer's raw `sentence_done` - the SentenceBuilder's return,
+a list of per-sign TOP-3 CANDIDATE LISTS - directly to
+`_run_translation` via `args=(done,)`. Every other dispatch site
+extracted the top-1 words first; these two passed the raw lists, and
+`translator.offline_fallback`/`translate` did `str(g)` per item, printing
+whole candidate lists into the fallback sentence and the ILMU prompt.
+
+**Root cause 2 (below-gate words registering):** commit `48c7411d`
+("registration: always register the raise's top predicted word") made
+server registration CONFIDENCE-AGNOSTIC: `commit()` never rejected on
+conf_min and the lowered-hands fallback pool counted every run - so panas
+(12.9%) and saya (21.7-24.8%) registered far below the BIM gate. (The
+README's `CONF_MIN = 0.2` describes demo.py's desktop knob; the server's
+per-mode gates are BIM 0.50 / ASL 0.3435 / Spell 0.6, unchanged here.)
+
+**Fixes (models, labels, session isolation, raise-hands gating, UI
+layout, PORT 8080 untouched):**
+
+- `recognizer.py` gained the ONE gloss normalization home:
+  `clean_gloss` / `clean_gloss_list` / `gloss_conf`. A clean gloss is the
+  top-1 label string with variant suffixes stripped ("beli_2"/"marah 2"
+  -> "beli"/"marah") and underscores as spaces. Non-gloss items (dicts,
+  numbers, nested pairs, empty containers) raise ValueError - never
+  str()-printed. `GestureRecognizer.glosses` (the chips +
+  `predictor.committed` source) and `commit()` now normalize through it.
+- The conf_min gate is enforced in `commit()` itself (conf ==
+  conf_min registers; below never does) and the fallback pool
+  (`_episode_note_candidate`) counts at-or-above-gate candidates only, so
+  the normal commit, the fast path AND the register-on-lowering fallback
+  are all gated. demo.py's `conf_min=None/0.0` path is unchanged (always
+  keep the best guess).
+- `_run_translation` validates + normalizes its input at the boundary
+  (`clean_gloss_list`; a non-gloss item raises TypeError) - the
+  recognizer-driven dispatch sites (`predict_frame`, `_stream_payload`,
+  `_dispatch_sentence`, the camera thread) extract clean top-1 words
+  BEFORE dispatch; `/api/translate` and `/api/inject` return 400 on
+  non-gloss entries. The ILMU request carries only the clean glosses and
+  the source language; `translator.translate`/`offline_fallback` accept
+  only strings or (label, conf) pairs and normalize at entry (a smuggled
+  non-string is dropped, not printed).
+- Per-registered-sign DEBUG metadata (top-k candidates, confidences) is
+  kept in `FramePredictor.sign_debug` - trimmed with the translation
+  prefix, reset with Clear - and NEVER sent to the translator or shown as
+  the translation. `st.requested_glosses` / the `?debug=1` chip show
+  exactly the clean strings sent.
+- "saya saya" = two real registrations (two raise episodes both topping
+  at "saya"); append-only storage, no double-registration bug, unchanged.
+
+Tests: `tests/test_translator_input.py` (19: integration through the real
+per-session FramePredictor - the committed list is exactly
+["saya","pergi","tolong","panas","hospital"]-style strings with no
+tuples/probabilities/alternates; sentence_done candidate lists cleaned
+before dispatch; chips == translator request; publish prefix-removal on
+clean strings; translator/joiner rejection + variant normalization; conf
+gate per mode per path). `tests/test_gate_registration.py` swapped the
+two confidence-agnostic pins for the gated contract (below-gate
+registers nothing on every path; conf == conf_min registers; a following
+confident raise still registers). Full suite: 340 passed.
+
 ## Post-refactor regression fixes (2026-12-05, later session)
 
 The per-session refactor introduced three regressions; all three shared ONE
@@ -535,23 +604,23 @@ diagnostics, `raise_diag`, below):**
   still registers its best predicted word (label with the most runs,
   highest mean confidence) at the moment the hands lower. At most one
   word per raise.
-- Registration is CONFIDENCE-AGNOSTIC: the raise's top predicted word
-  always registers when the hands come back down - `GestureRecognizer
-  .commit()` never rejects on conf_min (demo.py's CONF_MIN=0.0
-  behavior), the fallback pool counts every classified run, and
-  `low_conf`/`no_candidate_yet` are diagnostics only. conf_min remains
-  in the payload (per-mode calibrated thresholds) purely as a reported
-  fact.
+- Registration is GATED by the per-mode conf_min (see the 2026-12-05
+  translator-input fix above): a top-1 below the gate never registers -
+  not on the clip commit, not on the register-on-lowering fallback (the
+  fallback pool counts at-or-above-gate candidates only; conf ==
+  conf_min registers). demo.py's CONF_MIN=0.0/None path keeps the
+  always-register behavior. `low_conf`/`no_candidate_yet` are diagnostics
+  that now explain a REJECTED word.
 - `ISYARATKU_RAISE_GATE=0` disables the gate entirely (diagnostics/repro
   comparison; the recognizer registers on clip closure alone).
 
 **Verification:** `tools/gate_repro.py` (synthetic episodes + real-clip
-replays, gate on/off); `tests/test_gate_registration.py` (16 tests: raise/
+replays, gate on/off); `tests/test_gate_registration.py` (raise/
 sign/register-once, second raise, drops, flicker, short raise, low-conf
-raise still registering, missing wrists, gate off, diagnostics); live WS
+raise NOT registering, missing wrists, gate off, diagnostics); live WS
 replays over the 20-clip reference set: gate on 13/20 top-1 = gate off
-13/20 = demo.py reference 13/20, and 20/20 clips register a word with the
-gate on (20/20 with it off).
+13/20 = demo.py reference 13/20 (measured under the previous
+confidence-agnostic contract).
 
 ### “Reason not registered” diagnostics (raise_diag)
 
@@ -569,9 +638,9 @@ not_enough_agree | hold_not_elapsed | hands_not_visible | gate_not_raised
 | locked | registered | classifying | recording | waiting_for_clip_close
 | gate_disabled`
 
-(`low_conf` and `no_candidate_yet` are informational since registration
-became confidence-agnostic - they explain a low-confidence registration,
-never block one.)
+(`low_conf` and `no_candidate_yet` are informational in the payload but
+the confidence gate is enforced since the 2026-12-05 fix - a
+low-confidence top-1 no longer registers at all.)
 
 The diagnostic is exposed as `raise_diag` in `/api/state`, the
 `/api/predict_frame` and `/ws/stream` responses, drawn by the `/demo`
