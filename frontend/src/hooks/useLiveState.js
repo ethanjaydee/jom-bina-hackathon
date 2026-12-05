@@ -15,6 +15,7 @@ const INITIAL = {
   sentence_id: 0,
   mode: "BIM",
   gating_state: "ready",
+  raise_diag: null,
   spelled_word: "",
   spell_letter: null,
 };

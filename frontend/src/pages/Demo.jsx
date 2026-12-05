@@ -264,6 +264,10 @@ export default function Demo() {
   const currentSign = live.current_sign;
   const spellLetterLive = mode === "Spell" ? live.spell_letter : null;
   const spelledWordLive = mode === "Spell" ? live.spelled_word : "";
+  // ?debug=1: the "why is nothing registering" diagnostic overlay (the
+  // server's raise_diag: gate state, reason code, zone/window/hold facts)
+  const debugInfo = new URLSearchParams(window.location.search).get("debug") === "1";
+  const raiseDiag = live.raise_diag;
 
   // ---- skeleton overlay canvas (60 FPS rAF + lerp smoothing) -------------
   // The overlay runs in its own requestAnimationFrame loop: every display
@@ -635,10 +639,43 @@ export default function Demo() {
                     }}
                   >
                     {live.gating_state === "registered"
-                      ? "Registered — lower hands"
+                      ? (raiseDiag?.reason_detail
+                          ? `${raiseDiag.reason_detail} — lower hands`
+                          : "Registered — lower hands")
                       : live.gating_state === "raised"
                         ? "Signing..."
                         : "Raise hands to sign"}
+                  </div>
+                )}
+
+                {/* ?debug=1: "why is nothing registering" diagnostic chip.
+                    Monospace, top-left, under the WordHud: one reason code +
+                    the gate/window/hold facts the server's raise_diag keeps.
+                    Not rendered at all without the flag. */}
+                {effectiveActive && debugInfo && mode !== "Spell" && raiseDiag && (
+                  <div
+                    className="absolute top-2 left-2 z-10 pointer-events-none"
+                    style={{
+                      fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      fontSize: "0.62rem",
+                      lineHeight: 1.35,
+                      color: "rgba(212,250,255,0.92)",
+                      background: "rgba(3,6,20,0.82)",
+                      border: "1px solid rgba(34,211,238,0.35)",
+                      borderRadius: "0.4rem",
+                      padding: "0.3rem 0.45rem",
+                      maxWidth: "62%",
+                      whiteSpace: "pre-line",
+                      overflowWrap: "anywhere",
+                    }}
+                  >
+                    <div style={{ color: raiseDiag.reason === "registered" ? "#4ade80" : "#facc15" }}>
+                      {`gate:${raiseDiag.gate_state} reason:${raiseDiag.reason}`}
+                    </div>
+                    <div>{`zone L ${raiseDiag.zone?.left?.in_zone ?? "–"} R ${raiseDiag.zone?.right?.in_zone ?? "–"} (L y ${raiseDiag.zone?.left?.y ?? "–"}/b ${raiseDiag.zone?.left?.boundary ?? "–"})`}</div>
+                    <div>{`win:${raiseDiag.window?.window_frames ?? 0}f rec:${raiseDiag.window?.recording ? 1 : 0} ep_open:${raiseDiag.window?.episode_open ? 1 : 0}`}</div>
+                    <div>{`top1:${raiseDiag.top1 ?? "–"} ${((raiseDiag.top_conf ?? 0)).toFixed(2)}/${raiseDiag.conf_min?.toFixed?.(2) ?? "–"} agree:${raiseDiag.agree_runs ?? 0}`}</div>
+                    <div>{`hold:${(raiseDiag.hold_elapsed ?? 0).toFixed?.(2) ?? 0}/${raiseDiag.hold_required ?? "–"}s flips/s:${raiseDiag.gate_flips_per_second ?? 0}`}</div>
                   </div>
                 )}
 

@@ -361,25 +361,94 @@ for remote sessions rather than interpolating or inflating the tracking FPS.
 ## Raise-to-register and translation sentence reset (2026-12-04)
 
 **Status: implemented and covered by tests.** BIM/ASL use the shared
-server-side `RaiseHandsGate` in `demo.py` and `server.py`'s `FramePredictor`;
-Spell retains its separate dwell tracker. The shoulder-elevation requirement
-and `RAISE_MARGIN`/`LOWER_MARGIN` are removed. A valid detected left/right
-hand activates the gate when its hand wrist (or matching pose wrist 15/16)
-is above the visible hip line (pose 23/24); if hips are not visible, the
-fallback signing-zone boundary is `y <= 0.90` of normalized frame height.
-Hands at or below the hip line or beyond that fallback boundary are inactive.
-A pending hold is cancelled when neither hand remains active. After a gloss
-commits, the gate stays locked until both hand slots are absent or inactive
-continuously for `LOWER_DEBOUNCE_SECONDS = 0.15`. Invalid hand landmarks cannot
-arm the gate or satisfy the rearm debounce; missing hips use the fallback
-boundary only when a valid hand was detected. A successful Holistic result
-with no detected hands is treated as inactive, while a failed or malformed
-observation resets the rearm debounce. The exposed `gating_state` values are
-`ready`, `raised`, and `registered` and are included in `/api/state`,
-`/api/predict_frame`, and
-`/ws/stream`. The bottom-right camera hint reads “Raise hands to sign,”
-“Signing...,” or “Registered — lower hands”; the FPS readout remains
+server-side `RaiseHandsGate` in `demo.py` and `server.py`'s
+`FramePredictor`; Spell retains its separate dwell tracker. A valid detected
+left/right hand activates the gate when its hand wrist (or matching pose
+wrist 15/16) is above the visible hip line (pose 23/24); if hips are not
+visible, the fallback signing-zone boundary is `y <= 0.90` of normalized
+frame height. Hands at or below the hip line or beyond that fallback
+boundary are inactive. The exposed `gating_state` values are `ready`,
+`raised`, and `registered` and are included in `/api/state`,
+`/api/predict_frame`, and `/ws/stream`. The bottom-right camera hint reads
+“Raise hands to sign,” “Signing...,” or “Registered — lower hands” (the
+registered word briefly, then “lower hands”); the FPS readout remains
 bottom-left.
+
+### The gate starved the recognizer: root cause + fix (2026-12-05)
+
+**Symptom:** with the gate on, signing produced the hint transition but no
+word ever registered; lowering returned straight to READY. Before the
+gate existed, words registered normally.
+
+**Root causes (found with the per-frame “reason not registered”
+diagnostics, `raise_diag`, below):**
+
+1. **The gate was wired as a recognizer INPUT, not a commit filter.**
+   `feed_frame` passed `raise_gate.can_register` as the segmenter's
+   `raised` input, so every gate transition (zone exit, hand-detection
+   dropout, the post-registration lockout) starved or split the
+   recognition clip: the sliding window/pre-roll restarted mid-sign and
+   the finished clip classified partial content, usually below conf_min.
+   Evidence: the synthetic repro (hands low -> raise 1.5 s -> lower, conf
+   0.99) registered nothing with the gate on and one word with
+   `hands_raised(res)` fed directly; reason codes showed
+   `window_not_full`/`gate_not_raised` throughout the raise.
+2. **The `raised` state dropped INSTANTLY on one not-raised frame.** A
+   clip closes END_FRAMES (0.33 s) after the hands leave the zone, and
+   only THEN does classification + `raise_gate.register()` run - by which
+   time the gate had already fallen `raised`->`ready`, so `register()`
+   could never succeed in the normal lowering path (register_ok = 0 in
+   every pre-fix repro run) and the “registered” state was unreachable.
+
+**Fixes (models, labels, recognizer accuracy and PORT 8080 untouched):**
+
+- The shared recognizer is fed the RAW `hands_raised(res)` state every
+  frame regardless of the gate; the gate is a commit filter only. The
+  window/pre-roll is already full when the hands cross into the zone, and
+  gate flicker never clears it (test:
+  `test_gate_flicker_does_not_clear_the_window`).
+- Gate hysteresis: leaving `raised` needs LOWER_DEBOUNCE_SECONDS of
+  continuously inactive hands AND no clip still held open by this raise
+  (`hold_open`); a `registered` gate re-arms straight to `raised` when
+  the hands come back after the rearm elapsed (the second raise registers
+  its own word). Missing/invalid wrist landmarks never arm the gate and
+  never instantly end a raise.
+- Register-on-lowering fallback (`RAISE_MIN_FALLBACK_SECONDS = 0.25`): a
+  raise that ended without a hold-satisfied commit still registers its
+  best candidate (label with the most conf-gate-passing runs, highest
+  mean confidence) at the moment the hands lower, provided the raise
+  lasted >= 0.25 s and the candidate passed the confidence gate. At most
+  one word per raise.
+- `ISYARATKU_RAISE_GATE=0` disables the gate entirely (diagnostics/repro
+  comparison; the recognizer's conf_min alone decides).
+
+**Verification:** `tools/gate_repro.py` (synthetic episodes + real-clip
+replays, gate on/off); `tests/test_gate_registration.py` (15 tests: raise/
+sign/register-once, second raise, drops, flicker, short raise, missing
+wrists, gate off, diagnostics); live WS replays over the 20-clip reference
+set: gate on 13/20 top-1 = gate off 13/20 = demo.py reference 13/20, and
+20/20 clips register a word with the gate on (20/20 with it off).
+
+### “Reason not registered” diagnostics (raise_diag)
+
+`FramePredictor._update_raise_diag` records, per gated frame, the gate
+state, per-side signing-zone facts (wrist y vs its boundary, hand
+detected, pose wrist visible), the window state (frames held, recording,
+episode open/committed, raise duration), the top-1 label/confidence vs
+conf_min, the agreeing-run count and elapsed hold time vs
+GLOSS_MIN_AGREE/GLOSS_HOLD_SECONDS, the confidence-gate and
+hands-visible flags, the gate's ready<->raised flips per second (5 s
+window), and a single reason code:
+
+`window_not_full | low_conf | no_confident_candidate | label_changed |
+not_enough_agree | hold_not_elapsed | hands_not_visible | gate_not_raised
+| locked | registered | classifying | recording | waiting_for_clip_close
+| gate_disabled`
+
+The diagnostic is exposed as `raise_diag` in `/api/state`, the
+`/api/predict_frame` and `/ws/stream` responses, drawn by the `/demo`
+debug chip behind `?debug=1` (monospace, top-left), and logged at <= 0.2
+Hz to stderr while `ISYARATKU_PROFILE` is on.
 
 ### Historical shoulder-height validation (not the current gate)
 
