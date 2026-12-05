@@ -1,6 +1,7 @@
 import FeatureCard from "../components/FeatureCard";
 import SectionHeader from "../components/SectionHeader";
 import LaunchButton from "../components/LaunchButton";
+import useReveal from "../hooks/useReveal";
 
 const DEPLOYMENTS = [
   {
@@ -24,6 +25,9 @@ const DEPLOYMENTS = [
 ];
 
 export default function Community() {
+  const pillarsReveal = useReveal();
+  const deploymentsReveal = useReveal();
+  const ctaReveal = useReveal();
   return (
     <section className="w-full py-6 lg:py-10 relative">
       <SectionHeader
@@ -33,7 +37,7 @@ export default function Community() {
       />
 
       {/* WCAG + Deaf-first pillars */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-gutter mb-10">
+      <div ref={pillarsReveal} className="grid grid-cols-1 md:grid-cols-3 gap-gutter mb-10">
         <FeatureCard
           accent="cyan"
           title="WCAG AAA high-contrast design"
@@ -73,7 +77,7 @@ export default function Community() {
         description="The places where a Deaf Malaysian most needs a translator — and where hiring a full-time interpreter is hardest."
         icon="✦"
       />
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-gutter mb-10">
+      <div ref={deploymentsReveal} className="grid grid-cols-1 md:grid-cols-3 gap-gutter mb-10">
         {DEPLOYMENTS.map((d) => (
           <div key={d.title} className="glass-card p-6 relative overflow-hidden" style={{ border: `1px solid ${d.color}44` }}>
             <div className="absolute top-0 left-0 right-0" style={{ height: 5, background: `linear-gradient(to right, ${d.color}, transparent)`, boxShadow: `0 0 10px ${d.color}88` }} />
@@ -87,7 +91,7 @@ export default function Community() {
       </div>
 
       {/* CTA band */}
-      <div className="glass-card p-8 text-center relative overflow-hidden" style={{ border: "1px solid rgba(250,204,21,0.35)" }}>
+      <div ref={ctaReveal} className="glass-card p-8 text-center relative overflow-hidden" style={{ border: "1px solid rgba(250,204,21,0.35)" }}>
         <p className="font-display font-bold text-on-surface mb-2" style={{ fontSize: "1.5rem" }}>
           Try it at your own counter ✦
         </p>

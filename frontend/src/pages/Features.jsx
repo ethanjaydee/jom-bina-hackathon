@@ -1,5 +1,6 @@
 import FeatureCard from "../components/FeatureCard";
 import SectionHeader from "../components/SectionHeader";
+import useReveal from "../hooks/useReveal";
 
 const StarIcon = ({ className = "w-7 h-7" }) => (
   <svg className={className} viewBox="0 0 24 24" fill="currentColor">
@@ -8,6 +9,8 @@ const StarIcon = ({ className = "w-7 h-7" }) => (
 );
 
 export default function Features() {
+  const cardsReveal = useReveal();
+  const metricsReveal = useReveal();
   return (
     <section className="w-full py-6 lg:py-10 relative">
       <SectionHeader
@@ -16,7 +19,7 @@ export default function Features() {
         description="Everything IsyaratKu does runs on a plain laptop and a standard webcam — no special hardware, no cloud video, no interpreter queue."
       />
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-gutter">
+      <div ref={cardsReveal} className="grid grid-cols-1 md:grid-cols-2 gap-gutter">
         <FeatureCard
           accent="cyan"
           title="Real-time camera-only tracking"
@@ -85,7 +88,7 @@ export default function Features() {
       </div>
 
       {/* Under-the-hood numbers */}
-      <div className="glass-card p-6 lg:p-8 mt-10" style={{ border: "1px solid rgba(45,212,191,0.3)" }}>
+      <div ref={metricsReveal} className="glass-card p-6 lg:p-8 mt-10" style={{ border: "1px solid rgba(45,212,191,0.3)" }}>
         <h3 className="font-display font-bold text-on-surface mb-6" style={{ fontSize: "1.375rem" }}>
           Under the starlight ✨ — recognition quality
         </h3>

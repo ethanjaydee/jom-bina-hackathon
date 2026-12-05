@@ -61,6 +61,61 @@
 .starry-glow-yellow { text-shadow: 0 0 16px rgba(250, 204, 21, 0.7), 0 0 32px rgba(250, 204, 21, 0.4); }
 .starry-glow-cyan { filter: drop-shadow(0 0 10px rgba(34, 211, 238, 0.5)); }
 
+/* Scattered twinkling star glyphs (from the static starry-night site's
+   .star / @keyframes sparkle). Decorative only; disabled under
+   prefers-reduced-motion. */
+@keyframes ik-sparkle {
+  0%, 100% { opacity: 0.25; transform: scale(0.85); }
+  50%      { opacity: 1;    transform: scale(1.1); }
+}
+.ik-star {
+  position: absolute;
+  color: #fde047;
+  text-shadow: 0 0 8px rgba(245, 220, 138, 0.8);
+  animation: ik-sparkle 4s ease-in-out infinite;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Van Gogh-style swirl discs (conic gradient + gold core) from the static
+   site's .banner::before/.banner::after. Slow rotation; paused under
+   prefers-reduced-motion. */
+@keyframes ik-swirl {
+  to { transform: rotate(360deg); }
+}
+.ik-swirl {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 50% 50%, #facc15 0 8%, transparent 10%),
+    conic-gradient(
+      from 0deg,
+      #16245c 0deg, #22d3ee 40deg, #16245c 80deg,
+      #fde047 120deg, #16245c 160deg,
+      #22d3ee 200deg, #16245c 240deg,
+      #fde047 280deg, #16245c 320deg, #22d3ee 360deg);
+  opacity: 0.35;
+  filter: blur(1px);
+  animation: ik-swirl 24s linear infinite;
+}
+
+/* Scroll-reveal entrance (from the static site's .reveal). Elements with
+   .reveal fade + rise in once when scrolled into view (see useReveal). */
+.reveal {
+  opacity: 0;
+  transform: translateY(12px);
+  transition: opacity 0.5s ease-out, transform 0.5s ease-out;
+}
+.reveal.reveal-visible { opacity: 1; transform: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .reveal { opacity: 1; transform: none; transition: none; }
+  .ik-star, .ik-swirl, .twinkle-star, .twinkle-star-delayed, .twinkle-star-fast,
+  .swaying-star, .swaying-star-2 { animation: none; }
+}
+
 /* -------------------------------------------- glass card / pill system */
 .glass-card {
   background: rgba(16, 23, 61, 0.9);

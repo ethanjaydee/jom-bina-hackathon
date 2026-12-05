@@ -29,9 +29,13 @@ export default function Navbar() {
           </svg>
           ✦ Live Gesture Recognition &amp; Real-time Two-Way Translation is now in Open Beta ✦
         </span>
-        <span className="hidden sm:inline font-body-sm font-medium text-on-surface-variant">
+        <Link
+          to="/demo"
+          className="hidden sm:inline font-body-sm font-semibold text-primary transition-colors hover:text-tertiary"
+          style={{ textDecoration: "none" }}
+        >
           — Try the live translator
-        </span>
+        </Link>
       </aside>
 
       {/* Navbar */}
@@ -67,6 +71,9 @@ export default function Navbar() {
                   <circle cx="20" cy="11" r="1" fill="#fef08a" />
                 </svg>
                 <span className="text-lg starry-glow-yellow">✨</span>
+              </span>
+              <span className="hidden xl:inline font-label-sm font-semibold text-on-surface-variant tracking-wide">
+                BIM &amp; ASL → Bahasa Melayu
               </span>
             </Link>
           </div>

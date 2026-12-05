@@ -3,6 +3,7 @@ import LaunchButton from "../components/LaunchButton";
 import FeatureCard from "../components/FeatureCard";
 import SectionHeader from "../components/SectionHeader";
 import HandIllustration from "../components/HandIllustration";
+import useReveal from "../hooks/useReveal";
 
 const StarIcon = ({ className = "w-7 h-7" }) => (
   <svg className={className} viewBox="0 0 24 24" fill="currentColor">
@@ -11,11 +12,22 @@ const StarIcon = ({ className = "w-7 h-7" }) => (
 );
 
 export default function Home() {
+  const heroReveal = useReveal();
+  const featuresReveal = useReveal();
+
   return (
     <>
       {/* HERO SECTION */}
       <section className="w-full py-6 lg:py-10 relative">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter lg:gap-10 items-center">
+        {/* Van Gogh-style swirl discs in the hero corners (starry-night site's
+            .banner::before/.banner::after) — decorative only */}
+        <div className="ik-swirl hidden md:block" style={{ width: 220, height: 220, top: -70, left: -60 }} aria-hidden="true" />
+        <div
+          className="ik-swirl hidden md:block"
+          style={{ width: 260, height: 260, bottom: -90, right: -70, animationDirection: "reverse", animationDuration: "30s" }}
+          aria-hidden="true"
+        />
+        <div ref={heroReveal} className="grid grid-cols-1 lg:grid-cols-12 gap-gutter lg:gap-10 items-center">
           {/* Left Column: Copy & Value Proposition */}
           <div className="lg:col-span-6 flex flex-col gap-5 relative">
             <div className="absolute -top-10 -left-6 hidden sm:block" style={{ color: "#facc15" }}>
@@ -150,7 +162,7 @@ export default function Home() {
       </section>
 
       {/* FEATURE PREVIEW GRID */}
-      <section className="w-full py-10 relative">
+      <section ref={featuresReveal} className="w-full py-10 relative">
         <SectionHeader
           eyebrow="EFFORTLESS INCLUSION"
           title="Engineered for human connection ✨"

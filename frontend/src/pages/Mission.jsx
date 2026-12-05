@@ -1,7 +1,12 @@
 import SectionHeader from "../components/SectionHeader";
 import LaunchButton from "../components/LaunchButton";
+import useReveal from "../hooks/useReveal";
 
 export default function Mission() {
+  const storyReveal = useReveal();
+  const pillarsReveal = useReveal();
+  const principlesReveal = useReveal();
+  const ctaReveal = useReveal();
   return (
     <section className="w-full py-6 lg:py-10 relative">
       <SectionHeader
@@ -11,7 +16,7 @@ export default function Mission() {
       />
 
       {/* Story */}
-      <div className="glass-card p-6 lg:p-8 mb-8" style={{ border: "1px solid rgba(250,204,21,0.3)" }}>
+      <div ref={storyReveal} className="glass-card p-6 lg:p-8 mb-8" style={{ border: "1px solid rgba(250,204,21,0.3)" }}>
         <h3 className="font-display font-bold text-tertiary mb-3 starry-glow-yellow" style={{ fontSize: "1.375rem" }}>
           The barrier we set out to remove
         </h3>
@@ -35,7 +40,7 @@ export default function Mission() {
       </div>
 
       {/* Vision pillars */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-gutter mb-8">
+      <div ref={pillarsReveal} className="grid grid-cols-1 md:grid-cols-2 gap-gutter mb-8">
         <div className="glass-card p-6 lg:p-7" style={{ border: "1px solid rgba(34,211,238,0.3)" }}>
           <div className="w-14 h-14 rounded-2xl flex items-center justify-center mb-5" style={{ background: "rgba(34,211,238,0.15)", border: "1px solid rgba(34,211,238,0.4)", color: "#22d3ee" }}>
             <span className="material-symbols-outlined" style={{ fontSize: 28 }}>flag</span>
@@ -65,7 +70,7 @@ export default function Mission() {
       </div>
 
       {/* Principles */}
-      <div className="glass-card p-6 lg:p-8 mb-8" style={{ border: "1px solid rgba(250,204,21,0.3)" }}>
+      <div ref={principlesReveal} className="glass-card p-6 lg:p-8 mb-8" style={{ border: "1px solid rgba(250,204,21,0.3)" }}>
         <h3 className="font-display font-bold text-on-surface mb-5" style={{ fontSize: "1.375rem" }}>Principles we sign by ✦</h3>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
           {[
@@ -85,7 +90,7 @@ export default function Mission() {
       </div>
 
       {/* CTA */}
-      <div className="glass-card p-8 text-center relative overflow-hidden" style={{ border: "1px solid rgba(34,211,238,0.3)" }}>
+      <div ref={ctaReveal} className="glass-card p-8 text-center relative overflow-hidden" style={{ border: "1px solid rgba(34,211,238,0.3)" }}>
         <p className="font-display font-bold text-on-surface mb-2" style={{ fontSize: "1.5rem" }}>
           Join us under the constellations ✦
         </p>

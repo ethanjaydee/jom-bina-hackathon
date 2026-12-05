@@ -1,4 +1,5 @@
 import SectionHeader from "../components/SectionHeader";
+import useReveal from "../hooks/useReveal";
 
 const STEPS = [
   {
@@ -72,6 +73,8 @@ const StepCard = ({ step }) => (
 );
 
 export default function HowItWorks() {
+  const stepsReveal = useReveal();
+  const noteReveal = useReveal();
   return (
     <section className="w-full py-6 lg:py-10 relative">
       <SectionHeader
@@ -94,14 +97,14 @@ export default function HowItWorks() {
         ))}
       </div>
 
-      <div className="flex flex-col gap-6">
+      <div ref={stepsReveal} className="flex flex-col gap-6">
         {STEPS.map((step) => (
           <StepCard key={step.n} step={step} />
         ))}
       </div>
 
       {/* Closing note */}
-      <div className="glass-card p-6 mt-10 text-center" style={{ border: "1px solid rgba(250,204,21,0.3)" }}>
+      <div ref={noteReveal} className="glass-card p-6 mt-10 text-center" style={{ border: "1px solid rgba(250,204,21,0.3)" }}>
         <p className="font-body-md text-on-surface-variant max-w-2xl mx-auto">
           <span className="text-tertiary font-bold">Two-way by design ✦</span> — the hearing user speaks back in
           Malay, and their words appear instantly as text for the Deaf user to read, closing the loop of the

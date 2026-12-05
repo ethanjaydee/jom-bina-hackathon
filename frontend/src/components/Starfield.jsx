@@ -1,8 +1,22 @@
 /**
  * Fixed cosmic starfield backdrop — the exact layered SVG nebulae,
- * constellations and painterly swirls from the original Stitch pages.
+ * constellations and painterly swirls from the original Stitch pages,
+ * plus the twinkling glyph stars from the static starry-night site.
  * Purely decorative, pointer-events-none, z-index -20.
  */
+
+const STAR_GLYPHS = ["✦", "✧", "✶", "✷", "•"];
+// Deterministic pseudo-random placement: same sky on every render, no
+// hydration flicker, no Math.random() in the render path.
+const STARS = Array.from({ length: 26 }, (_, i) => ({
+  glyph: STAR_GLYPHS[i % STAR_GLYPHS.length],
+  left: (i * 37.7 + 11) % 100,        // scattered, never clustered
+  top: (i * 53.3 + 7) % 100,
+  size: 6 + ((i * 7) % 10),
+  delay: ((i * 13) % 40) / 10,        // 0.0–3.9 s
+  duration: 3 + ((i * 11) % 40) / 10, // 3.0–6.9 s
+}));
+
 export default function Starfield() {
   return (
     <div className="fixed inset-0 pointer-events-none -z-20 overflow-hidden select-none">
@@ -99,6 +113,23 @@ export default function Starfield() {
           <circle key={i} cx={cx} cy={cy} fill={fill} opacity={opacity} r={r} />
         ))}
       </svg>
+
+      {/* Scattered twinkling star glyphs (starry-night site's .star layer) */}
+      {STARS.map((s, i) => (
+        <span
+          key={i}
+          className="ik-star"
+          style={{
+            left: `${s.left}%`,
+            top: `${s.top}%`,
+            fontSize: `${s.size}px`,
+            animationDelay: `${s.delay}s`,
+            animationDuration: `${s.duration}s`,
+          }}
+        >
+          {s.glyph}
+        </span>
+      ))}
 
       {/* Crescent moon + sparkles accent */}
       <div className="absolute top-16 right-16 lg:right-32 opacity-90 pointer-events-none" style={{ width: 192, height: 192 }}>
