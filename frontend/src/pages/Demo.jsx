@@ -12,11 +12,25 @@ const STATUS_TEXT = {
   ready: "Ayat sedia ✦",
 };
 
-async function post(path, body) {
+// ---- per-page-load session id --------------------------------------------
+// Generated fresh on every mount of /demo and never persisted: a reload or a
+// new window is a NEW visitor to the server, so recognition/sentence/
+// translation state can never leak from a previous page load. Sent with
+// every request (X-Session-Id) and the /ws/stream handshake.
+function makeSessionId() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function post(path, body, sessionId) {
   try {
+    const headers = {};
+    if (body) headers["Content-Type"] = "application/json";
+    if (sessionId) headers["X-Session-Id"] = sessionId;
     const r = await fetch(path, {
       method: "POST",
-      headers: body ? { "Content-Type": "application/json" } : undefined,
+      headers,
       body: body ? JSON.stringify(body) : undefined,
     });
     return r.ok ? await r.json() : null;
@@ -78,12 +92,22 @@ export default function Demo() {
   const [flash, setFlash] = useState("");
   const [chat, setChat] = useState([]);           // {kind, label, text}
   const [input, setInput] = useState("");
-  const lastSpokenId = useRef(0);
+  // per-page-load session: one id for every fetch + the WS handshake.
+  // useRef (not state): stable across renders, unique per mount, and a
+  // remount (route change back to /demo) generates a NEW one.
+  const sessionIdRef = useRef(makeSessionId());
+  const sessionId = sessionIdRef.current;
+  // TTS auto-speak gate: the highest translation REQUEST id this page has
+  // SEEN LIVE (from a response to a request made in THIS session). A stored
+  // sentence from /api/state hydration has a translation_id, but the id is
+  // never routed through here until a live response carries it - so
+  // hydration, reconnects and route changes never auto-speak.
+  const lastSpokenTranslationId = useRef(0);
   const lastSentence = useRef("");
   const toggleCooldown = useRef(null);            // 400ms post-transition timer
   const toggleInFlight = useRef(false);           // true only while a call runs
 
-  const live = useLiveState(true);
+  const live = useLiveState(true, sessionId);
   const flashTimer = useRef(null);
   const overlayCanvasRef = useRef(null);          // transparent landmark overlay
   const rafOverlayRef = useRef(null);             // overlay rAF handle
@@ -102,7 +126,7 @@ export default function Demo() {
       dispLmRef.current = null;
     }
   }, []);
-  const browserCam = useBrowserCamera(false, handlePrediction);
+  const browserCam = useBrowserCamera(false, handlePrediction, sessionId);
 
   const flashStatus = useCallback((text) => {
     setFlash(text);
@@ -110,7 +134,8 @@ export default function Demo() {
     flashTimer.current = setTimeout(() => setFlash(""), 1800);
   }, []);
 
-  // stop any TTS audio when leaving the page
+  // stop any TTS audio when leaving the page; the unmount cleanup below also
+  // cancels all timers so a remount starts completely fresh
   useEffect(() => () => stopAudio(), []);
 
   // ---- camera lifecycle -------------------------------------------------
@@ -119,7 +144,7 @@ export default function Demo() {
     toggleInFlight.current = true;
     setIsToggling(true);
     try {
-      const result = await post("/api/start?source=browser");
+      const result = await post("/api/start?source=browser", undefined, sessionId);
       if (result && result.ok) {
         browserCam.start();
         setCamActive(true);
@@ -141,7 +166,7 @@ export default function Demo() {
     try {
       setCamActive(false);
       browserCam.stop();
-      await post("/api/camera/stop");
+      await post("/api/camera/stop", undefined, sessionId);
     } finally {
       toggleInFlight.current = false;
       clearTimeout(toggleCooldown.current);
@@ -165,27 +190,43 @@ export default function Demo() {
       window.removeEventListener("beforeunload", onLeave);
       clearTimeout(toggleCooldown.current);
       toggleCooldown.current = null;
+      clearTimeout(flashTimer.current);
+      stopAudio();               // no TTS bleeds into the next page/route
+      lastSentence.current = "";
+      landmarksRef.current = null;
+      dispLmRef.current = null;
+      prevLmRef.current = null;
       stopCamera();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // ---- auto-speak new sentences + chat bubble ----------------------------
+  // Auto-speak fires ONLY for a translation produced by a request made in
+  // THIS page's session, identified by the server's increasing per-session
+  // translation_id. Hydration (/api/state returning a stored sentence),
+  // reconnects and route changes all carry an id this page never saw
+  // LIVE-ARRIVE, so they display the sentence but never speak it. Replay
+  // stays user-initiated (handleReplay).
   useEffect(() => {
-    if (live.sentence_id > lastSpokenId.current && live.malay_sentence) {
-      lastSpokenId.current = live.sentence_id;
+    const tid = live.translation_id || 0;
+    if (tid > lastSpokenTranslationId.current && live.malay_sentence) {
+      lastSpokenTranslationId.current = tid;
       lastSentence.current = live.malay_sentence;
       speak(live.malay_sentence);
       setChat((c) => [...c, { kind: "incoming", label: "Maya (via BIM Camera)", text: live.malay_sentence }]);
+    } else if (tid > 0 && tid > lastSpokenTranslationId.current) {
+      // a request id without a sentence (failed/aborted): mark seen, stay silent
+      lastSpokenTranslationId.current = tid;
     }
-  }, [live.sentence_id, live.malay_sentence]);
+  }, [live.translation_id, live.malay_sentence]);
 
   // ---- actions -----------------------------------------------------------
   const handleModeSwitch = async (m) => {
     if (m === mode) return;
     const prev = mode;
     setMode(m);
-    const r = await post("/api/mode", { mode: m });
+    const r = await post("/api/mode", { mode: m }, sessionId);
     if (!r || !r.ok) setMode(prev);       // revert on failure
     else flashStatus(
       m === "BIM" ? "Mod BIM aktif ✦" :
@@ -193,21 +234,24 @@ export default function Demo() {
   };
 
   const handleCommitWord = async () => {
-    const r = await post("/api/spell/commit");
+    const r = await post("/api/spell/commit", undefined, sessionId);
     if (r && r.ok) flashStatus(`Kata "${r.word}" dimasukkan ✦`);
     else flashStatus("Tiada perkataan untuk dimasukkan");
   };
 
   const handleTranslate = async () => {
     flashStatus("Menterjemah dengan ILMU...");
-    await post("/api/translate");
+    await post("/api/translate", undefined, sessionId);
   };
 
   const handleClear = async () => {
-    await post("/api/clear");
-    lastSentence.current = "";
-    setChat([]);
-    landmarksRef.current = null;
+    const r = await post("/api/clear", undefined, sessionId);
+    if (r && r.ok) {
+      // mirror the server's reset exactly: no stale chips, no stale sentence
+      lastSentence.current = "";
+      setChat([]);
+      landmarksRef.current = null;
+    }
     flashStatus("Dibersihkan ✨");
   };
 
@@ -674,6 +718,9 @@ export default function Demo() {
                     </div>
                     <div>{`zone L ${raiseDiag.zone?.left?.in_zone ?? "–"} R ${raiseDiag.zone?.right?.in_zone ?? "–"} (L y ${raiseDiag.zone?.left?.y ?? "–"}/b ${raiseDiag.zone?.left?.boundary ?? "–"})`}</div>
                     <div>{`win:${raiseDiag.window?.window_frames ?? 0}f rec:${raiseDiag.window?.recording ? 1 : 0} ep_open:${raiseDiag.window?.episode_open ? 1 : 0}`}</div>
+                    {live.requested_glosses ? (
+                      <div style={{ color: "rgba(42,211,191,0.9)" }}>{`sent to translator: [${live.requested_glosses.join(" ")}]`}</div>
+                    ) : null}
                     <div>{`top1:${raiseDiag.top1 ?? "–"} ${((raiseDiag.top_conf ?? 0)).toFixed(2)}/${raiseDiag.conf_min?.toFixed?.(2) ?? "–"} agree:${raiseDiag.agree_runs ?? 0}`}</div>
                     <div>{`hold:${(raiseDiag.hold_elapsed ?? 0).toFixed?.(2) ?? 0}/${raiseDiag.hold_required ?? "–"}s flips/s:${raiseDiag.gate_flips_per_second ?? 0}`}</div>
                   </div>

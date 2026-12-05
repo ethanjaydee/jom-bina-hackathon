@@ -48,7 +48,7 @@ function makeOffscreenCanvas() {
   return { canvas: c, offscreen: false, ctx: null };
 }
 
-export default function useBrowserCamera(active, onPrediction) {
+export default function useBrowserCamera(active, onPrediction, sessionId) {
   const videoRef = useRef(null);      // VISIBLE local webcam element (mirrored)
   const captureRef = useRef(null);    // offscreen capture canvas (never mounted)
   const wsRef = useRef(null);         // WebSocket to /ws/stream
@@ -153,9 +153,14 @@ export default function useBrowserCamera(active, onPrediction) {
         ? canvas.getContext("2d", { alpha: false, desynchronized: true })
         : canvas.getContext("2d", { alpha: false });
 
-      // Binary WebSocket stream: JPEG bytes in, compact JSON out.
+      // Binary WebSocket stream: JPEG bytes in, compact JSON out. The
+      // X-Session-Id subprotocol header routes this socket to its OWN
+      // server-side session (its own recognizer state + landmarker), so a
+      // second visitor's stream never shares ours.
       const proto = window.location.protocol === "https:" ? "wss" : "ws";
-      const ws = new WebSocket(`${proto}://${window.location.host}/ws/stream`);
+      const wsUrl = new URL(`${proto}://${window.location.host}/ws/stream`);
+      if (sessionId) wsUrl.searchParams.set("session", sessionId);
+      const ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 
@@ -327,7 +332,7 @@ export default function useBrowserCamera(active, onPrediction) {
     } catch {
       setStatus("error");    // permission denied / no camera
     }
-  }, [profileEnabled, recordProfileStage]);
+  }, [profileEnabled, recordProfileStage, sessionId]);
 
   useEffect(() => {
     if (active) start();

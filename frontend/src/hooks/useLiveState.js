@@ -13,24 +13,29 @@ const INITIAL = {
   malay_sentence: "",
   translation_source: "",
   sentence_id: 0,
+  translation_id: 0,
   mode: "BIM",
   gating_state: "ready",
   raise_diag: null,
   spelled_word: "",
   spell_letter: null,
-};
+}
 
-export default function useLiveState(enabled) {
+export default function useLiveState(enabled, sessionId) {
   const [state, setState] = useState(INITIAL);
   const timer = useRef(null);
 
   useEffect(() => {
     if (!enabled) return undefined;
     let cancelled = false;
+    // a NEW session id (page load / remount) always starts from the clean
+    // INITIAL state, never from the previous session's snapshot
+    setState(INITIAL);
 
     const poll = async () => {
       try {
-        const r = await fetch("/api/state");
+        const headers = sessionId ? { "X-Session-Id": sessionId } : undefined;
+        const r = await fetch("/api/state", { headers, cache: "no-store" });
         if (r.ok && !cancelled) setState(await r.json());
       } catch { /* server briefly unreachable - next tick retries */ }
     };
@@ -41,7 +46,7 @@ export default function useLiveState(enabled) {
       cancelled = true;
       clearInterval(timer.current);
     };
-  }, [enabled]);
+  }, [enabled, sessionId]);
 
   return state;
 }
