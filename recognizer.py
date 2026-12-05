@@ -230,6 +230,12 @@ class GestureRecognizer:
         # hand-presence episode)
         self.episode_open = False
         self.episode_committed = False
+        self._episode_raise_start = None   # when this raise began (seq time)
+        self._episode_candidates = {}      # word -> [runs, conf_sum]: the
+                                           # raise's best-candidate pool for
+                                           # the lowered-hands fallback
+        self._episode_closed_at = None     # when the hands dropped (seq time)
+        self._harvest_deferred = False     # gated consumer defers the close
         self._clip_pending = False   # a returned clip awaits classification
         self._last_kp = None        # gap-filling state (time-aware mode)
         self._last_now = None
@@ -243,6 +249,9 @@ class GestureRecognizer:
             self.builder.last_activity = time.time()
             self.episode_open = False
             self.episode_committed = False
+            self._episode_raise_start = None
+            self._episode_candidates = {}
+            self._episode_closed_at = None
             self._clip_pending = False
             self._last_kp = None
             self._last_now = None
@@ -275,15 +284,23 @@ class GestureRecognizer:
             # while the segmenter records OR a finished clip is still
             # awaiting classification (the caller commits it after update()
             # returns, by which time seg.recording is already False - the
-            # episode must not close on the very frame that closed the clip)
+            # episode must not close on the very frame that closed the clip).
+            # With _harvest_deferred (gated consumers: the server's raise
+            # gate), the episode survives the hands dropping until the
+            # consumer harvests it via episode_close_check() - the clip the
+            # raise produced is classified in that window.
             if raised or self.seg.recording:
+                if not self.episode_open:
+                    self._episode_committed_reset()
                 self.episode_open = True
-            elif not self._clip_pending and not self.seg.recording:
+                self._episode_closed_at = None
+            elif (not self._harvest_deferred and not self._clip_pending
+                    and not self.seg.recording):
                 # episode fully closed (segmenter idle, hands down): a new
                 # hand-presence episode may commit a fresh word
                 if self.episode_open:
+                    self._episode_committed_reset()
                     self.episode_open = False
-                    self.episode_committed = False
             if gap_clip is not None:
                 # the gap itself closed the clip: hold the episode open for
                 # the caller's classification, exactly like a direct closure
@@ -296,6 +313,57 @@ class GestureRecognizer:
                     self._clip_pending = True
             sentence_done = self.builder.check(now, raised or self.seg.recording)
             return clip, sentence_done
+
+    def _episode_committed_reset(self):
+        self.episode_committed = False
+        self._episode_raise_start = None
+        self._episode_candidates = {}
+
+    def episode_defer_close(self, defer=True):
+        """Gated consumers (the server's raise gate) defer the episode's
+        self-close: when the hands drop, the episode (and its candidate
+        pool) survives until the gate folds - the clip the raise produced
+        is classified in that window and the fallback can still fire."""
+        with self.lock:
+            self._harvest_deferred = defer
+
+    def episode_close_check(self, now=None):
+        """The raise episode has ended (the gate folded) with no commit.
+        Returns the best fallback candidate as (word, mean_conf, runs), or
+        None when no candidate passed the confidence gate. Fully closes the
+        episode so the next raise starts fresh. Called by the gated consumer
+        on its fold edge (after any pending classification landed); `now`
+        (seq clock) is recorded as the raise's end for the duration check."""
+        with self.lock:
+            best = None
+            for word, (runs, conf_sum) in self._episode_candidates.items():
+                if conf_sum <= 0:
+                    continue
+                mean_conf = conf_sum / runs
+                if best is None or (runs, mean_conf) > (best[2], best[1]):
+                    best = (word, mean_conf, runs)
+            if now is not None and self._episode_raise_start is not None:
+                self._episode_closed_at = now
+            duration = self.episode_raise_duration(
+                now if now is not None else time.time())
+            self._episode_committed_reset()
+            self.episode_open = False
+            if best is not None and duration < 0:
+                best = None
+            if best is not None:
+                return (best[0], best[1], best[2], duration)
+            return None
+
+    def _episode_note_candidate(self, word, conf, conf_min):
+        """Track a classified clip's top-1 for the raise it belongs to (the
+        lowered-hands fallback pool). Only runs that passed the confidence
+        gate count, mirroring commit()."""
+        if word is None or conf is None:
+            return
+        if conf < (0.0 if conf_min is None else conf_min):
+            return
+        runs, conf_sum = self._episode_candidates.get(word, (0, 0.0))
+        self._episode_candidates[word] = (runs + 1, conf_sum + float(conf))
 
     def clip_classified(self, committed):
         """The caller finished handling a clip returned by update(). If it
@@ -346,6 +414,41 @@ class GestureRecognizer:
         with self.lock:
             self.episode_committed = True
 
+    def episode_start(self, now):
+        """Record when this raise began (diagnostics + fallback raise
+        duration). Called by the gated consumer on the raised edge."""
+        with self.lock:
+            if self._episode_raise_start is None:
+                self._episode_raise_start = now
+
+    def episode_raise_duration(self, now):
+        """How long this raise lasted: seq time from the raise start to
+        `now`, or to the recorded hands-down time once the raise folded."""
+        with self.lock:
+            if self._episode_raise_start is None:
+                return 0.0
+            end = now if self._episode_closed_at is None else self._episode_closed_at
+            return max(0.0, end - self._episode_raise_start)
+
+    def window_status(self, now=None):
+        """Sliding-window / clip diagnostics for the not-registered reasons
+        (read-only, lock-protected, no allocation-heavy work)."""
+        now = time.time() if now is None else now
+        with self.lock:
+            seg = self.seg
+            return {
+                "pre_roll_frames": len(seg.pre),
+                "window_frames": len(seg.clip) if seg.recording else 0,
+                "window_full": seg.recording,
+                "recording": seg.recording,
+                "up_streak": seg.up,
+                "down_streak": seg.down,
+                "episode_open": self.episode_open,
+                "episode_committed": self.episode_committed,
+                "clip_pending": self._clip_pending,
+                "episode_raise_seconds": self.episode_raise_duration(now),
+            }
+
     def commit(self, cands, now=None):
         """A classified clip's top-3 -> True when the sign entered the
         sentence (conf >= conf_min; None means 0.0 - always keep the best,
@@ -355,6 +458,7 @@ class GestureRecognizer:
         now = time.time() if now is None else now
         word, conf = cands[0]
         conf_min = 0.0 if self.conf_min is None else self.conf_min
+        self._episode_note_candidate(word, conf, conf_min)
         if conf < conf_min:
             return False
         with self.lock:

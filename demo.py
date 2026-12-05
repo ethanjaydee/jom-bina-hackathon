@@ -194,8 +194,74 @@ def hands_raised(res) -> bool:
     return active
 
 
+def _zone_detail(result):
+    """Per-side signing-zone facts for the not-registered diagnostics.
+
+    For each side: whether a hand was detected, which wrist y the zone test
+    used, the boundary it was compared against (visible hip line mean, or
+    the SIGNING_ZONE_MAX_Y fallback), and whether that wrist is inside the
+    zone. in_zone is None when the side's wrist could not be resolved
+    (missing/invalid landmarks): not-raised, but not evidence of lowering
+    either."""
+    detail = {}
+    if result is None:
+        pose = None
+        hands = {"left": None, "right": None}
+    else:
+        pose = getattr(result, "pose_landmarks", None)
+        hands = {"left": getattr(result, "left_hand_landmarks", None),
+                 "right": getattr(result, "right_hand_landmarks", None)}
+    hip_ys = []
+    if pose:
+        for index in (23, 24):
+            if len(pose) > index:
+                hip = _landmark_point(pose[index], visibility_required=True)
+                if hip is not None:
+                    hip_ys.append(hip[1])
+    boundary = (sum(hip_ys) / len(hip_ys)) if hip_ys else (
+        SIGNING_ZONE_MAX_Y if result is not None else None)
+    for side, hand in hands.items():
+        wrist_index = 15 if side == "left" else 16
+        y = None
+        pose_visible = None
+        if pose and len(pose) > wrist_index:
+            pw = _landmark_point(pose[wrist_index], visibility_required=True)
+            pose_visible = pw is not None
+        if hand and len(hand) >= 21 and hand[0] is not None:
+            pt = _landmark_point(hand[0])
+            if pt is not None:
+                y = pt[1]
+        if y is None and pose and len(pose) > wrist_index:
+            pw = _landmark_point(pose[wrist_index], visibility_required=True)
+            if pw is not None:
+                y = pw[1]
+        detail[side] = {
+            "hand_detected": bool(hand),
+            "y": None if y is None else round(float(y), 4),
+            "boundary": None if boundary is None else round(float(boundary), 4),
+            "in_zone": None if (y is None or boundary is None) else y < boundary,
+            "pose_wrist_visible": pose_visible,
+        }
+    return detail
+
+
 class RaiseHandsGate:
-    """One BIM/ASL gloss per signing-zone hand presence."""
+    """One BIM/ASL gloss per signing-zone hand presence (raise episode).
+
+    Hysteresis: entering `raised` needs one active frame (a hand in the
+    signing zone). LEAVING `raised` needs the hands to be continuously
+    inactive for LOWER_DEBOUNCE_SECONDS AND no open recognition episode
+    (hold_open=False - the recognizer is still assembling or classifying
+    the raise's clip). A one-frame detection dropout, a null/invalid
+    observation, or a boundary flicker therefore never ends the raise, and
+    the registration window stays open exactly until the clip's
+    classification lands.
+
+    Missing wrists count as not-raised (they can never arm the gate) but
+    do not instantly end an open raise: only the debounce does. A
+    malformed/None observation cannot arm the gate and cannot unlock the
+    `registered` state (rearm needs KNOWN inactive hands, as before).
+    """
 
     def __init__(self):
         self.reset()
@@ -203,34 +269,83 @@ class RaiseHandsGate:
     def reset(self):
         self.state = "ready"
         self.raised_now = False
-        self.lowered_since = None
+        self.lowered_since = None     # registered-state rearm timer
+        self.inactive_since = None    # raised-state exit timer
+        self._flip_times = deque()    # state-change timestamps (flips/s)
+        self._flips = 0               # total ready<->raised transitions
 
-    def update(self, result, now):
+    def _enter_raised(self, now):
+        self.state = "raised"
+        self.lowered_since = None
+        self.inactive_since = None
+        self._count_flip(now)
+
+    def _exit_to_ready(self, now):
+        self.state = "ready"
+        self.lowered_since = None
+        self.inactive_since = None
+        self._count_flip(now)
+
+    def _count_flip(self, now):
+        self._flips += 1
+        self._flip_times.append(now)
+        while self._flip_times and now - self._flip_times[0] > 5.0:
+            self._flip_times.popleft()
+
+    def update(self, result, now, hold_open=False):
+        """One Holistic result. hold_open=True suspends the raised->ready
+        exit (the recognizer still has an open clip for this raise)."""
         self.raised_now, known = _active_hands(result)
         if self.state == "ready":
             if self.raised_now:
-                self.state = "raised"
+                self._enter_raised(now)
             return self.state
 
-        if self.state == "raised" and not self.raised_now:
-            self.state = "ready"
-            self.lowered_since = None
-        elif self.state == "registered" and not self.raised_now and known:
-            if self.lowered_since is None:
-                self.lowered_since = now
-            elif now - self.lowered_since >= LOWER_DEBOUNCE_SECONDS:
-                self.state = "ready"
+        if self.raised_now:
+            self.inactive_since = None
+        elif self.inactive_since is None:
+            self.inactive_since = now
+
+        if self.state == "raised":
+            left = (self.inactive_since is not None
+                    and now - self.inactive_since >= LOWER_DEBOUNCE_SECONDS
+                    and not hold_open)
+            if left:
+                self._exit_to_ready(now)
+        elif self.state == "registered":
+            if self.raised_now:
+                # hands back while still locked: if the lowering that began
+                # the rearm already outlasted the debounce (this is a NEW
+                # raise, not a spill-over frame of the same one), rearm
+                # straight to raised - the second raise registers its own
+                # word. A quick flicker back up never unlocks the episode.
+                if self.lowered_since is not None \
+                        and now - self.lowered_since >= LOWER_DEBOUNCE_SECONDS:
+                    self._enter_raised(now)
+                else:
+                    self.lowered_since = None
+            elif known:
+                if self.lowered_since is None:
+                    self.lowered_since = now
+                elif now - self.lowered_since >= LOWER_DEBOUNCE_SECONDS:
+                    self._exit_to_ready(now)
+            else:
                 self.lowered_since = None
-        else:
-            self.lowered_since = None
         return self.state
 
     @property
     def can_register(self):
-        return self.state == "raised" and self.raised_now
+        return self.state == "raised"
+
+    @property
+    def flips_per_second(self):
+        """Ready<->raised state flips over the last 5 s (flicker meter)."""
+        if not self._flip_times:
+            return 0.0
+        return round(len(self._flip_times) / 5.0, 2)
 
     def register(self):
-        if not self.can_register:
+        if self.state != "raised":
             return False
         self.state = "registered"
         self.lowered_since = None
