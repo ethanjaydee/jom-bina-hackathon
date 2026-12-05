@@ -12,10 +12,11 @@ pin the FIXED contract:
     the next word;
   * hysteresis: boundary jitter and one-frame zone dips never flip the gate
     or reset the hold/episode;
-  * registration is GATED by the per-mode conf_min: a top-1 below the gate
-    never registers, on the commit path, the fast path, or the
-    register-on-lowering fallback (the fallback pool only counts
-    at-or-above-gate candidates; conf == conf_min registers);
+  * registration is CONFIDENCE-AGNOSTIC: the raise's top predicted word
+    always registers when the hands come back down (the classification
+    landing, or the fold-edge fallback, is the trigger - conf_min is
+    reported in the diagnostics only, never rejects a word; live BIM
+    top-1 confidences sit far below the 0.50 HUD gate);
   * missing wrist landmarks count as not-raised without resetting an
     already-running episode (grace semantics);
   * ISYARATKU_RAISE_GATE=0 disables the gate (registration still works).
@@ -204,35 +205,20 @@ def test_short_raise_with_confident_candidate_registers(predictor):
     assert predictor.committed == ["WORD"]
 
 
-def test_short_raise_with_low_confidence_does_not_register(predictor):
-    """0.4 s raise, top-1 below conf_min: NOTHING registers - the per-mode
-    confidence gate applies to every registration path (the commit, the
-    fast path, and the register-on-lowering fallback). conf_min values
-    themselves are unchanged (BIM 0.50)."""
+def test_short_raise_with_low_confidence_still_registers(predictor):
+    """0.4 s raise, top-1 below conf_min: the top predicted word STILL
+    registers when the hands come back down - registration is
+    confidence-agnostic (live BIM top-1 confidences sit at 12.9-42%, far
+    below the 0.50 HUD gate, so a confidence gate here would make
+    registration nearly never fire)."""
     sign_episode(predictor, 100.0, seconds=0.4, conf=0.30)
-    assert predictor.committed == []
-
-
-def test_low_confidence_raise_registers_nothing_on_lowering(predictor):
-    """A whole raise of below-gate predictions: no word registers when the
-    hands lower (the fallback pool only counts at-or-above-gate
-    candidates)."""
-    sign_episode(predictor, 100.0, seconds=1.5, conf=0.20)
-    assert predictor.committed == []
-
-
-def test_confident_raise_registers_after_low_confidence_raise(predictor):
-    """The gate rejects only the below-threshold words: a following raise
-    at conf >= conf_min registers normally (gate recovers, nothing sticks)."""
-    sign_episode(predictor, 100.0, seconds=1.5, conf=0.20)
-    assert predictor.committed == []
-    sign_episode(predictor, 104.0, seconds=1.5, conf=0.99)
     assert predictor.committed == ["WORD"]
 
 
-def test_boundary_confidence_exactly_at_gate_registers(predictor):
-    """conf == conf_min is AT the gate (inclusive), not below it."""
-    sign_episode(predictor, 100.0, seconds=1.5, conf=0.50)
+def test_low_confidence_raise_registers_on_lowering(predictor):
+    """A whole raise of below-gate predictions: the best predicted word
+    registers at the moment the hands lower."""
+    sign_episode(predictor, 100.0, seconds=1.5, conf=0.20)
     assert predictor.committed == ["WORD"]
 
 

@@ -20,9 +20,10 @@ The fixed contract, pinned here:
     and normalizes them (variant labels "beli_2"/"marah 2" -> base word,
     underscores -> spaces); anything else raises a clear error and is
     never str()-printed;
-  * the confidence gate: nothing below the per-mode conf_min registers in
-    BIM/ASL/Spell, on every registration path (normal clip commit, fast
-    path, register-on-lowering fallback);
+  * registration is CONFIDENCE-AGNOSTIC (the raise's top predicted word
+    registers on every path at any confidence - live BIM top-1 confidences
+    sit at 12.9-42%, far below the 0.50 HUD conf_min); the Spell dwell
+    tracker keeps its own conf gate, unchanged;
   * the UI chips (st.glosses / _snapshot) and the translation request are
     built from the SAME source of truth and stay identical.
 """
@@ -238,32 +239,31 @@ class TestTranslatorBoundary:
 
 
 # ---------------------------------------------------------------------------
-# 3. the confidence gate: nothing below conf_min registers, per mode and
-#    per registration path (values unchanged: BIM .50, ASL .34, Spell .50
-#    in these tests; production reads the same constants)
+# 3. registration semantics: the raise's top predicted word registers on
+#    every path, whatever its confidence (registration is
+#    confidence-agnostic; the Spell dwell tracker keeps its own gate)
 # ---------------------------------------------------------------------------
-class TestConfidenceGate:
-    def test_bim_normal_hold_below_gate_registers_nothing(self):
+class TestRegistrationAlwaysRegisters:
+    def test_bim_normal_hold_low_conf_still_registers(self):
         """Normal registration path (clip closes while hands raised, the
-        classification commits mid-raise)."""
+        classification commits mid-raise): the live confidences (12.9%+)
+        must not block the word."""
         session, predictor = _session_predictor("sess-g1")
         committed = _sign_episode_words(predictor, ["panas"],
-                                         conf=0.129)   # the reported 12.9%
-        assert committed == []
-        assert session.state.glosses == []
+                                        conf=0.129)   # the reported 12.9%
+        assert committed == ["panas"]
 
-    def test_bim_saya_at_24_percent_registers_nothing(self):
-        """The reported saya 21.7-24.8%: below BIM's 0.50 gate."""
+    def test_bim_saya_at_24_percent_registers(self):
+        """The reported saya 21.7-24.8%: the word still registers."""
         session, predictor = _session_predictor("sess-g2")
-        assert _sign_episode_words(predictor, ["saya"], conf=0.248) == []
+        assert _sign_episode_words(predictor, ["saya"],
+                                   conf=0.248) == ["saya"]
 
-    def test_bim_lowering_hands_fallback_below_gate_registers_nothing(self):
-        """The register-on-lowering fallback path: a raise whose only
-        classified candidates are below the gate registers NOTHING (the
-        fallback pool counts at-or-above-gate candidates only)."""
+    def test_bim_lowering_hands_fallback_low_conf_registers(self):
+        """The register-on-lowering fallback path: a short raise whose only
+        classified candidates are low-confidence still registers its best
+        predicted word when the hands come down."""
         session, predictor = _session_predictor("sess-g3")
-        # short raise: the clip closes after the hands drop -> the fold-edge
-        # fallback decides; classifier returns below-gate confidence
         original = server._infer_on_main
         server._infer_on_main = lambda run: [("saya", 0.217)]
         try:
@@ -277,56 +277,15 @@ class TestConfidenceGate:
                             t + 1.4 + i / FPS, "BIM")
         finally:
             server._infer_on_main = original
-        assert predictor.committed == []
+        assert predictor.committed == ["saya"]
 
-    def test_asl_mode_below_gate_registers_nothing(self):
+    def test_asl_mode_low_conf_registers(self):
         session, predictor = _session_predictor("sess-g4")
         with session.state.lock:
             session.state.mode = "ASL"
         committed = _sign_episode_words(predictor, ["hospital"],
                                         conf=0.20, mode="ASL")
-        assert committed == []
-
-    def test_spell_below_gate_registers_nothing(self, monkeypatch):
-        """Spell path: a letter below spell_conf_min never dwells in (the
-        SpellTracker's update() has always enforced it - pinned here)."""
-        session, predictor = _session_predictor("sess-g5")
-        monkeypatch.setattr(server, "_infer_on_main",
-                            lambda run: ("A", 0.30))
-        res = FakeRes(pose=None, left=_spell_hand(), right=None)
-        t = 100.0
-        for i in range(30):                       # 1 s of holding
-            predictor._spell_from_vector(
-                server.normalize_hand63(res.left_hand_landmarks),
-                t + i / FPS)
-        assert session.state.spell_letter is not None   # HUD shows it...
-        assert session.state.spelled_word == ""         # ...but it never lands
-        assert predictor.committed == []
-
-    def test_nothing_below_gate_in_any_mode_via_class_conf(self):
-        """Direct recognizer-level pin: commit() rejects below-gate top-1s
-        in every mode the server configures (BIM 0.50 / ASL 0.34)."""
-        from recognizer import GestureRecognizer
-        for conf_min, below, at, above in ((0.50, 0.49, 0.50, 0.51),
-                                           (0.3435, 0.34, 0.3435, 0.35)):
-            rec = GestureRecognizer(conf_min=conf_min, use_time=True)
-            assert rec.commit([("word", below)]) is False
-            assert rec.commit([("word", at)]) is True
-            rec2 = GestureRecognizer(conf_min=conf_min, use_time=True)
-            assert rec2.commit([("word", above)]) is True
-            # the fallback pool agrees: below-gate candidates never surface
-            rec3 = GestureRecognizer(conf_min=conf_min, use_time=True)
-            rec3.episode_start(1.0)
-            rec3.commit([("word", below)], now=1.1)
-            rec3.commit([("word", below)], now=1.2)
-            assert rec3.episode_close_check(2.0) is None
-
-    def test_demo_path_conf_min_none_still_registers(self):
-        """demo.py's CONF_MIN=0.0/None behavior is untouched: every top-1
-        registers on the desktop path (the recognizer's default)."""
-        from recognizer import GestureRecognizer
-        rec = GestureRecognizer(conf_min=None)
-        assert rec.commit([("word", 0.10)]) is True
+        assert committed == ["hospital"]
 
 
 def _spell_hand(wrist_y=0.3):

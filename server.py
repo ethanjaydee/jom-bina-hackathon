@@ -1225,9 +1225,9 @@ class FramePredictor:
     def _episode_fallback_check(self, mode, now, seq_now):
         """The raise just folded (hands lowered past the debounce). Harvest
         the episode: ALWAYS close it (so the next raise can commit its own
-        word); when nothing committed, the raise's best candidate that met
-        the confidence gate registers now (the register-on-lowering
-        fallback - at most one word per raise). Under self.lock."""
+        word); when nothing committed, the raise's best predicted word
+        registers now (the register-on-lowering fallback - at most one word
+        per raise, confidence-agnostic). Under self.lock."""
         rec = self._recognizer(mode)
         if not rec.episode_open:
             return
@@ -1239,9 +1239,8 @@ class FramePredictor:
 
     def _episode_fallback_commit(self, mode, rec, now, seq_now):
         """The lowered-hands fallback commit itself: the raise's best
-        candidate that met the confidence gate (most runs, highest mean
-        confidence) registers the moment the hands come back down. Under
-        self.lock."""
+        predicted word (most runs, highest mean confidence) registers the
+        moment the hands come back down. Under self.lock."""
         candidate = rec.episode_close_check(seq_now)
         if candidate is None:
             return

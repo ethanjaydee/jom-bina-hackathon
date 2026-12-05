@@ -432,13 +432,11 @@ class GestureRecognizer:
 
     def _episode_note_candidate(self, word, conf, conf_min=None):
         """Track a classified clip's top-1 for the raise it belongs to (the
-        lowered-hands fallback pool). A candidate counts toward the
-        fallback ONLY when it meets the confidence gate; conf_min stays
-        None/0.0 on the demo.py path (every run counts there, exactly as
-        before)."""
+        lowered-hands fallback pool). EVERY run counts - registration is
+        confidence-agnostic (the raise's best predicted word registers when
+        the hands come back down); conf_min, when given, is kept only for
+        the diagnostics' confidence-gate report."""
         if word is None or conf is None:
-            return
-        if conf_min is not None and float(conf) < conf_min:
             return
         runs, conf_sum = self._episode_candidates.get(word, (0, 0.0))
         self._episode_candidates[word] = (runs + 1, conf_sum + float(conf))
@@ -529,19 +527,16 @@ class GestureRecognizer:
 
     def commit(self, cands, now=None):
         """A classified clip's top-3 -> True when the sign entered the
-        sentence. The per-mode conf_min gate applies HERE: a top-1 below
-        self.conf_min never enters the sentence (self.conf_min None/0.0 =
-        always keep the best guess, demo.py's CONF_MIN = 0.0 behavior)."""
+        sentence. Registration is CONFIDENCE-AGNOSTIC: the raise's best
+        predicted word always registers (the live top-1 confidences sit far
+        below the per-mode HUD conf_min - observed 12.9-42% in BIM - so a
+        gate here would make registration nearly never fire);
+        self.conf_min is reported by the diagnostics only. demo.py's
+        CONF_MIN=0.0 has the same always-keep behavior."""
         if not cands:
             return False
         now = time.time() if now is None else now
         word, conf = cands[0]
-        conf = float(conf)
-        if self.conf_min is not None and conf < self.conf_min:
-            # below the gate: still tracked for the diagnostics' candidate
-            # pool only, never registered
-            self._episode_note_candidate(word, conf, self.conf_min)
-            return False
         self._episode_note_candidate(word, conf, self.conf_min)
         with self.lock:
             self.builder.add(cands, now)
