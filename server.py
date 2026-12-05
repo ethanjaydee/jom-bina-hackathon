@@ -35,7 +35,7 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import torch
-from fastapi import FastAPI, File, Form, UploadFile, WebSocket
+from fastapi import FastAPI, File, Form, Request, UploadFile, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from mediapipe.tasks.python import BaseOptions
@@ -117,9 +117,153 @@ app = FastAPI(title="IsyaratKu")
 
 
 # ----------------------------------------------------------------------------
-# Shared state (written by the camera thread, read by the endpoints)
+# Sessions (per client id / websocket connection)
 # ----------------------------------------------------------------------------
-class AppState:
+# A Session owns ALL recognition/sentence/translation state for ONE visitor.
+# `STATE` (the module-level AppState) IS the local-webcam/demo.py session -
+# local mode and demo.py keep their single global session, but they go
+# through this same abstraction so there is only one code path.
+SESSION_IDLE_TTL_SECONDS = float(
+    os.getenv("ISYARATKU_SESSION_TTL", "300"))   # idle expiry, refreshed on use
+# Cap on CONCURRENT sessions with live frame streams (each holds its own
+# Holistic VIDEO-mode landmarker, ~250 MB RSS). Visitors beyond the cap get
+# an honest "server busy, try again" instead of corrupting other streams.
+MAX_STREAM_SESSIONS = int(os.getenv("ISYARATKU_MAX_SESSIONS", "3"))
+
+
+class Session:
+    """All per-visitor state: sentence buffers, translation bookkeeping,
+    mode, and (lazily) this session's own FramePredictor/StreamPredictor so
+    the Holistic VIDEO-mode landmarker's tracking state is never shared
+    between two live streams."""
+
+    def __init__(self, session_id, worker, global_state):
+        self.id = session_id
+        self._worker = worker             # CameraWorker (shared model weights)
+        self.state = global_state         # the AppState carrying the fields
+        self.predictor = None             # lazy per-session FramePredictor
+        self.stream = None                # lazy per-session StreamPredictor
+        self.ws_connected = False         # a live /ws/stream connection
+        self.last_seen = time.monotonic()
+
+    def touch(self):
+        self.last_seen = time.monotonic()
+
+    @property
+    def worker(self):
+        """The shared CameraWorker (model weights + thresholds). Resolved
+        lazily: sessions created before the lifespan preload (tests) pick up
+        the live WORKER at first use."""
+        w = self._worker
+        if w is None and WORKER is not None:
+            self._worker = w = WORKER
+        return w
+
+    @worker.setter
+    def worker(self, w):
+        self._worker = w
+
+    def get_predictor(self):
+        """This session's FramePredictor (its own landmarker + buffers)."""
+        if self.predictor is None:
+            self.predictor = FramePredictor(self.worker)
+        return self.predictor
+
+    def get_stream(self):
+        """This session's StreamPredictor worker (its own landmarker)."""
+        if self.stream is None:
+            self.stream = StreamPredictor(self.worker, self.get_predictor())
+        return self.stream
+
+    def close(self, timeout=1.0):
+        """Release this session's native state (landmarker, worker thread)."""
+        if self.stream is not None:
+            self.stream.close(timeout=timeout)
+            self.stream = None
+        if self.predictor is not None:
+            with self.predictor.lock:
+                self.predictor._close_landmarker()
+            self.predictor = None
+
+
+class SessionRegistry:
+    """session_id -> Session, with idle expiry. The GLOBAL session (STATE,
+    local-webcam/demo.py mode) is entry None: it is never expired and never
+    closed by the registry."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.sessions = {}                # id -> Session (None = global)
+
+    def get(self, session_id, create=True):
+        """Fetch (and touch) a session; create it when missing."""
+        if session_id is None:
+            return _global_session
+        with self.lock:
+            s = self.sessions.get(session_id)
+            if s is None and create:
+                s = Session(session_id, WORKER, AppState())
+                self.sessions[session_id] = s
+            if s is not None:
+                s.touch()
+            return s
+
+    def remove(self, session_id):
+        """Drop a session (websocket disconnect). Returns it for closing."""
+        if session_id is None:
+            return None
+        with self.lock:
+            return self.sessions.pop(session_id, None)
+
+    def live_stream_count(self):
+        """Sessions with an active /ws/stream connection."""
+        with self.lock:
+            return sum(1 for s in self.sessions.values() if s.ws_connected)
+
+    def sweep(self):
+        """Close + drop idle sessions (TTL since last use, no live WS)."""
+        now = time.monotonic()
+        expired = []
+        with self.lock:
+            for sid, s in list(self.sessions.items()):
+                if not s.ws_connected and now - s.last_seen > SESSION_IDLE_TTL_SECONDS:
+                    expired.append(self.sessions.pop(sid))
+        for s in expired:
+            s.close()
+        return len(expired)
+
+    def close_all(self):
+        with self.lock:
+            items = list(self.sessions.values())
+            self.sessions.clear()
+        for s in items:
+            s.close()
+
+
+SESSIONS = SessionRegistry()
+
+# MODULE-COMPAT: the server's own local-webcam session. `STATE` is its
+# AppState; FRAME_PREDICTOR/STREAM_PREDICTOR mirror its (lazily built)
+# predictors so existing internal references and tests keep working.
+_global_session = Session(None, None, None)
+SESSIONS.sessions[None] = _global_session
+
+
+def _state_for(session_id):
+    """The AppState a request operates on. `None`/absent session -> the
+    global (local-webcam) session's STATE; a session id -> that session's
+    isolated state. This is THE pivot: every endpoint below resolves its
+    state through this instead of touching STATE directly."""
+    return SESSIONS.get(session_id).state
+
+
+def _set_global_session_state():
+    """Bind the global session's state to the module-level STATE (called
+    once after STATE exists; keeps `STATE` as the global session's fields)."""
+    _global_session.state = STATE
+
+
+
     def __init__(self):
         self.lock = threading.Lock()
         self.glosses = []            # raw glosses of the current sentence
@@ -142,26 +286,58 @@ class AppState:
         self.raise_diag = {}         # last "why not registered" diagnostic
 
 
+# ----------------------------------------------------------------------------
+# Shared state (written by the camera thread, read by the endpoints)
+# ----------------------------------------------------------------------------
+class AppState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.glosses = []            # raw glosses of the current sentence
+        self.gloss_generation = 0     # invalidates an in-flight clear after /api/clear
+        self.current_sign = None     # (gloss, confidence) of the last classified clip
+        self.status = "idle"         # idle | detecting | translating | ready
+        self.malay_sentence = ""     # last translated sentence
+        self.translation_source = ""  # ilmu | fallback | ""
+        self.sentence_id = 0         # increments on every new translated sentence
+        self.translation_id = 0     # id of the translation REQUEST that
+                                    # produced the displayed sentence
+        self.frame_jpeg = None       # last annotated frame, as JPEG bytes
+        self.frame_id = 0            # monotonic counter, bumped per frame
+        self.frame_event = threading.Event()  # set whenever a frame lands
+        self.translating = False     # a translation request is in flight
+        self.mode = "BIM"            # recognition mode: BIM | ASL | SPELL (UI toggle)
+        self.gating_state = "ready"  # ready | raised | registered (BIM/ASL)
+        self.spelled_word = ""       # live fingerspelling buffer (Spell mode)
+        self.spell_letter = None     # (letter, confidence) currently held under the hand
+        self.landmarks = None        # last landmarks JSON snapshot for canvas overlays
+        self.latest_pred_seq = 0     # highest /api/predict seq applied
+        self.raise_diag = {}         # last "why not registered" diagnostic
+
+
 STATE = AppState()
+_set_global_session_state()
 
 
-def _snapshot():
-    with STATE.lock:
+
+def _snapshot(state=None):
+    st = STATE if state is None else state
+    with st.lock:
         return {
-            "glosses": list(STATE.glosses),
-            "current_sign": dict(zip(("gloss", "confidence"), STATE.current_sign))
-            if STATE.current_sign else None,
-            "status": STATE.status,
-            "malay_sentence": STATE.malay_sentence,
-            "translation_source": STATE.translation_source,
-            "sentence_id": STATE.sentence_id,
-            "mode": STATE.mode,
-            "gating_state": STATE.gating_state,
-            "spelled_word": STATE.spelled_word,
-            "spell_letter": dict(zip(("letter", "confidence"), STATE.spell_letter))
-            if STATE.spell_letter else None,
-            "landmarks": STATE.landmarks,
-            "raise_diag": STATE.raise_diag or None,
+            "glosses": list(st.glosses),
+            "current_sign": dict(zip(("gloss", "confidence"), st.current_sign))
+            if st.current_sign else None,
+            "status": st.status,
+            "malay_sentence": st.malay_sentence,
+            "translation_source": st.translation_source,
+            "sentence_id": st.sentence_id,
+            "translation_id": st.translation_id,
+            "mode": st.mode,
+            "gating_state": st.gating_state,
+            "spelled_word": st.spelled_word,
+            "spell_letter": dict(zip(("letter", "confidence"), st.spell_letter))
+            if st.spell_letter else None,
+            "landmarks": st.landmarks,
+            "raise_diag": st.raise_diag or None,
         }
 
 
@@ -224,22 +400,45 @@ def _landmarks_json(res, frame):
 # ----------------------------------------------------------------------------
 # Translation (runs on the calling thread's request, but off the camera thread)
 # ----------------------------------------------------------------------------
-def _run_translation(glosses, source_lang="bim", gloss_generation=None):
+def _run_translation(glosses, source_lang="bim", gloss_generation=None,
+                     session=None):
     """Translate glosses -> Malay sentence and publish the result. Thread-safe.
 
     source_lang: "bim" (BIM glosses, Malay keywords) or "asl" (ASL glosses,
     English keywords). API exceptions use the offline sentence fallback;
     empty results leave the current sentence and glosses untouched.
+
+    session: the Session this translation belongs to (None = the global
+    local-webcam session, exactly the old behavior). The REQUEST carries
+    ONLY this snapshot's glosses - no previous sentences, no conversation
+    history - and publishes ONLY into that session's state.
+
+    The request gets an increasing per-session translation_id BEFORE the
+    network call; the published sentence records it, so clients can tell
+    "produced for THIS page's session" (auto-speak) from "stored sentence
+    from an earlier request" (never auto-speak).
     """
     glosses = list(glosses or [])
-    with STATE.lock:
-        if STATE.translating:
+    st = STATE if session is None else session.state
+    if session is None:
+        session = _global_session
+    # the global session's predictor mirrors FRAME_PREDICTOR (tests may
+    # patch the module global with a stub); visitor sessions carry their own
+    predictor = session.predictor if session.predictor is not None \
+        else (FRAME_PREDICTOR if session.id is None else None)
+    with st.lock:
+        if st.translating:
             return False
         if gloss_generation is None:
-            gloss_generation = STATE.gloss_generation
-        STATE.translating = True
-        STATE.status = "translating"
+            gloss_generation = st.gloss_generation
+        st.translating = True
+        st.status = "translating"
+        translation_id = st.translation_id = st.translation_id + 1
     try:
+        if profiling.ENABLED:
+            print(f"translation: session={session.id or 'global'} "
+                  f"request#{translation_id} glosses={glosses}",
+                  file=sys.stderr, flush=True)
         used_key = bool(translator.ILMU_API_KEY)
         try:
             sentence = translator.translate(glosses, source_lang=source_lang)
@@ -250,34 +449,34 @@ def _run_translation(glosses, source_lang="bim", gloss_generation=None):
         if not sentence or not sentence.strip():
             return False
         source = "ilmu" if used_key and sentence != fallback_sentence else "fallback"
-        predictor = FRAME_PREDICTOR
 
         def publish():
-            if STATE.gloss_generation == gloss_generation:
-                if STATE.glosses[:len(glosses)] == glosses:
-                    del STATE.glosses[:len(glosses)]
+            if st.gloss_generation == gloss_generation:
+                if st.glosses[:len(glosses)] == glosses:
+                    del st.glosses[:len(glosses)]
                 if predictor is not None \
                         and predictor.committed[:len(glosses)] == glosses:
                     del predictor.committed[:len(glosses)]
-            STATE.malay_sentence = sentence
-            STATE.translation_source = source
-            STATE.sentence_id += 1
-            STATE.status = "ready"
+            st.malay_sentence = sentence
+            st.translation_source = source
+            st.sentence_id += 1
+            st.translation_id = translation_id
+            st.status = "ready"
 
         if predictor is None:
-            with STATE.lock:
+            with st.lock:
                 publish()
         else:
             with predictor.lock:
-                with STATE.lock:
+                with st.lock:
                     publish()
         return True
     finally:
-        with STATE.lock:
-            STATE.translating = False
-            if STATE.status == "translating":
-                STATE.status = "ready" if STATE.malay_sentence else (
-                    "detecting" if STATE.glosses else "idle")
+        with st.lock:
+            st.translating = False
+            if st.status == "translating":
+                st.status = "ready" if st.malay_sentence else (
+                    "detecting" if st.glosses else "idle")
 
 
 # ----------------------------------------------------------------------------
@@ -538,8 +737,11 @@ class FramePredictor:
     PAUSE_S = 1.6              # legacy constant, kept for API compat: the
                                # shared recognizer uses SENTENCE_PAUSE (3.0)
 
-    def __init__(self, worker):
+    def __init__(self, worker, state=None):
         self.worker = worker
+        # per-session state (the global session's STATE keeps the legacy
+        # default so demo.py-style single-session callers are unchanged)
+        self.state = STATE if state is None else state
         self.lock = threading.RLock()   # guards the landmarker + all buffers
         # serializes torch inference between HTTP/WS feeders WITHOUT ever
         # being taken on the event-loop thread (see feed()'s lock discipline)
@@ -681,8 +883,8 @@ class FramePredictor:
         return bool(np.abs(lh).sum() > 1e-6 or np.abs(rh).sum() > 1e-6)
 
     def _mode(self):
-        with STATE.lock:
-            return STATE.mode
+        with self.state.lock:
+            return self.state.mode
 
     def feed(self, jpeg_bytes, now=None):
         """One uploaded JPEG frame. Returns the response dict (ok=False on a
@@ -776,8 +978,8 @@ class FramePredictor:
 
             # (the no-inference paths land here unchanged)
 
-            with STATE.lock:
-                _publish_landmarks(landmarks)
+            with self.state.lock:
+                self.state.landmarks = landmarks
             if record_profile_completion:
                 profiling.frame_done()
             result.update({"ok": True, "landmarks": landmarks})
@@ -860,28 +1062,29 @@ class FramePredictor:
         except Exception as e:
             print(f"frame predictor: spell inference failed "
                   f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
-        with STATE.lock:
-            STATE.spell_letter = (letter, round(conf, 3)) if letter else None
+        st = self.state
+        with st.lock:
+            st.spell_letter = (letter, round(conf, 3)) if letter else None
         with self.lock:
             event = self.spell.update(letter, conf, letter is not None, now,
                                       conf_min=worker.spell_conf_min)
             done = None
             if event == "appended":
-                with STATE.lock:
-                    STATE.spelled_word = self.spell.text
+                with st.lock:
+                    st.spelled_word = self.spell.text
             elif isinstance(event, tuple) and event[0] == "committed":
                 word = event[1]
-                with STATE.lock:
-                    STATE.spelled_word = ""
+                with st.lock:
+                    st.spelled_word = ""
                     if word:
-                        STATE.glosses = STATE.glosses + [word]
+                        st.glosses = st.glosses + [word]
                 if word:
                     self.committed.append(word)
                     done = [word]
             return {
                 "raw_top_sign": letter,
                 "raw_confidence": round(float(conf), 4),
-                "glosses": _snapshot()["glosses"],
+                "glosses": _snapshot(st)["glosses"],
                 "sentence_done": done,
                 "hands_present": letter is not None,
                 "gating_state": self.raise_gate.state,
@@ -1099,11 +1302,16 @@ class FramePredictor:
 FRAME_PREDICTOR = None
 
 
-def _frame_predictor(force_load=False):
-    """Lazily build the global FramePredictor once models are loadable.
-    Returns None when the BIM model is unavailable (nothing trained yet).
-    force_load loads the worker weights on demand (e.g. test setups that skip
-    the lifespan preload)."""
+def _frame_predictor(force_load=False, session=None):
+    """Lazily build a FramePredictor once models are loadable. Returns None
+    when the BIM model is unavailable (nothing trained yet). force_load
+    loads the worker weights on demand (e.g. test setups that skip the
+    lifespan preload).
+
+    session None -> the GLOBAL predictor (FRAME_PREDICTOR, bound to the
+    global session's STATE - the local-webcam/demo.py path). A session ->
+    that session's own predictor with its own landmarker and buffers, so
+    Holistic VIDEO-mode tracking state is never shared between visitors."""
     global FRAME_PREDICTOR
     if WORKER is None:
         return None
@@ -1116,9 +1324,12 @@ def _frame_predictor(force_load=False):
             print(f"frame predictor: model load failed "
                   f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
             return None
-    if FRAME_PREDICTOR is None:
-        FRAME_PREDICTOR = FramePredictor(WORKER)
-    return FRAME_PREDICTOR
+    if session is None:
+        if FRAME_PREDICTOR is None:
+            FRAME_PREDICTOR = FramePredictor(WORKER)
+            _global_session.predictor = FRAME_PREDICTOR
+        return FRAME_PREDICTOR
+    return session.get_predictor()
 
 
 # ----------------------------------------------------------------------------
@@ -1406,17 +1617,29 @@ def _compact_landmarks(lm, native=None):
 STREAM_PREDICTOR = None
 
 
-def _stream_predictor():
-    """Lazily build + start the global StreamPredictor. Returns None while
-    the BIM model is unavailable (nothing trained yet)."""
+def _stream_predictor(session=None):
+    """Lazily build + start a StreamPredictor (per session). Returns None
+    while the BIM model is unavailable (nothing trained yet).
+
+    session None -> the GLOBAL predictor (local-webcam / tests / benchmark
+    tools that connect without a session header). A session -> that
+    session's own worker thread and landmarker."""
     global STREAM_PREDICTOR
-    fp = _frame_predictor(force_load=True)
+    if session is None:
+        if STREAM_PREDICTOR is None:
+            fp = _frame_predictor(force_load=True)
+            if fp is None:
+                return None
+            STREAM_PREDICTOR = StreamPredictor(WORKER, fp)
+            _global_session.stream = STREAM_PREDICTOR
+        STREAM_PREDICTOR.start()
+        return STREAM_PREDICTOR
+    fp = _frame_predictor(force_load=True, session=session)
     if fp is None:
         return None
-    if STREAM_PREDICTOR is None:
-        STREAM_PREDICTOR = StreamPredictor(WORKER, fp)
-    STREAM_PREDICTOR.start()
-    return STREAM_PREDICTOR
+    stream = session.get_stream()
+    stream.start()
+    return stream
 
 
 # ----------------------------------------------------------------------------
@@ -2074,6 +2297,8 @@ async def lifespan(_app):
         WORKER = CameraWorker(frame_source=BROWSER_FRAMES)
     else:
         WORKER = CameraWorker()
+    # bind the global session to the real worker once it exists
+    _global_session.worker = WORKER
     # Preload model weights so the first "Launch Live Demo" click starts the
     # camera instantly - but ONLY on the real main thread. Under TestClient
     # the lifespan runs on a portal thread where constructing torch modules
@@ -2090,10 +2315,23 @@ async def lifespan(_app):
         PredictBody.model_validate({"seq": 0})
     except Exception as e:
         print(f"warm-up skipped: {type(e).__name__}: {e}", file=sys.stderr)
+    # idle-session sweeper: closes + drops visitor sessions whose TTL
+    # expired (landmarkers, worker threads) so memory stays bounded
+    async def _session_sweeper():
+        while True:
+            await asyncio.sleep(30.0)
+            try:
+                SESSIONS.sweep()
+            except Exception as e:      # never let the sweeper die
+                print(f"session sweep failed: {type(e).__name__}: {e}",
+                      file=sys.stderr, flush=True)
+    sweeper = asyncio.create_task(_session_sweeper())
     yield
     # shutdown
+    sweeper.cancel()
     if WORKER:
         WORKER.stop()
+    SESSIONS.close_all()
 
 
 # Route registration happens on `app` below this point; the lifespan hooks
@@ -2184,12 +2422,31 @@ class ProfileRttBody(BaseModel):
     rtt_ms: float
 
 
+class InjectBody(BaseModel):
+    """Debug/session helper: seed this session's gloss list directly (used
+    by the isolation tests and by ?debug=1 diagnostics). Accepts only whole
+    gloss strings; never injects into another session."""
+    glosses: list[str] = []
+
+
+def _session_id_from(request) -> "str | None":
+    """X-Session-Id header (sent by the /demo page, regenerated per load).
+    None -> the global local-webcam session."""
+    sid = request.headers.get("x-session-id") if request is not None else None
+    return sid.strip() if sid and sid.strip() else None
+
+
 @app.post("/api/mode")
-def set_mode(body: ModeBody):
+def set_mode(body: ModeBody, request: Request = None):
     """Switch the recognition mode used by the live HUD (BIM | ASL | SPELL).
     In ASL mode the out/asl_best.pt WLASL model classifies clips and glosses
     are translated as ASL (English) keywords; in SPELL mode the fingerspelling
-    model + dwell timer build words letter-by-letter."""
+    model + dwell timer build words letter-by-letter.
+
+    Scoped to the caller's session (X-Session-Id): a mode switch resets only
+    that session's buffers; another visitor's stream is untouched."""
+    session = SESSIONS.get(_session_id_from(request))
+    st = session.state
     mode = body.mode.strip().upper()
     if mode not in ("BIM", "ASL", "SPELL"):
         return JSONResponse({"ok": False, "error": "mode must be BIM, ASL or SPELL"},
@@ -2203,38 +2460,55 @@ def set_mode(body: ModeBody):
             not Path(SPELL_MODEL_PATH).is_file():
         return JSONResponse({"ok": False, "error": "Spell model not trained "
                             "(run train_spell.py)"}, status_code=400)
-    with STATE.lock:
-        STATE.mode = mode
-        STATE.gating_state = "ready"
+    with st.lock:
+        st.mode = mode
+        st.gating_state = "ready"
         if mode != "SPELL":
-            STATE.spelled_word = ""
-            STATE.spell_letter = None
+            st.spelled_word = ""
+            st.spell_letter = None
         # a mode switch restarts the client's frame sequence: reset the seq
         # gate so the next camera session is never mistaken for stale packets
-        STATE.latest_pred_seq = 0
+        st.latest_pred_seq = 0
     # the sliding sequence buffers belong to ONE mode at a time: flush them
     # (a half-filled BIM window must never leak into an ASL prediction)
-    if FRAME_PREDICTOR is not None:
-        with FRAME_PREDICTOR.lock:
-            FRAME_PREDICTOR.reset_buffers()
+    predictor = session.predictor if session.predictor is not None \
+        else FRAME_PREDICTOR
+    if predictor is not None:
+        with predictor.lock:
+            predictor.reset_buffers()
     return {"ok": True, "mode": mode}
 
 
 @app.post("/api/spell/commit")
-def spell_commit():
+def spell_commit(request: Request = None):
     """Commit Word button: push the live spelled word into the sentence gloss
     list (users combine signs + spelled names, e.g. SAYA NAMA ALI)."""
-    with STATE.lock:
-        word = STATE.spelled_word
-        STATE.spelled_word = ""
-        STATE.spell_letter = None
+    session = SESSIONS.get(_session_id_from(request))
+    st = session.state
+    with st.lock:
+        word = st.spelled_word
+        st.spelled_word = ""
+        st.spell_letter = None
     if not word:
         return JSONResponse({"ok": False, "error": "nothing spelled yet"},
                             status_code=400)
-    with STATE.lock:
-        STATE.glosses = STATE.glosses + [word]
-    _run_translation(STATE.glosses)
-    return {"ok": True, "word": word, "glosses": _snapshot()["glosses"]}
+    with st.lock:
+        st.glosses = st.glosses + [word]
+    _run_translation(st.glosses, session=session)
+    return {"ok": True, "word": word, "glosses": _snapshot(st)["glosses"]}
+
+
+@app.post("/api/inject")
+def inject(body: InjectBody, request: Request = None):
+    """Session-scoped debug surface: replace THIS session's gloss list.
+    Only ever touches the caller's own session; used by the isolation tests
+    and by ?debug=1 to prove which glosses a translation will snapshot."""
+    session = SESSIONS.get(_session_id_from(request))
+    st = session.state
+    glosses = [str(g).strip().upper() for g in body.glosses if str(g).strip()]
+    with st.lock:
+        st.glosses = list(glosses)
+    return {"ok": True, "glosses": _snapshot(st)["glosses"]}
 
 
 # ----------------------------------------------------------------------------
@@ -2347,20 +2621,23 @@ class PredictBody(BaseModel):
 
 
 @app.post("/api/predict")
-def predict(body: PredictBody):
+def predict(body: PredictBody, request: Request = None):
     """Queue a browser JPEG for server-side Holistic recognition.
 
     The frame is fed into the shared BROWSER_FRAMES queue and the response
     carries the latest server snapshot plus the echoed seq.
 
     Stale requests (seq < the newest already applied) are dropped: they
-    return ok=False and never touch the sliding sequence buffers."""
+    return ok=False and never touch the sliding sequence buffers. The seq
+    gate and the returned snapshot are scoped to the caller's session."""
+    session = SESSIONS.get(_session_id_from(request))
+    st = session.state
     seq = int(body.seq or 0)
-    with STATE.lock:
-        if seq < STATE.latest_pred_seq:
+    with st.lock:
+        if seq < st.latest_pred_seq:
             return JSONResponse({"ok": False, "stale": True, "seq": seq,
-                                 "applied": STATE.latest_pred_seq})
-        STATE.latest_pred_seq = seq
+                                 "applied": st.latest_pred_seq})
+        st.latest_pred_seq = seq
     if body.frame:
         try:
             jpeg = base64.b64decode(body.frame, validate=False)
@@ -2371,7 +2648,7 @@ def predict(body: PredictBody):
                                  "seq": seq}, status_code=400)
         # single HTTP feeder id: coexists with (and supersedes) any WebSocket
         BROWSER_FRAMES.submit("http", jpeg, seq)
-    snap = _snapshot()
+    snap = _snapshot(st)
     snap.update({"ok": True, "seq": seq})
     return JSONResponse(snap)
 
@@ -2380,7 +2657,8 @@ def predict(body: PredictBody):
 # POST /api/predict_frame: server-side Python MediaPipe Holistic pipeline
 # ----------------------------------------------------------------------------
 @app.post("/api/predict_frame")
-async def predict_frame(file: UploadFile = File(...), seq: int = Form(0)):
+async def predict_frame(file: UploadFile = File(...), seq: int = Form(0),
+                        request: Request = None):
     """One webcam JPEG frame (multipart/form-data) -> full recognition.
 
     The browser captures 320x240 JPEGs from the local <video> and POSTs them
@@ -2396,19 +2674,25 @@ async def predict_frame(file: UploadFile = File(...), seq: int = Form(0)):
     main thread. A sync (def) endpoint would land on a threadpool thread and
     crash the server.
 
+    Scoped to the caller's session (X-Session-Id): the seq gate, the
+    predictor (its own landmarker + buffers), and every published field
+    belong to that session only.
+
     Stale packets (seq below the newest already applied) are dropped: they
     return ok=False and never touch the sliding sequence buffers. latest_seq
     resets to 0 whenever the camera starts or POST /api/mode switches mode,
     so a new session's frames are never mistaken for stale ones.
     """
+    session = SESSIONS.get(_session_id_from(request))
+    st = session.state
     seq = int(seq or 0)
-    with STATE.lock:
-        if seq < STATE.latest_pred_seq:
+    with st.lock:
+        if seq < st.latest_pred_seq:
             return JSONResponse({"ok": False, "stale": True, "seq": seq,
-                                 "applied": STATE.latest_pred_seq})
-        STATE.latest_pred_seq = seq
+                                 "applied": st.latest_pred_seq})
+        st.latest_pred_seq = seq
 
-    predictor = _frame_predictor(force_load=True)
+    predictor = _frame_predictor(force_load=True, session=session)
     if predictor is None:
         return JSONResponse({"ok": False, "seq": seq,
                              "error": "models not available"}, status_code=503)
@@ -2426,17 +2710,17 @@ async def predict_frame(file: UploadFile = File(...), seq: int = Form(0)):
         return JSONResponse({**result, "seq": seq}, status_code=status)
 
     # publish the live Top-1 (pre-threshold) for the HUD
-    with STATE.lock:
-        mode = STATE.mode
-        STATE.gating_state = result.get("gating_state", STATE.gating_state)
+    with st.lock:
+        mode = st.mode
+        st.gating_state = result.get("gating_state", st.gating_state)
         if result.get("raise_diag"):
-            STATE.raise_diag = result["raise_diag"]
+            st.raise_diag = result["raise_diag"]
         if result.get("raw_top_sign"):
-            STATE.current_sign = (result["raw_top_sign"],
-                                  result.get("raw_confidence", 0.0))
+            st.current_sign = (result["raw_top_sign"],
+                               result.get("raw_confidence", 0.0))
         if mode != "SPELL" and result.get("glosses"):
-            STATE.glosses = list(result["glosses"])
-        gloss_generation = STATE.gloss_generation
+            st.glosses = list(result["glosses"])
+        gloss_generation = st.gloss_generation
 
     done = result.get("sentence_done")
     if done:
@@ -2444,12 +2728,13 @@ async def predict_frame(file: UploadFile = File(...), seq: int = Form(0)):
                          and WORKER.asl_model is not None) else "bim"
         threading.Thread(target=_run_translation, args=(done,),
                          kwargs={"source_lang": lang,
-                                 "gloss_generation": gloss_generation},
+                                 "gloss_generation": gloss_generation,
+                                 "session": session},
                          daemon=True).start()
 
     # full response contract: echoed seq + raw Top-1 + committed glosses +
     # spelled word + Malay sentence + lightweight 2D overlay landmarks
-    snap = _snapshot()
+    snap = _snapshot(st)
     snap.update({
         "ok": True,
         "seq": seq,
@@ -2572,6 +2857,24 @@ async def ws_profile_ping(ws: WebSocket):
 # ----------------------------------------------------------------------------
 # WS /ws/stream: ultra-low-latency binary frame stream
 # ----------------------------------------------------------------------------
+def _ws_session_id(ws) -> "str | None":
+    """Session id of a /ws/stream connection: X-Session-Id header (test
+    clients, curl-style tools) or ?session= query param (the browser's
+    WebSocket API cannot set custom headers)."""
+    sid = None
+    try:
+        sid = ws.headers.get("x-session-id")
+    except Exception:
+        sid = None
+    if not sid:
+        try:
+            sid = ws.query_params.get("session")
+        except Exception:
+            sid = None
+    sid = (sid or "").strip()
+    return sid or None
+
+
 @app.websocket("/ws/stream")
 async def ws_stream(ws: WebSocket):
     """Binary JPEG frames in, compact JSON recognition payloads out.
@@ -2586,11 +2889,41 @@ async def ws_stream(ws: WebSocket):
     raw_confidence, glosses, spelled_word, malay_sentence, status and
     sentence_id.
 
+    SESSIONS: the X-Session-Id header (the /demo page generates a fresh
+    random one per page load) routes this connection to its OWN
+    StreamPredictor + FramePredictor + AppState. Two visitors never share a
+    Holistic VIDEO-mode landmarker (its tracking state would corrupt both
+    streams) and never see each other's glosses/sentence. Connections
+    without a header keep the legacy GLOBAL predictor (benchmark tools,
+    stream_bench, older clients) - the local-webcam/demo.py path.
+
+    Session cap: with MAX_STREAM_SESSIONS live session streams already
+    running, a NEW session id gets a clear "server busy" error instead of
+    degrading everyone's stream. The global (headerless) stream is exempt
+    (it is the local-webcam path, which is single-user by definition).
+
     Control: a TEXT message "latest" makes the server reply immediately
     with the newest processed payload without feeding a frame (used by
     tests and by clients that want a status refresh between frames).
     """
     await ws.accept()
+    session = SESSIONS.get(_ws_session_id(ws))
+    session_is_global = session.id is None
+    if not session_is_global:
+        # cap concurrent per-session streams (memory + CPU honesty)
+        with SESSIONS.lock:
+            if SESSIONS.live_stream_count() >= MAX_STREAM_SESSIONS \
+                    and not session.ws_connected:
+                await ws.send_text(_dumps_compact({
+                    "ok": False,
+                    "error": "server busy: too many live sessions, "
+                             "try again in a moment",
+                    "busy": True,
+                }))
+                await ws.close()
+                SESSIONS.sweep()
+                return
+            session.ws_connected = True
     last_frame_received_at = None
     try:
         while True:
@@ -2606,7 +2939,8 @@ async def ws_stream(ws: WebSocket):
                         "server_frame_interval_ms",
                         (received_at - last_frame_received_at) * 1000.0)
                 last_frame_received_at = received_at
-                predictor = _stream_predictor()
+                predictor = _stream_predictor(
+                    None if session_is_global else session)
                 if predictor is None:
                     await ws.send_text(_dumps_compact({
                         "ok": False, "error": "models not available"}))
@@ -2633,7 +2967,7 @@ async def ws_stream(ws: WebSocket):
                 # reflects the freshest state, never a backlog.
                 payload = await _await_stream_result(predictor, done_before)
                 t_payload = profiling.start("response_payload_build")
-                response = _stream_payload(payload)
+                response = _stream_payload(payload, session=session)
                 profiling.stop(t_payload)
                 t_encode = profiling.start("response_json_encode")
                 encoded = _dumps_compact(response)
@@ -2643,14 +2977,24 @@ async def ws_stream(ws: WebSocket):
                 send_ms = profiling.stop(t_send)
                 profiling.attribute_after_result("response_ws_send", send_ms)
             elif text == "latest":
-                predictor = STREAM_PREDICTOR
+                predictor = session.stream or STREAM_PREDICTOR
                 payload = (predictor.latest_result() if predictor else None) \
                     or {"ok": False, "error": "models not available"}
-                await ws.send_text(_dumps_compact(_stream_payload(payload)))
+                await ws.send_text(_dumps_compact(
+                    _stream_payload(payload, session=session)))
     except Exception:
         pass        # client vanished mid-frame; the worker self-heals
     finally:
-        pass
+        if not session_is_global:
+            session.ws_connected = False
+            session.touch()
+            # disconnect cleanup: no live stream -> close its native state
+            # after a short grace so a quick reconnect (page reload) can
+            # reuse the session; otherwise the sweep/expiry reclaims it.
+            if session.stream is not None and not session.ws_connected:
+                SESSIONS.sweep()
+        else:
+            SESSIONS.sweep()
 
 
 # Compact JSON encoder for the WS stream: no inter-field whitespace
@@ -2665,7 +3009,7 @@ def _dumps_compact(payload):
     return _STREAM_ENCODER(payload)
 
 
-def _stream_payload(result):
+def _stream_payload(result, session=None):
     """FramePredictor response -> the compact WS /ws/stream JSON contract:
     current_sign, confidence, raw_top_sign, raw_confidence, glosses,
     spelled_word, malay_sentence, status, sentence_id + 3-decimal rounded
@@ -2673,31 +3017,36 @@ def _stream_payload(result):
     face points are never serialized, cutting the payload >80%).
 
     Also applies the SAME state publication the HTTP endpoint performs
-    (live Top-1 -> STATE.current_sign, committed glosses -> STATE.glosses,
-    finished sentence -> background translation), so the WS stream drives
-    the HUD identically to POST /api/predict_frame."""
+    (live Top-1 -> current_sign, committed glosses -> glosses, finished
+    sentence -> background translation), INTO THE CALLER'S SESSION - so the
+    WS stream drives the HUD identically to POST /api/predict_frame, without
+    ever crossing sessions."""
+    if session is None:
+        session = _global_session
+    st = session.state
     # publish live Top-1 + committed glosses (same contract as /api/predict_frame)
-    with STATE.lock:
-        mode = STATE.mode
-        STATE.gating_state = result.get("gating_state", STATE.gating_state)
+    with st.lock:
+        mode = st.mode
+        st.gating_state = result.get("gating_state", st.gating_state)
         if result.get("raise_diag"):
-            STATE.raise_diag = result["raise_diag"]
+            st.raise_diag = result["raise_diag"]
         if result.get("raw_top_sign"):
-            STATE.current_sign = (result["raw_top_sign"],
-                                  result.get("raw_confidence", 0.0))
+            st.current_sign = (result["raw_top_sign"],
+                               result.get("raw_confidence", 0.0))
         if mode != "SPELL" and result.get("glosses"):
-            STATE.glosses = list(result["glosses"])
-        gloss_generation = STATE.gloss_generation
+            st.glosses = list(result["glosses"])
+        gloss_generation = st.gloss_generation
     done = result.get("sentence_done")
     if done:
         lang = "asl" if (mode == "ASL" and WORKER is not None
                          and WORKER.asl_model is not None) else "bim"
         threading.Thread(target=_run_translation, args=(done,),
                          kwargs={"source_lang": lang,
-                                 "gloss_generation": gloss_generation},
+                                 "gloss_generation": gloss_generation,
+                                 "session": session},
                          daemon=True).start()
 
-    snap = _snapshot()
+    snap = _snapshot(st)
     raw_top = result.get("raw_top_sign")
     if raw_top is None and snap.get("mode") == "SPELL":
         letter = snap.get("spell_letter") or {}
@@ -2714,6 +3063,7 @@ def _stream_payload(result):
         "malay_sentence": snap.get("malay_sentence"),
         "status": snap.get("status"),
         "sentence_id": snap.get("sentence_id", 0),
+        "translation_id": snap.get("translation_id", 0),
         "gating_state": snap.get("gating_state", "ready"),
         "raise_diag": result.get("raise_diag") or snap.get("raise_diag"),
         "hands_present": result.get("hands_present", False),
@@ -2743,47 +3093,57 @@ async def _await_stream_result(predictor, done_before, timeout=5.0):
 
 
 @app.get("/api/state")
-def state():
-    snap = _snapshot()
+def state(request: Request = None):
+    """The caller's session state. A NEW session always reports completely
+    clean: empty glosses, empty sentence, sentence_id 0, ready gate. The
+    response is dynamic per-session data -> never cached (no-store)."""
+    session = SESSIONS.get(_session_id_from(request))
+    snap = _snapshot(session.state)
     if WORKER is not None:
         snap.update(WORKER.snapshot())
     else:
         snap.update({"camera_state": "STOPPED", "session_id": 0,
                      "inference_active": False})
-    return JSONResponse(snap)
+    return JSONResponse(snap, headers={"Cache-Control": "no-store"})
 
 
 # camera control: start/stop the webcam on user request ("Launch Live Demo").
 # Both are idempotent and never spawn overlapping worker threads - the state
 # machine in CameraWorker serializes rapid toggle sequences.
 @app.post("/api/start")
-def start_camera(source: str = ""):
+def start_camera(source: str = "", request: Request = None):
+    """Browser-mode start is session-scoped (only the caller's buffers are
+    reset); a local-camera start remains the global single-user path."""
     if WORKER is None:
         return JSONResponse({"ok": False, "error": "worker not initialized"},
                             status_code=500)
+    session = SESSIONS.get(_session_id_from(request))
+    st = session.state
     if source.lower() == "browser":
         if WORKER.model is None:
             return {"ok": False, "error": "model not loaded",
                     "camera_state": "STOPPED", "session_id": WORKER.session_id}
-        with STATE.lock:
-            if STATE.status in ("idle", "ready"):
-                STATE.status = "detecting"
-            STATE.latest_pred_seq = 0
-            STATE.gating_state = "ready"
-        if FRAME_PREDICTOR is not None:
-            with FRAME_PREDICTOR.lock:
-                FRAME_PREDICTOR.reset_buffers()
+        with st.lock:
+            if st.status in ("idle", "ready"):
+                st.status = "detecting"
+            st.latest_pred_seq = 0
+            st.gating_state = "ready"
+        predictor = session.predictor if session.predictor is not None \
+            else FRAME_PREDICTOR
+        if predictor is not None:
+            with predictor.lock:
+                predictor.reset_buffers()
         return {"ok": True, "camera_state": "RUNNING",
                 "session_id": WORKER.session_id}
     result = WORKER.start()
     if result.get("ok"):
-        with STATE.lock:
-            if WORKER.is_running() and STATE.status in ("idle", "ready"):
-                STATE.status = "detecting"
+        with st.lock:
+            if WORKER.is_running() and st.status in ("idle", "ready"):
+                st.status = "detecting"
             # a fresh camera session restarts the client's frame sequence:
             # reset the seq gate so early frames are never dropped as stale
-            STATE.latest_pred_seq = 0
-            STATE.gating_state = "ready"
+            st.latest_pred_seq = 0
+            st.gating_state = "ready"
         if FRAME_PREDICTOR is not None:
             with FRAME_PREDICTOR.lock:
                 FRAME_PREDICTOR.reset_buffers()
@@ -2806,32 +3166,98 @@ def camera_stop_beacon():
     return stop_camera()
 
 
+def reset_sentence(session, clear_translation=True):
+    """ONE server-side clear function for a session. Clears:
+
+      * the gloss list (st.glosses) and the snapshot generation (so any
+        in-flight translation aborts its publish),
+      * the spelled-word buffer + its live letter (SpellTracker reset),
+      * the hold/candidate counters and cooldown for the current word
+        (recognizer episode + candidate pool; the RAISE GATE returns to
+        READY),
+      * the pending-translation snapshot (translating flag stays with the
+        in-flight thread, which now publishes nowhere),
+      * the displayed translation / TTS text (when clear_translation - the
+        user pressed Clear).
+
+    Deliberately KEEPS: the live frame window's tracking state (the Holistic
+    landmarker and its VIDEO-mode tracking are NOT touched) and
+    `st.sentence_id` (history counter) - so signing continues smoothly
+    through an in-session Clear. A brand-new session starts with everything
+    empty anyway (fresh AppState + fresh predictor)."""
+    st = session.state
+    predictor = session.predictor if session.predictor is not None else None
+    with st.lock:
+        st.gloss_generation += 1       # in-flight translation now aborts
+        st.glosses = []
+        st.current_sign = None
+        st.spelled_word = ""
+        st.spell_letter = None
+        if clear_translation:
+            st.malay_sentence = ""
+            st.translation_source = ""
+            st.status = "idle"
+    if predictor is not None:
+        with predictor.lock:
+            # spell dwell/commit state (candidate, cooldown, word buffer)
+            predictor.spell.reset()
+            # the sentence prefix mirror + episode/candidate bookkeeping;
+            # reset_buffers() also rebuilds the shared recognizers' windows
+            # (a CLEAR mid-sign restarts clip assembly exactly like a mode
+            # switch, which is the pre-existing behavior for /api/mode)
+            predictor.committed = []
+            predictor._pending_done = None
+            for rec in (predictor.bim_recognizer, predictor.asl_recognizer):
+                if rec is not None:
+                    rec.reset()
+            predictor.raise_gate.reset()
+    else:
+        # no live predictor: the global session's FRAME_PREDICTOR may exist
+        # (HTTP path) - clear it too so the chips match server state exactly
+        if FRAME_PREDICTOR is not None and session.id is None:
+            with FRAME_PREDICTOR.lock:
+                FRAME_PREDICTOR.spell.reset()
+                FRAME_PREDICTOR.committed = []
+                FRAME_PREDICTOR._pending_done = None
+                for rec in (FRAME_PREDICTOR.bim_recognizer,
+                            FRAME_PREDICTOR.asl_recognizer):
+                    if rec is not None:
+                        rec.reset()
+                FRAME_PREDICTOR.raise_gate.reset()
+    return True
+
+
 @app.post("/api/clear")
-def clear():
-    with STATE.lock:
-        STATE.gloss_generation += 1
-        STATE.glosses = []
-        STATE.current_sign = None
-        STATE.malay_sentence = ""
-        STATE.translation_source = ""
-        STATE.status = "idle"
-        STATE.spelled_word = ""
-        STATE.spell_letter = None
-    return {"ok": True}
+def clear(request: Request = None):
+    """Clear button: reset THIS session's sentence (glosses, spelled word,
+    counters/cooldown, pending translation, displayed sentence + TTS text)
+    through the single server-side reset_sentence(); another visitor's
+    state is untouched."""
+    session = SESSIONS.get(_session_id_from(request))
+    reset_sentence(session, clear_translation=True)
+    return {"ok": True, "glosses": [], "spelled_word": "",
+            "malay_sentence": ""}
 
 
 @app.post("/api/translate")
-def translate_now():
-    with STATE.lock:
-        glosses = list(STATE.glosses)
-        gloss_generation = STATE.gloss_generation
+def translate_now(request: Request = None):
+    """Translate THIS session's current glosses. The request snapshots ONLY
+    that list (no previous sentences, no conversation history) and runs on a
+    worker thread so an 8s API call never blocks the HTTP response."""
+    session = SESSIONS.get(_session_id_from(request))
+    st = session.state
+    with st.lock:
+        glosses = list(st.glosses)
+        gloss_generation = st.gloss_generation
     if not glosses:
-        return JSONResponse({"ok": False, "error": "no glosses to translate"}, status_code=400)
-    # run on a worker thread so an 8s API call never blocks the HTTP response
+        return JSONResponse({"ok": False, "error": "no glosses to translate"},
+                            status_code=400)
     threading.Thread(target=_run_translation, args=(glosses,),
-                     kwargs={"gloss_generation": gloss_generation},
+                     kwargs={"gloss_generation": gloss_generation,
+                             "session": session},
                      daemon=True).start()
-    return {"ok": True, "status": "translating"}
+    return {"ok": True, "status": "translating",
+            "requested_glosses": glosses}
 
 
 async def mjpeg_frames(session_id=None):
