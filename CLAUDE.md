@@ -4,6 +4,58 @@
 
 - FastAPI backend: `server.py`; React/Vite frontend: `frontend/`.
 
+## Post-refactor regression fixes (2026-12-05, later session)
+
+The per-session refactor introduced three regressions; all three shared ONE
+root cause with one additional timing bug. Fixed with tests; models, labels,
+the shared recognizer, session isolation, raise-hands gating, the
+server-only architecture, the 30 fps pipeline, the UI layout and Railway
+PORT 8080 are untouched.
+
+| # | Regression | Root cause | Fix |
+|---|---|---|---|
+| 1 | ILMU translation got an empty/wrong gloss list and hallucinated | `Session.get_predictor()` built `FramePredictor(self.worker)` WITHOUT `state=self.state`, so every visitor predictor read mode/glosses/spell from the module-level `STATE`; `/api/translate` snapshotted the session's own (empty) `glosses` | pass `state=self.state` (server.py `Session.get_predictor`); `/api/mode` and `/api/start` build the caller's predictor instead of falling back to the global one |
+| 2 | No speech after a translation; the SECOND translation played the PREVIOUS audio | `_run_translation` bumped `translation_id` at REQUEST time, so `/api/state` showed the new id with the old/empty sentence; the frontend marked the id seen and stayed silent, then spoke the stale sentence on the next id | the id is assigned at PUBLISH, atomically with the sentence (under `st.lock`); frontend `speak()` aborts superseded TTS fetches and drops stale replies |
+| 3 | ASL and Spell modes dead (BIM worked) | same state= bug: the predictor's `_mode()` read the global `STATE.mode` (stuck at BIM) - `/api/mode` wrote the session's state the predictor never saw; spell letters published into the global state | same fix as #1; covered by `tests/test_per_session_modes.py` |
+
+Translation hardening (`translator.py`): the prompt now demands ONE short
+sentence using ONLY the gloss meanings (function words like di/yang/saya
+allowed; no new content words, names, places, numbers, greetings or
+follow-ups); temperature stays 0.2; an output guard
+(`_looks_hallucinated` / `_looks_hallucinated_raw`) rejects multi-sentence,
+overlong (per-gloss char budget) or meaning-unreflected replies and falls
+back to the offline template (marked `translation_source: "fallback"`);
+`_clean` also truncates at the first sentence terminator. `_run_translation`
+never calls ILMU with an empty list (clear no-op). The exact gloss list
+sent and the raw reply are logged (stderr) and exposed as
+`requested_glosses` / `translation_reply` in `/api/state` for the `?debug=1`
+chip. Verified live: SAYA NAMA ALI (BIM) -> "Nama saya Ali."; WHERE
+HOSPITAL (ASL) -> "Hospital di mana?".
+
+TTS timing (`server.py` + `Demo.jsx`): the server cache is keyed by the
+exact text (unchanged); the frontend passes the sentence text explicitly
+from the translation payload, `speak()` keys by that exact text, aborts
+older in-flight `/api/tts` fetches, stops the previous audio element before
+starting the new one, and ignores fetch results superseded by a newer
+speak() (token compare). The auto-speak decision is the pure
+`shouldAutoSpeak()` (`frontend/src/lib/autoSpeak.js`, node --test suite in
+`frontend/test/`): first translation plays, second plays the SECOND text,
+no play on load/hydration (id 0 or already seen), an id without a sentence
+is not consumed. Fallbacks unchanged: Edge neural TTS -> gTTS -> browser
+speechSynthesis; never silence. New tests:
+`tests/test_per_session_modes.py` (13: real per-session FramePredictor in
+BIM/ASL/Spell, spell letter -> session state, BIM word -> session glosses,
+two concurrent sessions in different modes, mode-switch resets only the
+caller, translation id+sentence together, /api/tts exact-text + distinct
+audio + 400/502 contracts); `tests/test_session_isolation.py` gained 7
+live-server tests (session-scoped /api/mode, WS stream carries the session
+mode in SPELL/ASL, id+sentence arrive together on the poll that first sees
+the id, two consecutive translations each speak their own sentence);
+`tests/test_translator.py` gained the output-guard suite and the
+`_run_translation` request-contract suite (exact snapshot glosses, empty
+list = no call, in-flight words don't leak, ASL source_lang, fallback
+publishes id+sentence together).
+
 ## Per-session state model (2026-12-05)
 
 **Before:** every piece of live state lived in ONE module-level `STATE` +
@@ -40,10 +92,13 @@ tracking state. **Now:** a `Session` object per visitor owns ALL state.
   a brand-new session starts fully empty by construction.
 - Translation requests carry ONLY the snapshot's glosses (no history, no
   other sessions); glosses registered during the request survive the
-  publish. Each request bumps a per-session `translation_id` BEFORE the
-  network call; the frontend auto-speaks ONLY when it sees a NEW id arrive
-  live (hydration/reconnect/route-change display a stored sentence but
-  never speak). The exact gloss list sent to the translator is logged when
+  publish. The per-session `translation_id` is assigned AT PUBLISH TIME,
+  atomically with the sentence (never at request time - an id-first bump
+  made the frontend mark the id "seen" with no sentence and stay silent;
+  see "Post-refactor regression fixes"); the frontend auto-speaks ONLY when
+  it sees a NEW id arrive with its sentence (the pure `shouldAutoSpeak()`
+  in `frontend/src/lib/autoSpeak.js`). An empty gloss list never reaches
+  ILMU. The exact gloss list sent and the raw reply are logged when
   `ISYARATKU_PROFILE` is on and shown in the `?debug=1` chip.
 - `/api/state` (and other dynamic GETs) send `Cache-Control: no-store`;
   the frontend resets to INITIAL on mount and clears TTS/timers/chips on

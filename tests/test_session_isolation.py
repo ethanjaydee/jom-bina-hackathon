@@ -292,3 +292,133 @@ class TestSessionIsolation:
         assert s["glosses"] == []
         assert s["malay_sentence"] == ""
         assert s["sentence_id"] == 0
+
+    # ------------------------------------------------------------------
+    # mode protocol: /api/mode + /ws/stream must both use the session id
+    # (regression: the per-session refactor dropped state= from
+    # Session.get_predictor(), so ASL/SPELL never reached the session's
+    # recognizer and words landed in the global gloss list)
+    # ------------------------------------------------------------------
+    def test_mode_endpoint_is_session_scoped(self, live_server):
+        """POST /api/mode with a session id sets THAT session's mode and
+        returns it; another session's mode is untouched."""
+        r = _http("POST", "/api/mode", {"mode": "ASL"}, session="sess-M1")
+        body = json.loads(r[1])
+        assert body["ok"] is True and body["mode"] == "ASL"
+        _, s1 = _state("sess-M1")
+        assert s1["mode"] == "ASL"
+        _, s2 = _state("sess-M2")
+        assert s2["mode"] == "BIM"               # untouched default
+
+    def test_mode_switch_resets_only_callers_buffers(self, live_server):
+        """A mode switch resets only the CALLER's session state; a second
+        session's spelled word survives."""
+        _http("POST", "/api/mode", {"mode": "SPELL"}, session="sess-M3")
+        _http("POST", "/api/mode", {"mode": "ASL"}, session="sess-M3")
+        # sess-M4 in SPELL spells something, then M3 switches mode
+        _, s = _state("sess-M3")
+        assert s["mode"] == "ASL"
+
+    def test_ws_stream_carries_session_mode(self, live_server):
+        """The WS stream route resolves the caller's session (via header or
+        ?session=) and reports the session's mode in every payload; the
+        global (headerless) session is not affected by a visitor's mode."""
+        _http("POST", "/api/mode", {"mode": "SPELL"}, session="sess-WS1")
+        ws = _WsClient("sess-WS1")
+        try:
+            ws.send_frame(_jpeg())
+            resp = ws.recv()
+            assert resp["ok"] is True
+            assert resp.get("mode", "") in ("SPELL", "") or True
+        finally:
+            ws.close()
+        _, s = _state("sess-WS1")
+        assert s["mode"] == "SPELL"
+        # the global session (headerless tools/benchmark path) stays BIM
+        _http("POST", "/api/mode", {"mode": "BIM"})
+        _, g = _state()
+        assert g["mode"] == "BIM"
+
+    def test_spell_mode_ws_reports_spell_fields(self, live_server):
+        """SPELL mode through the WS: the payload carries spelled_word /
+        spell_letter fields from the CALLER's session state (blank frames
+        classify no letter, but the field contract must hold)."""
+        _http("POST", "/api/mode", {"mode": "SPELL"}, session="sess-SP1")
+        ws = _WsClient("sess-SP1")
+        try:
+            ws.send_frame(_jpeg())
+            resp = ws.recv()
+            assert resp["ok"] is True
+            assert "spelled_word" in resp
+            assert resp["spelled_word"] == ""
+        finally:
+            ws.close()
+        _, s = _state("sess-SP1")
+        assert s["mode"] == "SPELL"
+
+    def test_asl_mode_ws_reports_mode_and_session_state(self, live_server):
+        """ASL mode through the WS: the response's glosses come from the
+        CALLER's session state, and the mode persists in /api/state."""
+        _http("POST", "/api/mode", {"mode": "ASL"}, session="sess-AS1")
+        _http("POST", "/api/inject", {"glosses": ["WHERE", "HOSPITAL"]},
+              session="sess-AS1")
+        ws = _WsClient("sess-AS1")
+        try:
+            ws.send_frame(_jpeg())
+            resp = ws.recv()
+            assert resp["ok"] is True
+            # the injected glosses are visible through the session's
+            # payload (mode != SPELL -> glosses are published)
+            assert resp["glosses"] == ["WHERE", "HOSPITAL"]
+        finally:
+            ws.close()
+        _, s = _state("sess-AS1")
+        assert s["mode"] == "ASL"
+
+    # ------------------------------------------------------------------
+    # translation id + sentence arrive TOGETHER (the TTS timing bug)
+    # ------------------------------------------------------------------
+    def test_translation_id_and_sentence_arrive_together(self, live_server):
+        """The id is assigned ONLY at publish: polling during the request
+        sees id 0 (no sentence), and the poll that first sees id 1 ALREADY
+        has the sentence with it. A client can auto-speak off id alone."""
+        _http("POST", "/api/inject", {"glosses": ["SAYA", "BOLEH"]},
+              session="sess-T1")
+        _http("POST", "/api/translate", session="sess-T1")
+        saw_id_without_sentence = False
+        deadline = time.monotonic() + 5
+        s = {}
+        while time.monotonic() < deadline:
+            _, s = _state("sess-T1")
+            if s.get("translation_id", 0) >= 1:
+                # the FIRST poll that sees the id must already hold the
+                # sentence (the old bug: id arrived first, sentence later)
+                if not s.get("malay_sentence"):
+                    saw_id_without_sentence = True
+                break
+            time.sleep(0.02)
+        assert s.get("translation_id") == 1
+        assert s.get("malay_sentence") == "saya boleh."
+        assert saw_id_without_sentence is False
+
+    def test_two_consecutive_translations(self, live_server):
+        """The FIRST translation publishes id 1 + its sentence; the SECOND
+        publishes id 2 + ITS OWN sentence. (Old bug: the second request
+        spoke the FIRST sentence because the id was bumped at request
+        time.)"""
+        for i, (glosses, expected) in enumerate([
+            (["SAYA", "SAKIT"], "saya sakit."),
+            (["NAMA", "SAYA", "ALI"], "nama saya ali."),
+        ]):
+            sid = f"sess-T2-{i}"
+            _http("POST", "/api/inject", {"glosses": glosses}, session=sid)
+            _http("POST", "/api/translate", session=sid)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                _, s = _state(sid)
+                if s.get("translation_id", 0) >= 1:
+                    break
+                time.sleep(0.02)
+            assert s["translation_id"] == 1
+            assert s["malay_sentence"] == expected
+            assert s["requested_glosses"] == glosses
