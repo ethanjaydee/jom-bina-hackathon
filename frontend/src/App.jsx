@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { Routes, Route } from "react-router-dom";
+import { Routes, Route, useLocation } from "react-router-dom";
 import Navbar from "./components/Navbar";
 import Footer from "./components/Footer";
 import Starfield from "./components/Starfield";
@@ -15,9 +15,16 @@ const Demo = lazy(() => import("./pages/Demo"));
 const Words = lazy(() => import("./pages/Words"));
 
 export default function App() {
+  // /demo gets the static Starfield: the rich backdrop's continuous
+  // animations are compositing-heavy behind the demo's backdrop-filter
+  // cards and starve the camera capture loop (30 FPS requirement). Every
+  // other page renders the full animated sky.
+  const { pathname } = useLocation();
+  const isDemo = pathname.startsWith("/demo");
+
   return (
     <div className="relative min-h-screen flex flex-col">
-      <Starfield />
+      <Starfield simple={isDemo} />
       <Navbar />
       <main className="relative z-10 w-full pt-32 mx-auto px-margin-mobile lg:px-margin flex-1" style={{ maxWidth: 1440 }}>
         <div className="flex flex-col w-full relative">
