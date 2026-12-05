@@ -135,7 +135,7 @@ export default function Words() {
                 className="px-5 py-2 rounded-full font-label-md font-bold transition-all"
                 style={
                   tab === m.key
-                    ? { background: "#22d3ee", color: "#042f2e", boxShadow: "0 0 16px rgba(34,211,238,0.4)" }
+                    ? { background: "#45c6d8", color: "#042f2e", boxShadow: "0 0 16px rgba(69, 198, 216,0.4)" }
                     : { color: "var(--on-surface-variant)" }
                 }
               >
@@ -150,11 +150,11 @@ export default function Words() {
             placeholder="Cari perkataan / search…"
             aria-label="Search words"
             className="flex-1 min-w-[220px] max-w-md rounded-full px-5 py-2.5 font-body-sm focus:outline-none"
-            style={{ background: "#050818", border: "1px solid rgba(34,44,84,0.7)", color: "var(--on-surface)" }}
+            style={{ background: "#060d20", border: "1px solid rgba(34,44,84,0.7)", color: "var(--on-surface)" }}
           />
         </div>
         <div className="flex items-center justify-between gap-4 flex-wrap">
-          <span className="font-label-sm font-bold" style={{ color: "#2dd4bf" }}>
+          <span className="font-label-sm font-bold" style={{ color: "#2fa8a0" }}>
             {data
               ? `${tab === "spell" ? `${labels.length} letters` : `${groups.length} words · ${labels.length} glosses`}`
               : "…"}
@@ -190,10 +190,10 @@ export default function Words() {
               <div
                 key={entry}
                 className="glass-card p-4 flex items-center justify-center"
-                style={{ border: "1px solid rgba(34,211,238,0.3)" }}
+                style={{ border: "1px solid rgba(69, 198, 216,0.3)" }}
                 title={`Letter ${entry} — fingerspelled`}
               >
-                <span className="font-display font-bold" style={{ color: "#facc15", fontSize: "1.5rem" }}>
+                <span className="font-body-md font-bold" style={{ color: "#e3b23c", fontSize: "1.375rem" }}>
                   {entry}
                 </span>
               </div>
@@ -209,13 +209,13 @@ export default function Words() {
             <div
               key={g.display}
               className="glass-card p-4 flex flex-col gap-1.5"
-              style={{ border: "1px solid rgba(34,211,238,0.3)" }}
+              style={{ border: "1px solid rgba(69, 198, 216,0.3)" }}
               title={g.variants.length
                 ? `${g.display} — variants: ${g.variants.join(", ")}`
                 : g.display}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="font-display font-bold text-on-surface" style={{ fontSize: "1.05rem" }}>
+                <span className="font-body-md font-bold text-on-surface" style={{ fontSize: "1.05rem" }}>
                   {g.display}
                 </span>
                 {hasClip && (
@@ -225,12 +225,12 @@ export default function Words() {
                     aria-label={`Play ${g.display}`}
                     className="flex-shrink-0 w-7 h-7 rounded-full flex items-center justify-center transition-all hover:scale-110 active:scale-95"
                     style={{
-                      background: "rgba(250,204,21,0.15)",
-                      border: "1px solid rgba(250,204,21,0.4)",
+                      background: "rgba(227, 178, 60,0.15)",
+                      border: "1px solid rgba(227, 178, 60,0.4)",
                       cursor: "pointer",
                     }}
                   >
-                    <span className="material-symbols-outlined" style={{ fontSize: 15, color: "#facc15" }}>
+                    <span className="material-symbols-outlined" style={{ fontSize: 15, color: "#e3b23c" }}>
                       volume_up
                     </span>
                   </button>
@@ -245,9 +245,9 @@ export default function Words() {
                         key={v}
                         className="px-1.5 py-0.5 rounded-full font-label-sm font-bold"
                         style={{
-                          background: "rgba(34,211,238,0.12)",
-                          border: "1px solid rgba(34,211,238,0.3)",
-                          color: "#22d3ee",
+                          background: "rgba(69, 198, 216,0.12)",
+                          border: "1px solid rgba(69, 198, 216,0.3)",
+                          color: "#45c6d8",
                           fontSize: "0.65rem",
                         }}
                         title={v}

@@ -26,7 +26,7 @@ export default function Features() {
           icon={<span className="material-symbols-outlined" style={{ fontSize: 28 }}>sensors</span>}
           footer={
             <div className="flex items-center gap-2 w-full">
-              <span className="w-2.5 h-2.5 rounded-full" style={{ background: "#22d3ee", boxShadow: "0 0 6px #22d3ee" }} />
+              <span className="w-2.5 h-2.5 rounded-full" style={{ background: "#45c6d8", boxShadow: "0 0 6px #45c6d8" }} />
               <span className="font-label-sm font-semibold text-on-surface">No sensor gloves · no depth cameras · no wearables</span>
             </div>
           }
@@ -43,7 +43,7 @@ export default function Features() {
           footer={
             <div className="flex items-center gap-2 w-full">
               <span className="gloss-chip">BIM</span>
-              <span className="gloss-chip" style={{ color: "#2dd4bf", borderColor: "rgba(45,212,191,0.4)", background: "rgba(45,212,191,0.12)" }}>ASL</span>
+              <span className="gloss-chip" style={{ color: "#2fa8a0", borderColor: "rgba(47, 168, 160,0.4)", background: "rgba(47, 168, 160,0.12)" }}>ASL</span>
               <span className="font-label-sm font-semibold text-on-surface-variant">one toggle, instant switch</span>
             </div>
           }
@@ -59,7 +59,7 @@ export default function Features() {
           icon={<span className="material-symbols-outlined" style={{ fontSize: 28 }}>auto_awesome</span>}
           footer={
             <div className="flex items-center gap-2 w-full">
-              <span className="material-symbols-outlined" style={{ color: "#facc15", fontSize: 18 }}>psychology</span>
+              <span className="material-symbols-outlined" style={{ color: "#e3b23c", fontSize: 18 }}>psychology</span>
               <span className="font-label-sm font-semibold text-on-surface">ILMU GLM 5.3 Flash · sovereign Malaysian AI</span>
             </div>
           }
@@ -76,7 +76,7 @@ export default function Features() {
           icon={<span className="material-symbols-outlined" style={{ fontSize: 28 }}>graphic_eq</span>}
           footer={
             <div className="flex items-center gap-2 w-full">
-              <span className="material-symbols-outlined" style={{ color: "#22d3ee", fontSize: 18 }}>mic</span>
+              <span className="material-symbols-outlined" style={{ color: "#45c6d8", fontSize: 18 }}>mic</span>
               <span className="font-label-sm font-semibold text-on-surface">ms-MY speech recognition + TTS replay</span>
             </div>
           }
@@ -88,18 +88,18 @@ export default function Features() {
       </div>
 
       {/* Under-the-hood numbers */}
-      <div ref={metricsReveal} className="glass-card p-6 lg:p-8 mt-10" style={{ border: "1px solid rgba(45,212,191,0.3)" }}>
-        <h3 className="font-display font-bold text-on-surface mb-6" style={{ fontSize: "1.375rem" }}>
+      <div ref={metricsReveal} className="glass-card p-6 lg:p-8 mt-10" style={{ border: "1px solid rgba(47, 168, 160,0.3)" }}>
+        <h3 className="font-display  text-on-surface mb-6" style={{ fontSize: "1.375rem" }}>
           Under the starlight ✨ — recognition quality
         </h3>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
           {[
-            ["95.4%", "Top-1 accuracy", "#facc15"],
-            ["99.0%", "Top-3 accuracy", "#2dd4bf"],
-            ["95.2%", "Macro F1", "#22d3ee"],
+            ["95.4%", "Top-1 accuracy", "#e3b23c"],
+            ["99.0%", "Top-3 accuracy", "#2fa8a0"],
+            ["95.2%", "Macro F1", "#45c6d8"],
           ].map(([value, label, color]) => (
             <div key={label} className="text-center">
-              <div className="font-display font-bold starry-glow-yellow" style={{ fontSize: "2.5rem", color }}>{value}</div>
+              <div className="font-display  starry-glow-yellow" style={{ fontSize: "2.5rem", color }}>{value}</div>
               <div className="font-label-sm font-bold uppercase tracking-widest text-on-surface-variant">{label}</div>
               <div className="font-label-sm text-on-surface-variant mt-1">official held-out split · 1,621 clips · 117 classes</div>
             </div>

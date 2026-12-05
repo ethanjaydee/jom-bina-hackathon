@@ -16,8 +16,8 @@ export default function Mission() {
       />
 
       {/* Story */}
-      <div ref={storyReveal} className="glass-card p-6 lg:p-8 mb-8" style={{ border: "1px solid rgba(250,204,21,0.3)" }}>
-        <h3 className="font-display font-bold text-tertiary mb-3 starry-glow-yellow" style={{ fontSize: "1.375rem" }}>
+      <div ref={storyReveal} className="glass-card p-6 lg:p-8 mb-8" style={{ border: "1px solid rgba(227, 178, 60,0.3)" }}>
+        <h3 className="font-display  text-tertiary mb-3 starry-glow-yellow" style={{ fontSize: "1.375rem" }}>
           The barrier we set out to remove
         </h3>
         <div className="flex flex-col gap-4 font-body-md text-on-surface-variant leading-relaxed">
@@ -41,11 +41,11 @@ export default function Mission() {
 
       {/* Vision pillars */}
       <div ref={pillarsReveal} className="grid grid-cols-1 md:grid-cols-2 gap-gutter mb-8">
-        <div className="glass-card p-6 lg:p-7" style={{ border: "1px solid rgba(34,211,238,0.3)" }}>
-          <div className="w-14 h-14 rounded-2xl flex items-center justify-center mb-5" style={{ background: "rgba(34,211,238,0.15)", border: "1px solid rgba(34,211,238,0.4)", color: "#22d3ee" }}>
+        <div className="glass-card p-6 lg:p-7" style={{ border: "1px solid rgba(69, 198, 216,0.3)" }}>
+          <div className="w-14 h-14 rounded-2xl flex items-center justify-center mb-5" style={{ background: "rgba(69, 198, 216,0.15)", border: "1px solid rgba(69, 198, 216,0.4)", color: "#45c6d8" }}>
             <span className="material-symbols-outlined" style={{ fontSize: 28 }}>flag</span>
           </div>
-          <h3 className="font-display font-bold text-on-surface mb-2" style={{ fontSize: "1.375rem" }}>Our vision</h3>
+          <h3 className="font-display  text-on-surface mb-2" style={{ fontSize: "1.375rem" }}>Our vision</h3>
           <p className="font-body-sm text-on-surface-variant leading-relaxed">
             A Malaysia where being Deaf never decides the quality of your healthcare, banking, or education — where
             the sign language of the Deaf community is a first-class citizen of every public service counter, read
@@ -53,11 +53,11 @@ export default function Mission() {
           </p>
         </div>
 
-        <div className="glass-card p-6 lg:p-7" style={{ border: "1px solid rgba(45,212,191,0.3)" }}>
-          <div className="w-14 h-14 rounded-2xl flex items-center justify-center mb-5" style={{ background: "rgba(45,212,191,0.15)", border: "1px solid rgba(45,212,191,0.4)", color: "#2dd4bf" }}>
+        <div className="glass-card p-6 lg:p-7" style={{ border: "1px solid rgba(47, 168, 160,0.3)" }}>
+          <div className="w-14 h-14 rounded-2xl flex items-center justify-center mb-5" style={{ background: "rgba(47, 168, 160,0.15)", border: "1px solid rgba(47, 168, 160,0.4)", color: "#2fa8a0" }}>
             <span className="material-symbols-outlined" style={{ fontSize: 28 }}>psychology</span>
           </div>
-          <h3 className="font-display font-bold text-on-surface mb-2" style={{ fontSize: "1.375rem" }}>
+          <h3 className="font-display  text-on-surface mb-2" style={{ fontSize: "1.375rem" }}>
             Sovereign Malaysian AI — ILMU
           </h3>
           <p className="font-body-sm text-on-surface-variant leading-relaxed">
@@ -70,19 +70,19 @@ export default function Mission() {
       </div>
 
       {/* Principles */}
-      <div ref={principlesReveal} className="glass-card p-6 lg:p-8 mb-8" style={{ border: "1px solid rgba(250,204,21,0.3)" }}>
-        <h3 className="font-display font-bold text-on-surface mb-5" style={{ fontSize: "1.375rem" }}>Principles we sign by ✦</h3>
+      <div ref={principlesReveal} className="glass-card p-6 lg:p-8 mb-8" style={{ border: "1px solid rgba(227, 178, 60,0.3)" }}>
+        <h3 className="font-display  text-on-surface mb-5" style={{ fontSize: "1.375rem" }}>Principles we sign by ✦</h3>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
           {[
-            ["sign_language", "Deaf-first, always", "Every design decision starts from the Deaf user's experience, not the hearing developer's convenience.", "#facc15"],
-            ["lock", "Privacy by architecture", "Sign video is processed locally and never uploaded — only the final gloss list is sent, and nothing is stored.", "#2dd4bf"],
-            ["savings", "Free and open", "No gloves, no subscriptions, no specialised hardware — a webcam and a browser tab are the entire bill of materials.", "#22d3ee"],
+            ["sign_language", "Deaf-first, always", "Every design decision starts from the Deaf user's experience, not the hearing developer's convenience.", "#e3b23c"],
+            ["lock", "Privacy by architecture", "Sign video is processed locally and never uploaded — only the final gloss list is sent, and nothing is stored.", "#2fa8a0"],
+            ["savings", "Free and open", "No gloves, no subscriptions, no specialised hardware — a webcam and a browser tab are the entire bill of materials.", "#45c6d8"],
           ].map(([icon, title, body, color]) => (
             <div key={title} className="flex flex-col gap-2">
               <div className="w-10 h-10 rounded-xl flex items-center justify-center" style={{ background: `${color}22`, border: `1px solid ${color}44`, color }}>
                 <span className="material-symbols-outlined" style={{ fontSize: 22 }}>{icon}</span>
               </div>
-              <h4 className="font-display font-bold text-on-surface" style={{ fontSize: "1.0625rem" }}>{title}</h4>
+              <h4 className="font-display  text-on-surface" style={{ fontSize: "1.0625rem" }}>{title}</h4>
               <p className="font-body-sm text-on-surface-variant leading-relaxed">{body}</p>
             </div>
           ))}
@@ -90,8 +90,8 @@ export default function Mission() {
       </div>
 
       {/* CTA */}
-      <div ref={ctaReveal} className="glass-card p-8 text-center relative overflow-hidden" style={{ border: "1px solid rgba(34,211,238,0.3)" }}>
-        <p className="font-display font-bold text-on-surface mb-2" style={{ fontSize: "1.5rem" }}>
+      <div ref={ctaReveal} className="glass-card p-8 text-center relative overflow-hidden" style={{ border: "1px solid rgba(69, 198, 216,0.3)" }}>
+        <p className="font-display  text-on-surface mb-2" style={{ fontSize: "1.5rem" }}>
           Join us under the constellations ✦
         </p>
         <p className="font-body-md text-on-surface-variant max-w-xl mx-auto mb-6">

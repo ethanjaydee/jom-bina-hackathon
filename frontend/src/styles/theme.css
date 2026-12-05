@@ -12,7 +12,7 @@
 
 /* ---------------------------------------------------------------- base */
 @layer base {
-  html, body { margin: 0; padding: 0; background-color: #080d24; color: #dee0ff; }
+  html, body { margin: 0; padding: 0; background-color: #0a1530; color: #dce8f2; }
   html { scroll-behavior: smooth; }
   body { overscroll-behavior: none; }
   main > :first-child { margin-top: 0 !important; }
@@ -26,22 +26,22 @@
 /* Tailwind's config carries the color/font/spacing scale; these vars serve
    the hand-written component classes below. */
 :root {
-  --tertiary: #facc15;         /* solar gold */
-  --tertiary-hover: #fde047;
-  --primary: #22d3ee;          /* stellar cyan */
-  --secondary: #2dd4bf;        /* nebula teal */
-  --on-surface: #dee0ff;
-  --on-surface-variant: #a7b2db;
+  --tertiary: #e3b23c;         /* golden sand */
+  --tertiary-hover: #f0c55a;
+  --primary: #45c6d8;          /* shallow-water aqua */
+  --secondary: #2fa8a0;        /* mid-ocean teal */
+  --on-surface: #dce8f2;
+  --on-surface-variant: #9db3cc;
 
   /* Elevation glows */
-  --shadow-card: 0 12px 48px rgba(0, 0, 0, 0.5);
-  --glow-gold: 0 0 24px rgba(250, 204, 21, 0.45);
+  --shadow-card: 0 12px 48px rgba(4, 8, 24, 0.6);
+  --glow-gold: 0 0 24px rgba(227, 178, 60, 0.45);
 }
 
 /* -------------------------------------------------- starlight motifs */
 @keyframes gentle-twinkle {
   0%, 100% { opacity: 0.35; transform: scale(0.92); }
-  50% { opacity: 1; transform: scale(1.1); filter: drop-shadow(0 0 6px rgba(250, 204, 21, 0.9)); }
+  50% { opacity: 1; transform: scale(1.1); filter: drop-shadow(0 0 6px rgba(227, 178, 60, 0.9)); }
 }
 @keyframes slow-swirl {
   0% { transform: rotate(0deg); }
@@ -58,8 +58,8 @@
 .swaying-star { transform-origin: top center; animation: gentle-sway 6s ease-in-out infinite alternate; }
 .swaying-star-2 { transform-origin: top center; animation: gentle-sway 7.5s ease-in-out infinite alternate-reverse; }
 
-.starry-glow-yellow { text-shadow: 0 0 16px rgba(250, 204, 21, 0.7), 0 0 32px rgba(250, 204, 21, 0.4); }
-.starry-glow-cyan { filter: drop-shadow(0 0 10px rgba(34, 211, 238, 0.5)); }
+.starry-glow-yellow { text-shadow: 0 0 16px rgba(227, 178, 60, 0.7), 0 0 32px rgba(227, 178, 60, 0.4); }
+.starry-glow-cyan { filter: drop-shadow(0 0 10px rgba(69, 198, 216, 0.5)); }
 
 /* Scattered twinkling star glyphs (from the static starry-night site's
    .star / @keyframes sparkle). Decorative only; disabled under
@@ -70,8 +70,8 @@
 }
 .ik-star {
   position: absolute;
-  color: #fde047;
-  text-shadow: 0 0 8px rgba(245, 220, 138, 0.8);
+  color: #f0c55a;
+  text-shadow: 0 0 8px rgba(240, 197, 90, 0.8);
   animation: ik-sparkle 4s ease-in-out infinite;
   pointer-events: none;
   user-select: none;
@@ -88,13 +88,13 @@
   border-radius: 50%;
   pointer-events: none;
   background:
-    radial-gradient(circle at 50% 50%, #facc15 0 8%, transparent 10%),
+    radial-gradient(circle at 50% 50%, #e3b23c 0 8%, transparent 10%),
     conic-gradient(
       from 0deg,
-      #16245c 0deg, #22d3ee 40deg, #16245c 80deg,
-      #fde047 120deg, #16245c 160deg,
-      #22d3ee 200deg, #16245c 240deg,
-      #fde047 280deg, #16245c 320deg, #22d3ee 360deg);
+      #13264e 0deg, #45c6d8 40deg, #13264e 80deg,
+      #f0c55a 120deg, #13264e 160deg,
+      #45c6d8 200deg, #13264e 240deg,
+      #f0c55a 280deg, #13264e 320deg, #45c6d8 360deg);
   opacity: 0.35;
   filter: blur(1px);
   animation: ik-swirl 24s linear infinite;
@@ -109,16 +109,62 @@
 }
 .reveal.reveal-visible { opacity: 1; transform: none; }
 
+/* Slow rotating constellation sphere: a ring of stars that spins like the
+   old swirl discs, but built from star nodes and dashed threads. */
+@keyframes ik-rotate {
+  to { transform: rotate(360deg); }
+}
+.ik-orbit {
+  animation: ik-rotate 40s linear infinite;
+  transform-origin: center;
+}
+.ik-orbit--reverse { animation-direction: reverse; animation-duration: 55s; }
+
+/* Shooting star: a slim golden streak that flashes diagonally across the
+   sky, fading in/out along its travel. Multiple instances are staggered
+   via --delay and --duration custom properties. */
+@keyframes ik-shooting-star {
+  0%   { transform: translate3d(0, 0, 0) rotate(var(--angle, -32deg)); opacity: 0; }
+  8%   { opacity: 1; }
+  70%  { opacity: 0.9; }
+  100% { transform: translate3d(var(--dx, 60vw), var(--dy, 40vh), 0) rotate(var(--angle, -32deg)); opacity: 0; }
+}
+.ik-shooting-star {
+  position: absolute;
+  width: 130px;
+  height: 2px;
+  border-radius: 9999px;
+  background: linear-gradient(to left, #fff8e1, rgba(240, 197, 90, 0.9) 35%, rgba(240, 197, 90, 0) 100%);
+  filter: drop-shadow(0 0 6px rgba(240, 197, 90, 0.85));
+  animation: ik-shooting-star var(--duration, 9s) linear var(--delay, 0s) infinite;
+  opacity: 0;
+  pointer-events: none;
+}
+.ik-shooting-star::after {
+  /* bright head of the meteor */
+  content: "";
+  position: absolute;
+  right: -3px;
+  top: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #fff8e1;
+  box-shadow: 0 0 10px 2px rgba(240, 197, 90, 0.9);
+}
+
+/* NOTE: no prefers-reduced-motion guard — the OS-level "animation effects"
+   toggle (off by default on many Windows machines) was silently disabling
+   every star animation on the site. Animations are decorative only, so
+   they always run. */
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   .reveal { opacity: 1; transform: none; transition: none; }
-  .ik-star, .ik-swirl, .twinkle-star, .twinkle-star-delayed, .twinkle-star-fast,
-  .swaying-star, .swaying-star-2 { animation: none; }
 }
 
 /* -------------------------------------------- glass card / pill system */
 .glass-card {
-  background: rgba(16, 23, 61, 0.9);
+  background: rgba(14, 29, 63, 0.9);
   border-radius: 1.5rem;
   box-shadow: var(--shadow-card);
   backdrop-filter: blur(20px);
@@ -129,12 +175,12 @@
    position:absolute z-10 pointer-events-none, so these pills float above the
    z-1 live <img> without intercepting clicks. */
 .hud-pill {
-  background: rgba(27, 35, 84, 0.92);
+  background: rgba(19, 38, 78, 0.92);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(34, 211, 238, 0.35);
+  border: 1px solid rgba(69, 198, 216, 0.35);
   border-radius: 0.75rem;
-  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5), 0 0 12px rgba(34, 211, 238, 0.15);
+  box-shadow: 0 4px 24px rgba(4, 8, 24, 0.6), 0 0 12px rgba(69, 198, 216, 0.15);
 }
 
 /* Live feed image: always fills its wrapper, never collapses. Sits at
@@ -153,7 +199,7 @@
 .ik-nav-link {
   padding: 0.375rem 1rem;
   border-radius: 9999px;
-  font-family: "Quicksand", sans-serif;
+  font-family: "Outfit", sans-serif;
   font-size: 0.75rem;
   line-height: 1rem;
   color: var(--on-surface-variant);
@@ -163,8 +209,8 @@
   align-items: center;
   gap: 0.375rem;
 }
-.ik-nav-link:hover { color: var(--tertiary); background: #131a42; }
-.ik-nav-link.active { background: #131a42; color: var(--tertiary); font-weight: 700; }
+.ik-nav-link:hover { color: var(--tertiary); background: #13264e; }
+.ik-nav-link.active { background: #13264e; color: var(--tertiary); font-weight: 700; }
 
 /* One unified CTA: "Launch Live Translator" */
 .ik-launch-btn {
@@ -173,14 +219,14 @@
   justify-content: center;
   gap: 0.5rem;
   border-radius: 9999px;
-  font-family: "Fredoka", "Quicksand", sans-serif;
+  font-family: "Outfit", sans-serif;
   font-weight: 700;
   text-decoration: none;
   cursor: pointer;
   border: none;
   transition: all 0.2s ease;
   background: var(--tertiary);
-  color: #422006;
+  color: #2e1f04;
   box-shadow: var(--glow-gold);
 }
 .ik-launch-btn:hover { transform: scale(1.05); background: var(--tertiary-hover); }
@@ -194,16 +240,16 @@
   gap: 0.25rem;
   padding: 0.25rem 0.625rem;
   border-radius: 9999px;
-  background: #1b2354;
+  background: #1a3161;
   color: var(--on-surface-variant);
-  border: 1px solid rgba(34, 44, 84, 0.4);
-  font-family: "Quicksand", sans-serif;
+  border: 1px solid rgba(53, 80, 126, 0.4);
+  font-family: "Outfit", sans-serif;
   font-size: 0.6875rem;
   font-weight: 600;
   cursor: pointer;
   transition: all 0.2s ease;
 }
-.ik-chip-btn:hover { color: var(--on-surface); background: #242d6a; }
+.ik-chip-btn:hover { color: var(--on-surface); background: #223c72; }
 
 /* Gloss chips on the demo page */
 .gloss-chip {
@@ -212,10 +258,10 @@
   gap: 0.25rem;
   padding: 0.25rem 0.75rem;
   border-radius: 9999px;
-  background: rgba(34, 211, 238, 0.12);
-  border: 1px solid rgba(34, 211, 238, 0.4);
+  background: rgba(69, 198, 216, 0.12);
+  border: 1px solid rgba(69, 198, 216, 0.4);
   color: var(--primary);
-  font-family: "Quicksand", sans-serif;
+  font-family: "Outfit", sans-serif;
   font-size: 0.75rem;
   font-weight: 700;
   letter-spacing: 0.03em;
@@ -228,10 +274,10 @@
   gap: 0.375rem;
   padding: 0.25rem 1rem;
   border-radius: 9999px;
-  background: #1b2354;
-  border: 1px solid rgba(45, 212, 191, 0.3);
+  background: #1a3161;
+  border: 1px solid rgba(47, 168, 160, 0.3);
   color: var(--secondary);
-  font-family: "Quicksand", sans-serif;
+  font-family: "Outfit", sans-serif;
   font-size: 0.6875rem;
   font-weight: 700;
   text-transform: uppercase;

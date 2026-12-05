@@ -561,7 +561,7 @@ export default function Demo() {
               className="px-5 py-2 rounded-full font-label-md font-bold transition-all flex items-center gap-1.5"
               style={
                 mode === m
-                  ? { background: "#22d3ee", color: "#042f2e", boxShadow: "0 0 16px rgba(34,211,238,0.4)" }
+                  ? { background: "#45c6d8", color: "#042f2e", boxShadow: "0 0 16px rgba(69, 198, 216,0.4)" }
                   : { color: "var(--on-surface-variant)" }
               }
             >
@@ -573,7 +573,7 @@ export default function Demo() {
           ))}
         </div>
         <Link to="/words" className="ik-chip-btn" style={{ textDecoration: "none" }}>
-          <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#facc15" }}>menu_book</span>
+          <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#e3b23c" }}>menu_book</span>
           See all words
         </Link>
       </div>
@@ -584,29 +584,29 @@ export default function Demo() {
           {/* Hanging Star Ornaments */}
           <div className="absolute -top-7 right-8 flex items-start gap-4 z-20 pointer-events-none">
             <div className="flex flex-col items-center swaying-star">
-              <div className="w-[1.5px] h-6" style={{ background: "linear-gradient(to bottom, rgba(34,211,238,0.2), rgba(250,204,21,0.6), #facc15)" }} />
-              <svg className="w-5 h-5" viewBox="0 0 24 24" fill="#facc15" style={{ filter: "drop-shadow(0 0 8px rgba(250,204,21,0.8))" }}>
+              <div className="w-[1.5px] h-6" style={{ background: "linear-gradient(to bottom, rgba(69, 198, 216,0.2), rgba(227, 178, 60,0.6), #e3b23c)" }} />
+              <svg className="w-5 h-5" viewBox="0 0 24 24" fill="#e3b23c" style={{ filter: "drop-shadow(0 0 8px rgba(227, 178, 60,0.8))" }}>
                 <path d="M12 2l2.4 6.8L21.5 10l-5.3 4.8 1.6 7.2L12 18.2 6.2 22l1.6-7.2L2.5 10l7.1-1.2z" />
               </svg>
             </div>
             <div className="flex flex-col items-center swaying-star-2">
-              <div className="w-[1.5px] h-10" style={{ background: "linear-gradient(to bottom, rgba(34,211,238,0.2), rgba(34,211,238,0.6), #22d3ee)" }} />
-              <svg className="w-4 h-4" viewBox="0 0 24 24" fill="#22d3ee" style={{ filter: "drop-shadow(0 0 8px rgba(34,211,238,0.8))" }}>
+              <div className="w-[1.5px] h-10" style={{ background: "linear-gradient(to bottom, rgba(69, 198, 216,0.2), rgba(69, 198, 216,0.6), #45c6d8)" }} />
+              <svg className="w-4 h-4" viewBox="0 0 24 24" fill="#45c6d8" style={{ filter: "drop-shadow(0 0 8px rgba(69, 198, 216,0.8))" }}>
                 <path d="M12 0L14 8L22 10L15 15L17 23L12 18L7 23L9 15L2 10L10 8z" />
               </svg>
             </div>
           </div>
 
           {/* Main Translator Card */}
-          <div className="w-full glass-card p-5 lg:p-7 relative" style={{ border: "1px solid rgba(34,211,238,0.3)" }}>
+          <div className="w-full glass-card p-5 lg:p-7 relative" style={{ border: "1px solid rgba(69, 198, 216,0.3)" }}>
             {/* Card Header HUD */}
             <div className="flex items-center justify-between pb-4" style={{ borderBottom: "1px solid rgba(34,44,84,0.6)" }}>
               <div className="flex items-center gap-3">
                 <div>
                   <h3 className="font-display text-on-surface leading-tight flex items-center gap-1.5" style={{ fontSize: "1.125rem" }}>
-                    Translator Langsung <span style={{ color: "#facc15", fontSize: "0.75rem" }}>✨</span>
+                    Translator Langsung <span style={{ color: "#e3b23c", fontSize: "0.75rem" }}>✨</span>
                   </h3>
-                  <p className="font-label-sm font-semibold" style={{ color: "#2dd4bf" }}>{statusLabel}</p>
+                  <p className="font-label-sm font-semibold" style={{ color: "#2fa8a0" }}>{statusLabel}</p>
                 </div>
               </div>
               <button
@@ -616,7 +616,7 @@ export default function Demo() {
                 className="ik-chip-btn"
                 style={{
                   padding: "0.375rem 0.875rem",
-                  color: effectiveActive ? "#2dd4bf" : "#fbbf24",
+                  color: effectiveActive ? "#2fa8a0" : "#fbbf24",
                   opacity: isToggling ? 0.6 : 1,
                   cursor: isToggling ? "not-allowed" : "pointer",
                 }}
@@ -681,7 +681,7 @@ export default function Demo() {
 
                 {browserCam.status === "error" && (
                   <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-2 px-6 text-center" style={{ background: "rgba(5,8,24,0.85)" }}>
-                    <span className="material-symbols-outlined" style={{ color: "#facc15", fontSize: 32 }}>videocam_off</span>
+                    <span className="material-symbols-outlined" style={{ color: "#e3b23c", fontSize: 32 }}>videocam_off</span>
                     <p className="font-body-md text-on-surface">Camera access was denied or is unavailable.</p>
                     <p className="font-body-sm text-on-surface-variant">Allow camera permission in your browser, then click Launch Kamera.</p>
                   </div>
@@ -729,7 +729,7 @@ export default function Demo() {
                       lineHeight: 1.35,
                       color: "rgba(212,250,255,0.92)",
                       background: "rgba(3,6,20,0.82)",
-                      border: "1px solid rgba(34,211,238,0.35)",
+                      border: "1px solid rgba(69, 198, 216,0.35)",
                       borderRadius: "0.4rem",
                       padding: "0.3rem 0.45rem",
                       maxWidth: "62%",
@@ -737,7 +737,7 @@ export default function Demo() {
                       overflowWrap: "anywhere",
                     }}
                   >
-                    <div style={{ color: raiseDiag.reason === "registered" ? "#4ade80" : "#facc15" }}>
+                    <div style={{ color: raiseDiag.reason === "registered" ? "#4ade80" : "#e3b23c" }}>
                       {`gate:${raiseDiag.gate_state} reason:${raiseDiag.reason}`}
                     </div>
                     <div>{`zone L ${raiseDiag.zone?.left?.in_zone ?? "–"} R ${raiseDiag.zone?.right?.in_zone ?? "–"} (L y ${raiseDiag.zone?.left?.y ?? "–"}/b ${raiseDiag.zone?.left?.boundary ?? "–"})`}</div>
@@ -758,7 +758,7 @@ export default function Demo() {
                   <div
                     className="absolute bottom-3 left-3 z-10 font-label-sm font-bold pointer-events-none flex items-center gap-2"
                     style={{
-                      color: "rgba(45,212,191,0.75)",
+                      color: "rgba(47, 168, 160,0.75)",
                       background: "rgba(5,8,24,0.45)",
                       borderRadius: 999,
                       padding: "0.2rem 0.55rem",
@@ -800,10 +800,10 @@ export default function Demo() {
           </div>
 
           {/* Accumulated gloss chips */}
-          <div className="glass-card p-5 lg:p-6" style={{ border: "1px solid rgba(45,212,191,0.3)" }}>
+          <div className="glass-card p-5 lg:p-6" style={{ border: "1px solid rgba(47, 168, 160,0.3)" }}>
             <h3 className="font-display text-on-surface leading-tight flex items-center gap-1.5 pb-3 mb-3" style={{ fontSize: "1.0625rem", borderBottom: "1px solid rgba(34,44,84,0.6)" }}>
-              <span className="material-symbols-outlined" style={{ color: "#2dd4bf", fontSize: 20 }}>polyline</span>
-              Recognised Glosses <span style={{ color: "#facc15", fontSize: "0.75rem" }}>✨</span>
+              <span className="material-symbols-outlined" style={{ color: "#2fa8a0", fontSize: 20 }}>polyline</span>
+              Recognised Glosses <span style={{ color: "#e3b23c", fontSize: "0.75rem" }}>✨</span>
             </h3>
             {live.glosses?.length ? (
               <div className="flex flex-wrap gap-2">
@@ -819,16 +819,16 @@ export default function Demo() {
             <div className="flex flex-wrap items-center gap-3 mt-4">
               {mode === "Spell" && (
                 <button type="button" onClick={handleCommitWord} className="ik-chip-btn" style={{ padding: "0.375rem 0.875rem" }}>
-                  <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#2dd4bf" }}>done_all</span>
+                  <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#2fa8a0" }}>done_all</span>
                   Commit Word
                 </button>
               )}
               <button type="button" onClick={handleClear} className="ik-chip-btn" style={{ padding: "0.375rem 0.875rem" }}>
-                <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#2dd4bf" }}>mop</span>
+                <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#2fa8a0" }}>mop</span>
                 Clear ✦
               </button>
               <button type="button" onClick={handleTranslate} className="ik-chip-btn" style={{ padding: "0.375rem 0.875rem" }}>
-                <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#facc15" }}>auto_awesome</span>
+                <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#e3b23c" }}>auto_awesome</span>
                 Translate Now
               </button>
             </div>
@@ -838,14 +838,14 @@ export default function Demo() {
         {/* ============ Right Column: translation + chat ============ */}
         <div className="lg:col-span-5 flex flex-col gap-5 relative">
           {/* ILMU Malay Translation Card */}
-          <div className="w-full glass-card p-5 lg:p-6" style={{ border: "1px solid rgba(45,212,191,0.3)" }}>
+          <div className="w-full glass-card p-5 lg:p-6" style={{ border: "1px solid rgba(47, 168, 160,0.3)" }}>
             <div className="flex items-center justify-between pb-3" style={{ borderBottom: "1px solid rgba(34,44,84,0.6)" }}>
               <h3 className="font-display text-on-surface leading-tight flex items-center gap-1.5" style={{ fontSize: "1.125rem" }}>
-                <span className="material-symbols-outlined" style={{ color: "#facc15", fontSize: 20 }}>auto_awesome</span>
-                Terjemahan ILMU <span style={{ color: "#facc15", fontSize: "0.75rem" }}>✨</span>
+                <span className="material-symbols-outlined" style={{ color: "#e3b23c", fontSize: 20 }}>auto_awesome</span>
+                Terjemahan ILMU <span style={{ color: "#e3b23c", fontSize: "0.75rem" }}>✨</span>
               </h3>
               <button type="button" onClick={handleReplay} className="ik-chip-btn">
-                <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#facc15" }}>replay</span>
+                <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#e3b23c" }}>replay</span>
                 Ulang Ayat
               </button>
             </div>
@@ -860,7 +860,7 @@ export default function Demo() {
             </div>
             {live.translation_source && (
               <div className="flex items-center gap-2">
-                <span className="gloss-chip" style={{ color: live.translation_source === "ilmu" ? "#facc15" : "#2dd4bf" }}>
+                <span className="gloss-chip" style={{ color: live.translation_source === "ilmu" ? "#e3b23c" : "#2fa8a0" }}>
                   {live.translation_source === "ilmu" ? "ILMU GLM 5.3 Flash" : "Offline fallback"}
                 </span>
               </div>
@@ -868,10 +868,10 @@ export default function Demo() {
           </div>
 
           {/* Live Chat Stream */}
-          <div className="w-full glass-card p-5 lg:p-6 flex flex-col" style={{ border: "1px solid rgba(34,211,238,0.3)" }}>
+          <div className="w-full glass-card p-5 lg:p-6 flex flex-col" style={{ border: "1px solid rgba(69, 198, 216,0.3)" }}>
             <h3 className="font-display text-on-surface leading-tight flex items-center gap-1.5 pb-3 mb-3" style={{ fontSize: "1.125rem", borderBottom: "1px solid rgba(34,44,84,0.6)" }}>
-              <span className="material-symbols-outlined" style={{ color: "#22d3ee", fontSize: 20 }}>forum</span>
-              A Little Conversation <span style={{ color: "#facc15", fontSize: "0.75rem" }}>✨</span>
+              <span className="material-symbols-outlined" style={{ color: "#45c6d8", fontSize: 20 }}>forum</span>
+              A Little Conversation <span style={{ color: "#e3b23c", fontSize: "0.75rem" }}>✨</span>
             </h3>
             <div className="flex flex-col gap-3 overflow-y-auto pr-1" style={{ maxHeight: 288 }}>
               {chat.length === 0 && (
@@ -881,7 +881,7 @@ export default function Demo() {
               )}
               {chat.map((m, i) => (
                 <div key={i} className={m.kind === "incoming" ? "flex flex-col items-start gap-1 max-w-[90%]" : "flex flex-col items-end gap-1 max-w-[90%] self-end"}>
-                  <span className={`font-label-sm font-bold flex items-center gap-1 ${m.kind === "incoming" ? "" : ""}`} style={{ color: m.kind === "incoming" ? "#2dd4bf" : "#22d3ee" }}>
+                  <span className={`font-label-sm font-bold flex items-center gap-1 ${m.kind === "incoming" ? "" : ""}`} style={{ color: m.kind === "incoming" ? "#2fa8a0" : "#45c6d8" }}>
                     <span className="material-symbols-outlined" style={{ fontSize: 14 }}>
                       {m.kind === "incoming" ? "sign_language" : "mic"}
                     </span>
@@ -892,16 +892,16 @@ export default function Demo() {
                     style={
                       m.kind === "incoming"
                         ? {
-                            background: "linear-gradient(to right, #2dd4bf, #20b2aa)",
+                            background: "linear-gradient(to right, #2fa8a0, #20b2aa)",
                             color: "#032822",
                             borderRadius: "1rem 1rem 1rem 0.25rem",
                           }
                         : {
-                            background: "#1b2354",
-                            border: "1px solid rgba(34,211,238,0.5)",
+                            background: "#1a3161",
+                            border: "1px solid rgba(69, 198, 216,0.5)",
                             color: "var(--on-surface)",
                             borderRadius: "1rem 1rem 0.25rem 1rem",
-                            boxShadow: "0 0 12px rgba(34,211,238,0.2)",
+                            boxShadow: "0 0 12px rgba(69, 198, 216,0.2)",
                           }
                     }
                   >
@@ -912,19 +912,19 @@ export default function Demo() {
             </div>
 
             {/* Composer HUD */}
-            <div className="mt-4 pt-2.5 rounded-2xl p-2.5" style={{ background: "#0f163b", border: "1px solid rgba(34,44,84,0.6)" }}>
+            <div className="mt-4 pt-2.5 rounded-2xl p-2.5" style={{ background: "#112142", border: "1px solid rgba(34,44,84,0.6)" }}>
               <div className="flex items-center gap-1.5 mb-2 px-1 flex-wrap">
                 <button
                   type="button"
                   onClick={toggleMic}
                   className="ik-chip-btn"
-                  style={listening ? { color: "#facc15", borderColor: "rgba(250,204,21,0.5)" } : undefined}
+                  style={listening ? { color: "#e3b23c", borderColor: "rgba(227, 178, 60,0.5)" } : undefined}
                 >
-                  <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#22d3ee" }}>graphic_eq</span>
+                  <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#45c6d8" }}>graphic_eq</span>
                   {listening ? "Listening..." : "Voice-to-Text"}
                 </button>
                 <Link to="/how-it-works" className="ik-chip-btn" style={{ textDecoration: "none" }}>
-                  <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#2dd4bf" }}>polyline</span>
+                  <span className="material-symbols-outlined" style={{ fontSize: 14, color: "#2fa8a0" }}>polyline</span>
                   How it works
                 </Link>
               </div>
@@ -938,7 +938,7 @@ export default function Demo() {
               >
                 <input
                   className="flex-1 text-on-surface font-body-sm rounded-xl px-4 py-2.5 focus:outline-none"
-                  style={{ background: "#050818", border: "1px solid rgba(34,44,84,0.5)", color: "var(--on-surface)" }}
+                  style={{ background: "#060d20", border: "1px solid rgba(34,44,84,0.5)", color: "var(--on-surface)" }}
                   placeholder="Type or use the mic to reply..."
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
@@ -947,7 +947,7 @@ export default function Demo() {
                   aria-label="Send message"
                   type="submit"
                   className="w-10 h-10 rounded-xl flex items-center justify-center transition-all flex-shrink-0 hover:scale-105 active:scale-95"
-                  style={{ background: "#facc15", color: "#422006", boxShadow: "0 0 12px rgba(250,204,21,0.5)", border: "none", cursor: "pointer" }}
+                  style={{ background: "#e3b23c", color: "#422006", boxShadow: "0 0 12px rgba(227, 178, 60,0.5)", border: "none", cursor: "pointer" }}
                 >
                   <span className="material-symbols-outlined" style={{ fontSize: 20 }}>send</span>
                 </button>

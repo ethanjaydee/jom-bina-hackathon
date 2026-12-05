@@ -18,13 +18,13 @@ export default function Navbar() {
         aria-label="Announcement"
         className="w-full px-margin-mobile lg:px-margin py-2 flex items-center justify-center gap-2 text-center shadow-lg relative overflow-hidden"
         style={{
-          background: "rgba(16,23,61,0.95)",
+          background: "rgba(14, 29, 63,0.95)",
           backdropFilter: "blur(12px)",
-          borderBottom: "1px solid rgba(34,211,238,0.2)",
+          borderBottom: "1px solid rgba(69, 198, 216,0.2)",
         }}
       >
         <span className="inline-flex items-center gap-1.5 font-label-sm font-bold tracking-wide text-tertiary">
-          <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor" style={{ color: "#facc15" }}>
+          <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor" style={{ color: "#e3b23c" }}>
             <path d="M12 0L14.8 9.2L24 12L14.8 14.8L12 24L9.2 14.8L0 12L9.2 9.2L12 0Z" />
           </svg>
           ✦ Live Gesture Recognition &amp; Real-time Two-Way Translation is now in Open Beta ✦
@@ -55,20 +55,20 @@ export default function Navbar() {
               <div
                 className="w-9 h-9 rounded-xl flex items-center justify-center transition-transform duration-300 group-hover:rotate-12"
                 style={{
-                  background: "linear-gradient(to bottom right, #facc15, #ca8a04)",
-                  boxShadow: "0 0 16px rgba(250,204,21,0.5)",
+                  background: "linear-gradient(to bottom right, #e3b23c, #ca8a04)",
+                  boxShadow: "0 0 16px rgba(227, 178, 60,0.5)",
                 }}
               >
                 <svg className="w-6 h-6" viewBox="0 0 24 24" fill="currentColor" style={{ color: "#422006" }}>
                   <path d="M12 1.5L14.5 8.5L22 10.5L16.5 15.5L18.5 22.5L12 18.5L5.5 22.5L7.5 15.5L2 10.5L9.5 8.5L12 1.5Z" />
                 </svg>
               </div>
-              <span className="font-display font-bold text-on-surface flex items-center gap-1" style={{ fontSize: 26, letterSpacing: "-0.02em" }}>
+              <span className="font-display  text-on-surface flex items-center gap-1" style={{ fontSize: 26, letterSpacing: "-0.02em" }}>
                 IsyaratKu
-                <svg className="w-5 h-5" viewBox="0 0 24 24" fill="currentColor" style={{ color: "#facc15" }}>
+                <svg className="w-5 h-5" viewBox="0 0 24 24" fill="currentColor" style={{ color: "#e3b23c" }}>
                   <path d="M12.3 2a10 10 0 0 0 9.7 12.3 10 10 0 1 1-12-12 7.7 7.7 0 0 0 2.3-.3z" />
-                  <circle cx="17" cy="7" r="1.5" fill="#fef08a" />
-                  <circle cx="20" cy="11" r="1" fill="#fef08a" />
+                  <circle cx="17" cy="7" r="1.5" fill="#f5d789" />
+                  <circle cx="20" cy="11" r="1" fill="#f5d789" />
                 </svg>
                 <span className="text-lg starry-glow-yellow">✨</span>
               </span>

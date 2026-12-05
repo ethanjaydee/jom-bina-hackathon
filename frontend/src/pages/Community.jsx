@@ -7,19 +7,19 @@ const DEPLOYMENTS = [
   {
     icon: "local_hospital",
     title: "Klinik Kesihatan",
-    color: "#22d3ee",
+    color: "#45c6d8",
     body: "Government clinics and hospitals: a Deaf patient describes symptoms in BIM — SAKIT KEPALA, DEMAM — and the counter staff instantly hear and read a natural Malay sentence, then speak a reply the patient sees as text.",
   },
   {
     icon: "school",
     title: "Campus desks",
-    color: "#2dd4bf",
+    color: "#2fa8a0",
     body: "University help desks and student services: registration, hostel, and exam queries handled without booking an interpreter in advance — the laptop on the counter does the translating.",
   },
   {
     icon: "storefront",
     title: "Retail counters",
-    color: "#facc15",
+    color: "#e3b23c",
     body: "Banks, telco shops, and retail counters: purchase questions, plan explanations, and payment disputes resolved in real time, cutting queue times and repeated visits for Deaf customers.",
   },
 ];
@@ -43,7 +43,7 @@ export default function Community() {
           title="WCAG AAA high-contrast design"
           icon={<span className="material-symbols-outlined" style={{ fontSize: 28 }}>contrast</span>}
         >
-          The cosmic dark theme is not just an aesthetic: starlight-white text (#dee0ff) on deep navy (#070B1E)
+          The cosmic dark theme is not just an aesthetic: starlight-white text (#dce8f2) on deep navy (#070B1E)
           exceeds WCAG AAA contrast ratios, and the golden-yellow and cyan accents were chosen for colour-vision
           accessibility as well as beauty. Large display type, clear focus rings, and full keyboard navigation
           complete the picture.
@@ -84,15 +84,15 @@ export default function Community() {
             <div className="w-12 h-12 rounded-2xl flex items-center justify-center mb-4" style={{ background: `${d.color}22`, border: `1px solid ${d.color}44`, color: d.color }}>
               <span className="material-symbols-outlined" style={{ fontSize: 26 }}>{d.icon}</span>
             </div>
-            <h3 className="font-display font-bold text-on-surface mb-2" style={{ fontSize: "1.25rem" }}>{d.title}</h3>
+            <h3 className="font-display  text-on-surface mb-2" style={{ fontSize: "1.25rem" }}>{d.title}</h3>
             <p className="font-body-sm text-on-surface-variant leading-relaxed">{d.body}</p>
           </div>
         ))}
       </div>
 
       {/* CTA band */}
-      <div ref={ctaReveal} className="glass-card p-8 text-center relative overflow-hidden" style={{ border: "1px solid rgba(250,204,21,0.35)" }}>
-        <p className="font-display font-bold text-on-surface mb-2" style={{ fontSize: "1.5rem" }}>
+      <div ref={ctaReveal} className="glass-card p-8 text-center relative overflow-hidden" style={{ border: "1px solid rgba(227, 178, 60,0.35)" }}>
+        <p className="font-display  text-on-surface mb-2" style={{ fontSize: "1.5rem" }}>
           Try it at your own counter ✦
         </p>
         <p className="font-body-md text-on-surface-variant max-w-xl mx-auto mb-6">

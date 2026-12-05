@@ -1,74 +1,72 @@
 /**
- * Fixed cosmic starfield backdrop — the exact layered SVG nebulae,
- * constellations and painterly swirls from the original Stitch pages,
- * plus the twinkling glyph stars from the static starry-night site.
+ * Fixed cosmic starfield backdrop — a deep "Sea from Space" navy sky with
+ * soft nebula haze, scattered golden four-point stars (with occasional
+ * long cross-sparkle flares like the reference painting), faint
+ * constellation threads, twinkling glyph stars, slow-rotating star
+ * spheres, and shooting stars streaking across the sky.
  * Purely decorative, pointer-events-none, z-index -20.
  */
 
-const STAR_GLYPHS = ["✦", "✧", "✶", "✷", "•"];
+import StarSphere from "./StarSphere";
+
 // Deterministic pseudo-random placement: same sky on every render, no
 // hydration flicker, no Math.random() in the render path.
-const STARS = Array.from({ length: 26 }, (_, i) => ({
-  glyph: STAR_GLYPHS[i % STAR_GLYPHS.length],
+const STARS = Array.from({ length: 34 }, (_, i) => ({
   left: (i * 37.7 + 11) % 100,        // scattered, never clustered
   top: (i * 53.3 + 7) % 100,
-  size: 6 + ((i * 7) % 10),
+  size: 5 + ((i * 7) % 9),
   delay: ((i * 13) % 40) / 10,        // 0.0–3.9 s
-  duration: 3 + ((i * 11) % 40) / 10, // 3.0–6.9 s
+  duration: 3.5 + ((i * 11) % 40) / 10, // 3.5–7.4 s
+  flare: i % 7 === 3,                 // every 7th star gets cross rays
 }));
+
+/* One golden four-point star; flare stars get long thin cross rays. */
+function Star({ x, y, size, delay, duration, flare }) {
+  return (
+    <g transform={`translate(${x}, ${y})`}>
+      {flare && (
+        <g stroke="#f0c55a" strokeWidth="0.7" opacity="0.55">
+          <line x1={-size * 1.9} x2={size * 1.9} y1="0" y2="0" />
+          <line y1={-size * 1.9} y2={size * 1.9} x1="0" x2="0" />
+        </g>
+      )}
+      <path
+        d={`M0,${-size} Q${size * 0.18},${-size * 0.18} ${size},0 Q${size * 0.18},${size * 0.18} 0,${size} Q${-size * 0.18},${size * 0.18} ${-size},0 Q${-size * 0.18},${-size * 0.18} 0,${-size} Z`}
+        fill="#f0c55a"
+        style={{ filter: "drop-shadow(0 0 4px rgba(240,197,90,0.8))" }}
+      />
+      <circle r={size * 0.16} fill="#fff8e1" />
+      <animate
+        attributeName="opacity"
+        values="0.45;1;0.45"
+        dur={`${duration}s`}
+        begin={`${delay}s`}
+        repeatCount="indefinite"
+      />
+    </g>
+  );
+}
 
 export default function Starfield() {
   return (
     <div className="fixed inset-0 pointer-events-none -z-20 overflow-hidden select-none">
-      {/* Deep Celestial Atmospheric Gradients */}
+      {/* Deep celestial haze — soft teal/gold nebulosity over midnight navy,
+          echoing the watercolour texture of the reference sky */}
       <div
         className="absolute inset-0"
         style={{
           background: [
-            "radial-gradient(ellipse at 70% 15%, rgba(34,211,238,0.15), transparent 50%)",
-            "radial-gradient(ellipse at 20% 65%, rgba(250,204,21,0.10), transparent 55%)",
-            "radial-gradient(circle at 85% 80%, rgba(45,212,191,0.12), transparent 48%)",
-            "radial-gradient(circle at 10% 10%, rgba(27,35,84,0.8), transparent 60%)",
+            "radial-gradient(ellipse at 70% 15%, rgba(69,198,216,0.10), transparent 50%)",
+            "radial-gradient(ellipse at 20% 65%, rgba(227,178,60,0.07), transparent 55%)",
+            "radial-gradient(circle at 85% 80%, rgba(47,168,160,0.09), transparent 48%)",
+            "radial-gradient(circle at 10% 10%, rgba(19,38,78,0.8), transparent 60%)",
           ].join(","),
         }}
       />
 
-      {/* Painterly Swirling Nebula Rings (Van Gogh-style arcs) */}
-      <svg
-        className="absolute -top-24 right-[-5%] opacity-35"
-        style={{ width: 680, height: 680 }}
-        fill="none"
-        viewBox="0 0 500 500"
-        xmlns="http://www.w3.org/2000/svg"
-      >
-        <circle cx="250" cy="250" opacity="0.6" r="180" stroke="#22d3ee" strokeDasharray="14 12 6 10" strokeLinecap="round" strokeWidth="2.5" />
-        <circle cx="250" cy="250" opacity="0.75" r="150" stroke="#facc15" strokeDasharray="18 10 4 12" strokeLinecap="round" strokeWidth="2.5" />
-        <circle cx="250" cy="250" opacity="0.7" r="120" stroke="#2dd4bf" strokeDasharray="8 8 20 6" strokeLinecap="round" strokeWidth="3" />
-        <circle cx="250" cy="250" opacity="0.85" r="90" stroke="#fde047" strokeDasharray="12 14" strokeLinecap="round" strokeWidth="3.5" />
-        <circle cx="250" cy="250" opacity="0.9" r="60" stroke="#22d3ee" strokeDasharray="10 8" strokeLinecap="round" strokeWidth="3" />
-        <circle cx="250" cy="250" fill="#facc15" opacity="0.4" r="30" />
-        <circle cx="250" cy="250" fill="#fef08a" r="14" />
-        <path d="M 250 70 C 350 70, 430 150, 430 250 C 430 330, 360 410, 270 410 C 180 410, 110 340, 120 250" opacity="0.5" stroke="#22d3ee" strokeDasharray="16 10" strokeWidth="2" />
-        <path d="M 250 100 C 330 100, 400 170, 400 250 C 400 320, 330 380, 260 380" opacity="0.65" stroke="#facc15" strokeDasharray="20 12" strokeWidth="2" />
-      </svg>
-
-      {/* Left Lower Swirl Ring */}
-      <svg
-        className="absolute top-[48%] -left-36 opacity-25"
-        style={{ width: 540, height: 540 }}
-        fill="none"
-        viewBox="0 0 400 400"
-        xmlns="http://www.w3.org/2000/svg"
-      >
-        <circle cx="200" cy="200" opacity="0.6" r="160" stroke="#22d3ee" strokeDasharray="10 14 6 10" strokeWidth="2.5" />
-        <circle cx="200" cy="200" opacity="0.75" r="120" stroke="#facc15" strokeDasharray="16 8 4 12" strokeWidth="3" />
-        <circle cx="200" cy="200" opacity="0.7" r="80" stroke="#2dd4bf" strokeDasharray="8 12" strokeWidth="2.5" />
-        <circle cx="200" cy="200" fill="#fde047" opacity="0.6" r="20" />
-      </svg>
-
-      {/* Scattered Starfield & Constellation Lines */}
-      <svg className="w-full h-full" xmlns="http://www.w3.org/2000/svg">
-        <g opacity="0.3" stroke="#22d3ee" strokeDasharray="3 4" strokeWidth="0.8">
+      {/* Scattered golden star field + faint constellation threads */}
+      <svg className="w-full h-full" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none">
+        <g opacity="0.22" stroke="#45c6d8" strokeDasharray="2 5" strokeWidth="0.7">
           <line x1="12%" x2="19%" y1="18%" y2="28%" />
           <line x1="19%" x2="27%" y1="28%" y2="24%" />
           <line x1="72%" x2="81%" y1="14%" y2="22%" />
@@ -76,43 +74,60 @@ export default function Starfield() {
           <line x1="14%" x2="22%" y1="72%" y2="80%" />
           <line x1="68%" x2="77%" y1="65%" y2="76%" />
         </g>
-        <g transform="translate(180, 160)">
-          <path d="M0,-24 Q0,0 24,0 Q0,0 0,24 Q0,0 -24,0 Q0,0 0,-24 Z" fill="#facc15" />
-          <circle cx="0" cy="0" fill="#ffffff" r="3.5" />
-          <circle cx="0" cy="0" opacity="0.6" r="14" stroke="#fde047" strokeDasharray="2 2" strokeWidth="1" fill="none" />
-        </g>
-        <g transform="translate(680, 110)">
-          <path d="M0,-18 Q0,0 18,0 Q0,0 0,18 Q0,0 -18,0 Q0,0 0,-18 Z" fill="#22d3ee" />
-          <circle cx="0" cy="0" fill="#ffffff" r="2.5" />
-        </g>
-        <g transform="translate(1180, 220)">
-          <path d="M0,-28 Q0,0 28,0 Q0,0 0,28 Q0,0 -28,0 Q0,0 0,-28 Z" fill="#facc15" />
-          <circle cx="0" cy="0" fill="#ffffff" r="4" />
-          <line opacity="0.6" stroke="#fef08a" strokeWidth="1.2" x1="0" x2="0" y1="-38" y2="38" />
-          <line opacity="0.6" stroke="#fef08a" strokeWidth="1.2" x1="-38" x2="38" y1="0" y2="0" />
-        </g>
-        <g transform="translate(1320, 520)">
-          <path d="M0,-16 Q0,0 16,0 Q0,0 0,16 Q0,0 -16,0 Q0,0 0,-16 Z" fill="#2dd4bf" />
-          <circle cx="0" cy="0" fill="#ffffff" r="2.5" />
-        </g>
-        <g transform="translate(140, 740)">
-          <path d="M0,-22 Q0,0 22,0 Q0,0 0,22 Q0,0 -22,0 Q0,0 0,-22 Z" fill="#facc15" />
-          <circle cx="0" cy="0" fill="#ffffff" r="3" />
-        </g>
+        {/* Tiny dust stars — the dense faint speckle from the reference */}
         {[
-          ["8%", "12%", "#fde047", 0.75, 1.5], ["15%", "32%", "#22d3ee", 0.6, 2],
-          ["28%", "18%", "#dee0ff", 0.5, 1], ["34%", "42%", "#facc15", 0.8, 1.8],
-          ["48%", "14%", "#2dd4bf", 0.6, 1.2], ["56%", "26%", "#fde047", 0.7, 2],
-          ["64%", "40%", "#22d3ee", 0.6, 1.5], ["78%", "30%", "#facc15", 0.8, 2.2],
-          ["84%", "8%", "#dee0ff", 0.7, 1.2], ["92%", "38%", "#22d3ee", 0.7, 1.8],
-          ["10%", "58%", "#fde047", 0.6, 1.5], ["24%", "66%", "#22d3ee", 0.75, 2.2],
-          ["38%", "84%", "#facc15", 0.7, 1.2], ["52%", "68%", "#dee0ff", 0.6, 1.8],
-          ["66%", "88%", "#2dd4bf", 0.7, 2], ["82%", "72%", "#fde047", 0.8, 1.6],
-          ["90%", "92%", "#22d3ee", 0.7, 1.4],
-        ].map(([cx, cy, fill, opacity, r], i) => (
-          <circle key={i} cx={cx} cy={cy} fill={fill} opacity={opacity} r={r} />
+          ["8%", "12%", 0.5, 1], ["15%", "32%", 0.4, 0.8], ["28%", "18%", 0.5, 0.9],
+          ["34%", "42%", 0.6, 1.1], ["48%", "14%", 0.4, 0.8], ["56%", "26%", 0.5, 1],
+          ["64%", "40%", 0.4, 0.9], ["78%", "30%", 0.6, 1.2], ["84%", "8%", 0.5, 0.8],
+          ["92%", "38%", 0.4, 0.9], ["10%", "58%", 0.5, 1], ["24%", "66%", 0.6, 1.2],
+          ["38%", "84%", 0.4, 0.8], ["52%", "68%", 0.5, 1], ["66%", "88%", 0.4, 0.9],
+          ["82%", "72%", 0.5, 1], ["90%", "92%", 0.4, 0.8], ["44%", "8%", 0.4, 0.7],
+          ["70%", "55%", 0.4, 0.8], ["6%", "44%", 0.4, 0.8],
+        ].map(([cx, cy, opacity, r], i) => (
+          <circle key={i} cx={cx} cy={cy} fill="#f0c55a" opacity={opacity} r={r} />
+        ))}
+        {[
+          [140, 160, 6, 0.2, 5.2, false], [420, 90, 9, 1.1, 6.1, true],
+          [680, 240, 5, 2.3, 4.6, false], [900, 130, 12, 0.5, 7.0, true],
+          [1120, 330, 7, 1.7, 5.5, false], [1300, 90, 8, 0.1, 6.4, false],
+          [240, 480, 10, 2.8, 5.8, false], [560, 620, 6, 0.9, 4.4, false],
+          [820, 540, 13, 1.4, 6.8, true], [1180, 700, 6, 0.3, 5.1, false],
+          [1420, 480, 9, 2.0, 6.2, false], [1500, 200, 5, 1.0, 4.8, false],
+          [340, 780, 8, 0.6, 5.6, false], [1020, 860, 10, 1.9, 6.6, false],
+          [1300, 820, 7, 0.4, 5.3, false], [100, 700, 6, 1.5, 4.9, false],
+        ].map(([x, y, size, delay, duration, flare], i) => (
+          <Star key={i} x={`${x}`} y={`${y}`} size={size} delay={delay} duration={duration} flare={flare} />
         ))}
       </svg>
+
+      {/* Slow-rotating star spheres — the spin of the old swirl discs,
+          rebuilt from stars */}
+      <StarSphere className="hidden md:block absolute opacity-50" style={{ width: 340, top: "6%", right: "3%" }} />
+      <StarSphere className="hidden md:block absolute opacity-35" style={{ width: 260, top: "58%", left: "-60px" }} />
+
+      {/* Shooting stars — staggered meteors streaking across the sky */}
+      {[
+        { top: "8%", left: "45%", delay: "1.5s", duration: "7s", dx: "55vw", dy: "32vh", angle: "-30deg" },
+        { top: "20%", left: "-5%", delay: "4.5s", duration: "8s", dx: "60vw", dy: "35vh", angle: "-30deg" },
+        { top: "4%", left: "10%", delay: "8s", duration: "7.5s", dx: "50vw", dy: "28vh", angle: "-29deg" },
+        { top: "32%", left: "62%", delay: "12s", duration: "9s", dx: "45vw", dy: "26vh", angle: "-30deg" },
+        { top: "55%", left: "5%", delay: "16s", duration: "8.5s", dx: "55vw", dy: "30vh", angle: "-29deg" },
+        { top: "12%", left: "70%", delay: "21s", duration: "8s", dx: "40vw", dy: "24vh", angle: "-31deg" },
+      ].map((s, i) => (
+        <span
+          key={`meteor-${i}`}
+          className="ik-shooting-star"
+          style={{
+            top: s.top,
+            left: s.left,
+            "--delay": s.delay,
+            "--duration": s.duration,
+            "--dx": s.dx,
+            "--dy": s.dy,
+            "--angle": s.angle,
+          }}
+        />
+      ))}
 
       {/* Scattered twinkling star glyphs (starry-night site's .star layer) */}
       {STARS.map((s, i) => (
@@ -127,23 +142,9 @@ export default function Starfield() {
             animationDuration: `${s.duration}s`,
           }}
         >
-          {s.glyph}
+          {"✦"}
         </span>
       ))}
-
-      {/* Crescent moon + sparkles accent */}
-      <div className="absolute top-16 right-16 lg:right-32 opacity-90 pointer-events-none" style={{ width: 192, height: 192 }}>
-        <svg className="w-full h-full" style={{ filter: "drop-shadow(0 0 24px rgba(250,204,21,0.5))" }} viewBox="0 0 120 120" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <path d="M68 18C44 22 28 43 30 68C32 93 54 110 78 106C58 104 46 88 47 70C48 52 60 30 78 22C74 19 71 18 68 18Z" fill="#facc15" stroke="#fef08a" strokeWidth="1.5" />
-          <path d="M60 30C46 38 38 54 40 70" stroke="#fde047" strokeDasharray="4 4" strokeWidth="1.5" />
-          <ellipse cx="48" cy="62" rx="5" ry="7" stroke="#ca8a04" strokeWidth="1" opacity="0.6" />
-          <ellipse cx="55" cy="78" rx="3" ry="4" stroke="#ca8a04" strokeWidth="0.8" opacity="0.6" />
-          <ellipse cx="45" cy="46" rx="3" ry="3" stroke="#ca8a04" strokeWidth="0.8" opacity="0.5" />
-          <path d="M84 42L86 48L92 50L86 52L84 58L82 52L76 50L82 48Z" fill="#22d3ee" />
-          <path d="M98 68L99 72L103 73L99 74L98 78L97 74L93 73L97 72Z" fill="#facc15" />
-          <path d="M74 88L75 91L78 92L75 93L74 96L73 93L70 92L73 91Z" fill="#2dd4bf" />
-        </svg>
-      </div>
     </div>
   );
 }

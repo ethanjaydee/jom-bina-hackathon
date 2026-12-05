@@ -3,9 +3,9 @@
  * signature top gradient ribbon + starburst icon, matching the landing grid.
  */
 const ACCENTS = {
-  gold: { color: "#facc15", glow: "rgba(250,204,21,0.25)", border: "rgba(250,204,21,0.3)" },
-  teal: { color: "#2dd4bf", glow: "rgba(45,212,191,0.25)", border: "rgba(45,212,191,0.3)" },
-  cyan: { color: "#22d3ee", glow: "rgba(34,211,238,0.25)", border: "rgba(34,211,238,0.3)" },
+  gold: { color: "#e3b23c", glow: "rgba(227, 178, 60,0.25)", border: "rgba(227, 178, 60,0.3)" },
+  teal: { color: "#2fa8a0", glow: "rgba(47, 168, 160,0.25)", border: "rgba(47, 168, 160,0.3)" },
+  cyan: { color: "#45c6d8", glow: "rgba(69, 198, 216,0.25)", border: "rgba(69, 198, 216,0.3)" },
 };
 
 export default function FeatureCard({ accent = "gold", icon, title, children, footer }) {
@@ -32,7 +32,7 @@ export default function FeatureCard({ accent = "gold", icon, title, children, fo
         <p className="font-body-sm text-on-surface-variant leading-relaxed">{children}</p>
       </div>
       {footer && (
-        <div className="mt-6 p-3 rounded-2xl flex items-center gap-3" style={{ background: "#0f163b", border: "1px solid rgba(34,44,84,0.4)" }}>
+        <div className="mt-6 p-3 rounded-2xl flex items-center gap-3" style={{ background: "#112142", border: "1px solid rgba(34,44,84,0.4)" }}>
           {footer}
         </div>
       )}
