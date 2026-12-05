@@ -77,6 +77,82 @@ DEFAULT_CONF_MIN = None
 
 
 # ----------------------------------------------------------------------------
+# Gloss normalization (ONE home for every gloss list consumer)
+# ----------------------------------------------------------------------------
+# Variant-suffix labels trained as distinct classes but meaning the same word
+# ("beli_2" / "marah 2" -> "beli" / "marah"): the translator and the display
+# must never see the training-only variant index.
+_VARIANT_SUFFIX = re.compile(r"[\s_]*[-_]?\d+\s*$")
+
+
+def clean_gloss(gloss) -> str:
+    """ONE entry -> the plain display/translation gloss string.
+
+    Accepts a candidate pair ("word", conf) or a per-sign candidate LIST
+    whose first element is the top-1 pair (SentenceBuilder stores whole
+    top-3 lists per sign), as well as a plain string; returns the
+    variant-normalized, underscore-to-space form. Never returns the raw repr
+    of a tuple/list/dict: anything else - a nested pair, a dict, a number,
+    None, an empty container - is rejected with ValueError."""
+    if isinstance(gloss, (list, tuple)):
+        if not gloss:
+            raise ValueError(f"non-gloss item: {gloss!r}")
+        first = gloss[0]
+        if isinstance(first, (list, tuple)):
+            # a per-sign candidate list: [("w", c), ...] - every element
+            # must itself be a plain (label, conf) pair
+            if not first or not isinstance(first[0], str):
+                raise ValueError(f"non-gloss item: {gloss!r}")
+            for c in gloss:
+                if not (isinstance(c, (list, tuple)) and c
+                        and isinstance(c[0], str)):
+                    raise ValueError(f"non-gloss item: {gloss!r}")
+            gloss = first[0]
+        elif isinstance(first, str) and len(gloss) == 2:
+            # a plain (label, conf) candidate pair
+            gloss = first
+        else:
+            raise ValueError(f"non-gloss item: {gloss!r}")
+    if isinstance(gloss, str):
+        word = gloss.strip()
+    else:
+        raise ValueError(
+            f"non-gloss item {type(gloss).__name__}: {gloss!r} - glosses "
+            f"must be label strings or (label, confidence) pairs")
+    if not word:
+        raise ValueError("empty gloss string")
+    word = _VARIANT_SUFFIX.sub("", word).strip()
+    if not word:
+        raise ValueError(f"gloss {gloss!r} is only a variant suffix")
+    return word.replace("_", " ")
+
+
+def clean_gloss_list(items) -> list:
+    """A whole gloss list (or per-sign candidate lists) -> plain strings.
+
+    Every list the UI chips or the translator consume goes through here:
+    candidate pairs map to their top-1 label, variant labels normalize to the
+    base word, underscores become spaces. Non-string, non-pair items raise
+    ValueError at the boundary instead of being str()-printed."""
+    return [clean_gloss(g) for g in (items or [])]
+
+
+def gloss_conf(gloss) -> float:
+    """The confidence half of a (label, conf) candidate pair or the top-1 of
+    a per-sign candidate list (0.0 for a bare label string - e.g. a spelled
+    word, which carries no classifier conf)."""
+    if isinstance(gloss, (list, tuple)):
+        if gloss and isinstance(gloss[0], (list, tuple)):
+            gloss = gloss[0]
+        if len(gloss) >= 2:
+            try:
+                return float(gloss[1])
+            except (TypeError, ValueError):
+                return 0.0
+    return 0.0
+
+
+# ----------------------------------------------------------------------------
 # Sign start/end detection (demo.py's SignSegmenter, extended with optional
 # wall-clock timing so dropped/jittered network frames behave like the
 # steady camera the thresholds were tuned on)
@@ -262,7 +338,7 @@ class GestureRecognizer:
 
     @property
     def glosses(self):
-        return [c[0][0] for c in self.builder.signs]
+        return clean_gloss_list(self.builder.signs)
 
     def update(self, kp, raised, now=None):
         """One frame -> (clip_or_None, sentence_done_or_None). Thread-safe.
@@ -330,7 +406,7 @@ class GestureRecognizer:
     def episode_close_check(self, now=None):
         """The raise episode has ended (the gate folded) with no commit.
         Returns the best fallback candidate as (word, mean_conf, runs), or
-        None when no candidate passed the confidence gate. Fully closes the
+        None when no candidate reached the confidence gate. Fully closes the
         episode so the next raise starts fresh. Called by the gated consumer
         on its fold edge (after any pending classification landed); `now`
         (seq clock) is recorded as the raise's end for the duration check."""
@@ -356,11 +432,13 @@ class GestureRecognizer:
 
     def _episode_note_candidate(self, word, conf, conf_min=None):
         """Track a classified clip's top-1 for the raise it belongs to (the
-        lowered-hands fallback pool). EVERY run counts - registration is
-        confidence-agnostic (the raise's best predicted word registers when
-        the hands come back down); conf_min, when given, is kept only for
-        the diagnostics' confidence-gate report."""
+        lowered-hands fallback pool). A candidate counts toward the
+        fallback ONLY when it meets the confidence gate; conf_min stays
+        None/0.0 on the demo.py path (every run counts there, exactly as
+        before)."""
         if word is None or conf is None:
+            return
+        if conf_min is not None and float(conf) < conf_min:
             return
         runs, conf_sum = self._episode_candidates.get(word, (0, 0.0))
         self._episode_candidates[word] = (runs + 1, conf_sum + float(conf))
@@ -451,13 +529,19 @@ class GestureRecognizer:
 
     def commit(self, cands, now=None):
         """A classified clip's top-3 -> True when the sign entered the
-        sentence. Registration is confidence-agnostic: the best predicted
-        word always enters (demo.py's CONF_MIN=0.0 behavior); self.conf_min
-        is reported by the diagnostics only and never rejects a word."""
+        sentence. The per-mode conf_min gate applies HERE: a top-1 below
+        self.conf_min never enters the sentence (self.conf_min None/0.0 =
+        always keep the best guess, demo.py's CONF_MIN = 0.0 behavior)."""
         if not cands:
             return False
         now = time.time() if now is None else now
         word, conf = cands[0]
+        conf = float(conf)
+        if self.conf_min is not None and conf < self.conf_min:
+            # below the gate: still tracked for the diagnostics' candidate
+            # pool only, never registered
+            self._episode_note_candidate(word, conf, self.conf_min)
+            return False
         self._episode_note_candidate(word, conf, self.conf_min)
         with self.lock:
             self.builder.add(cands, now)
