@@ -164,9 +164,12 @@ class Session:
         self._worker = w
 
     def get_predictor(self):
-        """This session's FramePredictor (its own landmarker + buffers)."""
+        """This session's FramePredictor (its own landmarker + buffers),
+        bound to THIS session's AppState - the predictor reads mode, glosses,
+        spell buffer and gate state from it, so a session's recognizer never
+        touches another session's (or the global) state."""
         if self.predictor is None:
-            self.predictor = FramePredictor(self.worker)
+            self.predictor = FramePredictor(self.worker, state=self.state)
         return self.predictor
 
     def get_stream(self):
@@ -299,8 +302,12 @@ class AppState:
         self.malay_sentence = ""     # last translated sentence
         self.translation_source = ""  # ilmu | fallback | ""
         self.sentence_id = 0         # increments on every new translated sentence
-        self.translation_id = 0     # id of the translation REQUEST that
-                                    # produced the displayed sentence
+        self.translation_id = 0     # id assigned WITH the sentence at publish
+                                    # time - id and sentence always arrive
+                                    # together, never id-first
+        self.requested_glosses = None   # exact gloss list of the in-flight/
+                                    # last translation request (debug chip)
+        self.translation_reply = "" # raw translator reply for the last request
         self.frame_jpeg = None       # last annotated frame, as JPEG bytes
         self.frame_id = 0            # monotonic counter, bumped per frame
         self.frame_event = threading.Event()  # set whenever a frame lands
@@ -331,6 +338,8 @@ def _snapshot(state=None):
             "translation_source": st.translation_source,
             "sentence_id": st.sentence_id,
             "translation_id": st.translation_id,
+            "requested_glosses": st.requested_glosses,
+            "translation_reply": st.translation_reply,
             "mode": st.mode,
             "gating_state": st.gating_state,
             "spelled_word": st.spelled_word,
@@ -413,10 +422,16 @@ def _run_translation(glosses, source_lang="bim", gloss_generation=None,
     ONLY this snapshot's glosses - no previous sentences, no conversation
     history - and publishes ONLY into that session's state.
 
-    The request gets an increasing per-session translation_id BEFORE the
-    network call; the published sentence records it, so clients can tell
-    "produced for THIS page's session" (auto-speak) from "stored sentence
-    from an earlier request" (never auto-speak).
+    An EMPTY gloss list is a no-op: ILMU is never called with nothing to
+    translate (the endpoint layer already answers 400 "no glosses to
+    translate"; this guard covers the recognizer-driven path too).
+
+    translation_id is assigned ONLY when the result arrives, atomically
+    WITH the sentence, under st.lock: /api/state can never show a new id
+    with an old/empty sentence. A client that sees a NEW id therefore has
+    the sentence that belongs to it in the same payload, so the first
+    translation of a session speaks immediately (and the second speaks the
+    second sentence - never the previous one).
     """
     glosses = list(glosses or [])
     st = STATE if session is None else session.state
@@ -426,6 +441,13 @@ def _run_translation(glosses, source_lang="bim", gloss_generation=None,
     # patch the module global with a stub); visitor sessions carry their own
     predictor = session.predictor if session.predictor is not None \
         else (FRAME_PREDICTOR if session.id is None else None)
+    if not glosses:
+        # never call ILMU with an empty list: clear no-op, nothing published
+        if profiling.ENABLED:
+            print(f"translation: session={session.id or 'global'} "
+                  f"EMPTY gloss list - no request made",
+                  file=sys.stderr, flush=True)
+        return False
     with st.lock:
         if st.translating:
             return False
@@ -433,11 +455,12 @@ def _run_translation(glosses, source_lang="bim", gloss_generation=None,
             gloss_generation = st.gloss_generation
         st.translating = True
         st.status = "translating"
-        translation_id = st.translation_id = st.translation_id + 1
+        # diagnostics (?debug=1 chip): the EXACT list this request sends
+        st.requested_glosses = list(glosses)
     try:
         if profiling.ENABLED:
             print(f"translation: session={session.id or 'global'} "
-                  f"request#{translation_id} glosses={glosses}",
+                  f"glosses={glosses} source={source_lang}",
                   file=sys.stderr, flush=True)
         used_key = bool(translator.ILMU_API_KEY)
         try:
@@ -449,6 +472,9 @@ def _run_translation(glosses, source_lang="bim", gloss_generation=None,
         if not sentence or not sentence.strip():
             return False
         source = "ilmu" if used_key and sentence != fallback_sentence else "fallback"
+        with st.lock:
+            # raw reply for the ?debug=1 chip (exact request -> exact reply)
+            st.translation_reply = sentence
 
         def publish():
             if st.gloss_generation == gloss_generation:
@@ -460,7 +486,8 @@ def _run_translation(glosses, source_lang="bim", gloss_generation=None,
             st.malay_sentence = sentence
             st.translation_source = source
             st.sentence_id += 1
-            st.translation_id = translation_id
+            # the id arrives WITH its sentence, atomically - never before
+            st.translation_id = st.translation_id + 1
             st.status = "ready"
 
         if predictor is None:
@@ -470,6 +497,11 @@ def _run_translation(glosses, source_lang="bim", gloss_generation=None,
             with predictor.lock:
                 with st.lock:
                     publish()
+        if profiling.ENABLED:
+            print(f"translation: session={session.id or 'global'} "
+                  f"published id={st.translation_id} "
+                  f"source={source} sentence={sentence!r}",
+                  file=sys.stderr, flush=True)
         return True
     finally:
         with st.lock:
@@ -2470,8 +2502,11 @@ def set_mode(body: ModeBody, request: Request = None):
         # gate so the next camera session is never mistaken for stale packets
         st.latest_pred_seq = 0
     # the sliding sequence buffers belong to ONE mode at a time: flush them
-    # (a half-filled BIM window must never leak into an ASL prediction)
-    predictor = session.predictor if session.predictor is not None \
+    # (a half-filled BIM window must never leak into an ASL prediction).
+    # Always THIS session's predictor - never the global one: building it
+    # here is cheap (buffers only; the landmarker is still lazy), while
+    # resetting the global predictor would corrupt another visitor's stream.
+    predictor = session.get_predictor() if session.id is not None \
         else FRAME_PREDICTOR
     if predictor is not None:
         with predictor.lock:
@@ -3128,7 +3163,10 @@ def start_camera(source: str = "", request: Request = None):
                 st.status = "detecting"
             st.latest_pred_seq = 0
             st.gating_state = "ready"
-        predictor = session.predictor if session.predictor is not None \
+        # THIS session's predictor (building it here is buffers-only; the
+        # landmarker stays lazy) - never the global one: a browser session
+        # starting its camera must never reset another visitor's buffers.
+        predictor = session.get_predictor() if session.id is not None \
             else FRAME_PREDICTOR
         if predictor is not None:
             with predictor.lock:
