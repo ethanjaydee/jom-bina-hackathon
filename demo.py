@@ -324,7 +324,12 @@ class RaiseHandsGate:
                     self._enter_raised(now)
                 else:
                     self.lowered_since = None
-            elif known:
+            elif known and not hold_open:
+                # hold_open guards this fold exactly like the raised exit:
+                # a registered raise whose clip is still closing/classifying
+                # (a MAX_LEN force-closure opened a fresh clip mid-raise)
+                # must not fold, harvest the episode, and let the still-
+                # recording clip re-open a fresh one (double registration)
                 if self.lowered_since is None:
                     self.lowered_since = now
                 elif now - self.lowered_since >= LOWER_DEBOUNCE_SECONDS:

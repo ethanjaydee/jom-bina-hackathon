@@ -354,13 +354,13 @@ class GestureRecognizer:
                 return (best[0], best[1], best[2], duration)
             return None
 
-    def _episode_note_candidate(self, word, conf, conf_min):
+    def _episode_note_candidate(self, word, conf, conf_min=None):
         """Track a classified clip's top-1 for the raise it belongs to (the
-        lowered-hands fallback pool). Only runs that passed the confidence
-        gate count, mirroring commit()."""
+        lowered-hands fallback pool). EVERY run counts - registration is
+        confidence-agnostic (the raise's best predicted word registers when
+        the hands come back down); conf_min, when given, is kept only for
+        the diagnostics' confidence-gate report."""
         if word is None or conf is None:
-            return
-        if conf < (0.0 if conf_min is None else conf_min):
             return
         runs, conf_sum = self._episode_candidates.get(word, (0, 0.0))
         self._episode_candidates[word] = (runs + 1, conf_sum + float(conf))
@@ -451,16 +451,14 @@ class GestureRecognizer:
 
     def commit(self, cands, now=None):
         """A classified clip's top-3 -> True when the sign entered the
-        sentence (conf >= conf_min; None means 0.0 - always keep the best,
-        demo.py's default). Mirrors demo.py's main loop."""
+        sentence. Registration is confidence-agnostic: the best predicted
+        word always enters (demo.py's CONF_MIN=0.0 behavior); self.conf_min
+        is reported by the diagnostics only and never rejects a word."""
         if not cands:
             return False
         now = time.time() if now is None else now
         word, conf = cands[0]
-        conf_min = 0.0 if self.conf_min is None else self.conf_min
-        self._episode_note_candidate(word, conf, conf_min)
-        if conf < conf_min:
-            return False
+        self._episode_note_candidate(word, conf, self.conf_min)
         with self.lock:
             self.builder.add(cands, now)
         return True

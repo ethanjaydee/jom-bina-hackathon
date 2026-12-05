@@ -12,10 +12,10 @@ pin the FIXED contract:
     the next word;
   * hysteresis: boundary jitter and one-frame zone dips never flip the gate
     or reset the hold/episode;
-  * a short raise (< RAISE_MIN_FALLBACK_SECONDS) with no confident
-    candidate registers nothing; with a confident candidate it may (>=0.25s);
-  * the lowered-hands fallback: a candidate that passed the confidence gate
-    but never satisfied the hold registers at the moment the hands lower;
+  * registration is CONFIDENCE-AGNOSTIC: the raise's top predicted word
+    always registers when the hands come back down (the classification
+    landing, or the fold-edge fallback, is the trigger - conf_min is
+    reported in the diagnostics only, never rejects a word);
   * missing wrist landmarks count as not-raised without resetting an
     already-running episode (grace semantics);
   * ISYARATKU_RAISE_GATE=0 disables the gate (registration still works).
@@ -195,31 +195,33 @@ def test_window_is_full_at_first_raise_after_long_idle(predictor):
 
 
 # ---------------------------------------------------------------------------
-# Short raises and the fallback
+# Short raises and the fallback (registration is confidence-agnostic)
 # ---------------------------------------------------------------------------
 def test_short_raise_with_confident_candidate_registers(predictor):
     """0.4 s raise, confident prediction: the clip closes after lowering and
-    the register-on-lowering fallback commits it (raise >= 0.25 s)."""
+    the register-on-lowering fallback commits it."""
     sign_episode(predictor, 100.0, seconds=0.4)
     assert predictor.committed == ["WORD"]
 
 
-def test_short_raise_with_low_confidence_registers_nothing(predictor):
-    """0.4 s raise, top-1 below conf_min: nothing registers (twitch)."""
+def test_short_raise_with_low_confidence_still_registers(predictor):
+    """0.4 s raise, top-1 below conf_min: the top predicted word STILL
+    registers when the hands come back down - confidence never rejects a
+    word (conf_min is diagnostics only)."""
     sign_episode(predictor, 100.0, seconds=0.4, conf=0.30)
-    assert predictor.committed == []
+    assert predictor.committed == ["WORD"]
 
 
-def test_lowering_before_any_confident_candidate_registers_nothing(predictor):
-    """Raise with only below-gate predictions: no candidate passes the
-    confidence gate, no fallback commit, nothing registers."""
+def test_low_confidence_raise_registers_on_lowering(predictor):
+    """A whole raise of below-gate predictions: the best predicted word
+    registers at the moment the hands lower."""
     sign_episode(predictor, 100.0, seconds=1.5, conf=0.20)
-    assert predictor.committed == []
+    assert predictor.committed == ["WORD"]
 
 
 def test_fallback_registers_candidate_that_missed_the_hold(predictor):
-    """A confident candidate whose clip classification lands after the gate
-    folded (never held within the raise) still registers on lowering."""
+    """A candidate whose clip classification lands after the gate folded
+    (never held within the raise) still registers on lowering."""
     sign_episode(predictor, 100.0, seconds=0.6)
     assert predictor.committed == ["WORD"]
 
@@ -247,8 +249,8 @@ def test_missing_wrists_do_not_reset_running_episode(predictor):
 # Gate disabled (ISYARATKU_RAISE_GATE=0)
 # ---------------------------------------------------------------------------
 def test_gate_disabled_still_registers(monkeypatch, predictor):
-    """ISYARATKU_RAISE_GATE=0: the gate is a no-op filter; the recognizer's
-    conf_min alone decides, and registration works without the gate."""
+    """ISYARATKU_RAISE_GATE=0: the gate is a no-op filter; registration
+    works without it (the top predicted word, confidence-agnostic)."""
     monkeypatch.setattr(server, "RAISE_GATE_ENABLED", False)
     sign_episode(predictor, 100.0)
     assert predictor.committed == ["WORD"]
@@ -271,8 +273,8 @@ def test_raise_diag_reports_reason_and_facts(predictor):
     diag = predictor._diag
     assert diag["gate_state"] == "raised"
     assert diag["reason"] in ("recording", "waiting_for_clip_close",
-                              "no_confident_candidate", "low_conf",
-                              "window_not_full")
+                              "no_candidate_yet", "window_not_full",
+                              "hold_not_elapsed")
     # registered diagnostics carry the word
     sign_episode(predictor, t0, seconds=0.6)
     assert predictor._diag["reason"] in ("registered", "gate_not_raised")

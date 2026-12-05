@@ -413,21 +413,27 @@ diagnostics, `raise_diag`, below):**
   the hands come back after the rearm elapsed (the second raise registers
   its own word). Missing/invalid wrist landmarks never arm the gate and
   never instantly end a raise.
-- Register-on-lowering fallback (`RAISE_MIN_FALLBACK_SECONDS = 0.25`): a
-  raise that ended without a hold-satisfied commit still registers its
-  best candidate (label with the most conf-gate-passing runs, highest
-  mean confidence) at the moment the hands lower, provided the raise
-  lasted >= 0.25 s and the candidate passed the confidence gate. At most
-  one word per raise.
+- Register-on-lowering: a raise that ended without a mid-raise commit
+  still registers its best predicted word (label with the most runs,
+  highest mean confidence) at the moment the hands lower. At most one
+  word per raise.
+- Registration is CONFIDENCE-AGNOSTIC: the raise's top predicted word
+  always registers when the hands come back down - `GestureRecognizer
+  .commit()` never rejects on conf_min (demo.py's CONF_MIN=0.0
+  behavior), the fallback pool counts every classified run, and
+  `low_conf`/`no_candidate_yet` are diagnostics only. conf_min remains
+  in the payload (per-mode calibrated thresholds) purely as a reported
+  fact.
 - `ISYARATKU_RAISE_GATE=0` disables the gate entirely (diagnostics/repro
-  comparison; the recognizer's conf_min alone decides).
+  comparison; the recognizer registers on clip closure alone).
 
 **Verification:** `tools/gate_repro.py` (synthetic episodes + real-clip
-replays, gate on/off); `tests/test_gate_registration.py` (15 tests: raise/
-sign/register-once, second raise, drops, flicker, short raise, missing
-wrists, gate off, diagnostics); live WS replays over the 20-clip reference
-set: gate on 13/20 top-1 = gate off 13/20 = demo.py reference 13/20, and
-20/20 clips register a word with the gate on (20/20 with it off).
+replays, gate on/off); `tests/test_gate_registration.py` (16 tests: raise/
+sign/register-once, second raise, drops, flicker, short raise, low-conf
+raise still registering, missing wrists, gate off, diagnostics); live WS
+replays over the 20-clip reference set: gate on 13/20 top-1 = gate off
+13/20 = demo.py reference 13/20, and 20/20 clips register a word with the
+gate on (20/20 with it off).
 
 ### “Reason not registered” diagnostics (raise_diag)
 
@@ -440,10 +446,14 @@ GLOSS_MIN_AGREE/GLOSS_HOLD_SECONDS, the confidence-gate and
 hands-visible flags, the gate's ready<->raised flips per second (5 s
 window), and a single reason code:
 
-`window_not_full | low_conf | no_confident_candidate | label_changed |
+`window_not_full | low_conf | no_candidate_yet | label_changed |
 not_enough_agree | hold_not_elapsed | hands_not_visible | gate_not_raised
 | locked | registered | classifying | recording | waiting_for_clip_close
 | gate_disabled`
+
+(`low_conf` and `no_candidate_yet` are informational since registration
+became confidence-agnostic - they explain a low-confidence registration,
+never block one.)
 
 The diagnostic is exposed as `raise_diag` in `/api/state`, the
 `/api/predict_frame` and `/ws/stream` responses, drawn by the `/demo`

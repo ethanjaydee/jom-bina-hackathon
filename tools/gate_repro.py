@@ -238,14 +238,12 @@ def main():
     print(f"  reasons seen: {out['reasons_seen']}")
     print(f"  final gate state: {out['final_gate']}")
     print(f"  final reason: {out['final_reason']}")
-    # expected: one registration for a confident episode, zero for a
-    # below-conf_min one (the confidence gate still applies)
-    expected = 1 if args.conf >= FakeWorker.bim_conf_min else 0
-    verdict = "PASS" if len(out['committed']) == expected else "FAIL"
-    print(f"  verdict: {verdict} (expected exactly {expected} registration"
-          f"{'s' if expected != 1 else ''})")
+    # registration is confidence-agnostic: exactly one word per raise,
+    # whatever the classifier's confidence was
+    verdict = "PASS" if len(out['committed']) == 1 else "FAIL"
+    print(f"  verdict: {verdict} (expected exactly 1 registration, "
+          f"confidence-agnostic)")
     sys.exit(0 if verdict == "PASS" else 1)
-
 
 if __name__ == "__main__":
     main()

@@ -537,11 +537,6 @@ class FramePredictor:
     GLOSS_HOLD_GRACE_S = GLOSS_HOLD_GRACE_SECONDS  # legacy re-export
     PAUSE_S = 1.6              # legacy constant, kept for API compat: the
                                # shared recognizer uses SENTENCE_PAUSE (3.0)
-    # A raise that ended without a hold-satisfied commit still registers its
-    # best candidate (label with the most conf-gated runs / highest mean
-    # confidence) when the raise lasted at least this long. Shorter raises
-    # with no confident candidate register nothing (twitches).
-    RAISE_MIN_FALLBACK_SECONDS = 0.25
 
     def __init__(self, worker):
         self.worker = worker
@@ -896,14 +891,17 @@ class FramePredictor:
         """Sequence inference result application (under infer_lock, NEVER
         under self.lock across the torch funnel): run BIM/ASL classification
         on the main thread (ONE inference per finished clip - demo.py's
-        per-clip classify), then apply the raise gate + conf_min and append
-        the word to the sentence, exactly as demo.py's main loop does.
+        per-clip classify), then apply the raise gate and append the word to
+        the sentence, exactly as demo.py's main loop does.
 
         The raise gate is a LAYER ON TOP of the shared recognizer: the
         episode this clip belongs to (not the frame's instantaneous gate
         state) decides whether this is the raise's one commit. The episode
         stays open until this classification lands, so a clip that closed
-        0.33 s after the hands left still commits."""
+        0.33 s after the hands left still commits - WITH THE HANDS DOWN:
+        the classification landing IS the registration trigger when the
+        raise produced it. Registration is confidence-agnostic (the top
+        predicted word always registers; conf_min is diagnostics only)."""
         mode = self._mode()
         worker = self.worker
 
@@ -934,18 +932,22 @@ class FramePredictor:
                             and worker.asl_model is not None
                             else worker.bim_conf_min)
             # the raise gate is a commit filter: the episode decides the
-            # raise's one word, not this frame's hands-down pose
-            gate_allows = (not RAISE_GATE_ENABLED
-                           or self.raise_gate.state == "raised")
+            # raise's one word, not this frame's hands-down pose. The gate's
+            # state at classify time is irrelevant: the episode stays open
+            # (hold_open) exactly so a clip classifying 0.33 s after the
+            # hands left still registers - the hands coming back down is
+            # the registration trigger.
             committed = False
-            if gate_allows and rec.episode_can_commit() and rec.commit(top, now):
+            if (not RAISE_GATE_ENABLED or rec.episode_can_commit()) \
+                    and rec.commit(top, now):
                 committed = True
             rec.clip_classified(committed)
             if committed:
-                self.raise_gate.register()
+                if RAISE_GATE_ENABLED:
+                    self.raise_gate.register()
                 self._diag_note_registered(sign, conf)
             # self.committed mirrors the recognizer's live sentence (the
-            # SentenceBuilder owns the words; conf_min was applied above)
+            # SentenceBuilder owns the words)
             self.committed = rec.glosses
             if sentence_done is not None:
                 sentence_done = list(sentence_done)
@@ -956,9 +958,9 @@ class FramePredictor:
     def _episode_fallback_check(self, mode, now, seq_now):
         """The raise just folded (hands lowered past the debounce). Harvest
         the episode: ALWAYS close it (so the next raise can commit its own
-        word); when nothing committed, a confident candidate of a
-        long-enough raise registers now (the register-on-lowering
-        fallback - at most one word per raise). Under self.lock."""
+        word); when nothing committed, the raise's best predicted word
+        registers now (the register-on-lowering fallback - at most one word
+        per raise, confidence-agnostic). Under self.lock."""
         rec = self._recognizer(mode)
         if not rec.episode_open:
             return
@@ -969,22 +971,15 @@ class FramePredictor:
             rec.episode_close_check(seq_now)
 
     def _episode_fallback_commit(self, mode, rec, now, seq_now):
-        """The lowered-hands fallback commit itself. Under self.lock."""
+        """The lowered-hands fallback commit itself: the raise's best
+        predicted word (most runs, highest mean confidence) registers the
+        moment the hands come back down. Under self.lock."""
         candidate = rec.episode_close_check(seq_now)
         if candidate is None:
             return
         word, mean_conf, runs, raise_seconds = candidate
-        if raise_seconds < self.RAISE_MIN_FALLBACK_SECONDS:
-            return
-        worker = self.worker
-        conf_min = (worker.asl_conf_min if mode == "ASL"
-                    and worker.asl_model is not None
-                    else worker.bim_conf_min)
-        if mean_conf < conf_min:
-            return
         # commit through the same path a hold-satisfied registration uses
         cands = [(word, float(mean_conf))]
-        rec.conf_min = conf_min
         if rec.commit(cands, now) and not rec.episode_committed:
             rec.episode_mark_committed()
             self.committed = rec.glosses
@@ -1034,10 +1029,11 @@ class FramePredictor:
             reason = "window_not_full"
         elif not hands_visible:
             reason = "hands_not_visible"
-        elif top1 is not None and top_conf < conf_min:
-            reason = "low_conf"
         elif agree == 0:
-            reason = "no_confident_candidate"
+            # no classification has landed for this raise yet (the clip is
+            # still assembling); a landed low-confidence top-1 is NOT a
+            # blocker anymore - it registers with the hands down
+            reason = "no_candidate_yet"
         elif win["episode_committed"]:
             reason = "locked"
         elif hold_elapsed < GLOSS_HOLD_SECONDS:
