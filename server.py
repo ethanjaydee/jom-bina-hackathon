@@ -52,8 +52,8 @@ from demo import (GLOSS_FAST_CONF, GLOSS_HOLD_FAST_SECONDS,  # noqa: F401
                   GLOSS_MIN_AGREE, GLOSS_SWITCH_LOCKOUT_SECONDS,  # noqa: F401
                   LOWER_DEBOUNCE_SECONDS, SIGNING_ZONE_MAX_Y,  # noqa: F401
                   TASK_MODEL, GlossHoldTracker, RaiseHandsGate, SignSegmenter,
-                  SentenceBuilder, classify, draw_overlay, extract,
-                  hands_raised, mp_draw, mp_hand_conn)
+                  SentenceBuilder, _zone_detail, classify, draw_overlay,
+                  extract, hands_raised, mp_draw, mp_hand_conn)
 from recognizer import GestureRecognizer, classify as shared_classify
 from train import SignNet, normalize as normalize_258, resample
 from train_asl import ASLDataset  # noqa: F401  (kept importable for tests)
@@ -107,6 +107,12 @@ def _labels_conf_min(labels_path, default):
 # deployment); default (unset/anything else) = server-local webcam.
 FRAME_SOURCE = os.getenv("ISYARATKU_FRAME_SOURCE", "local").lower()
 
+# Raise-hands gating master switch (BIM/ASL). 0 disables the gate entirely
+# (every hands-present episode commits through the recognizer's conf_min
+# alone) - the diagnostic/repro tool compares registration with the gate on
+# and off. Default: on.
+RAISE_GATE_ENABLED = os.getenv("ISYARATKU_RAISE_GATE", "1") not in ("0", "false", "False")
+
 app = FastAPI(title="IsyaratKu")
 
 
@@ -133,6 +139,7 @@ class AppState:
         self.spell_letter = None     # (letter, confidence) currently held under the hand
         self.landmarks = None        # last landmarks JSON snapshot for canvas overlays
         self.latest_pred_seq = 0     # highest /api/predict seq applied
+        self.raise_diag = {}         # last "why not registered" diagnostic
 
 
 STATE = AppState()
@@ -154,6 +161,7 @@ def _snapshot():
             "spell_letter": dict(zip(("letter", "confidence"), STATE.spell_letter))
             if STATE.spell_letter else None,
             "landmarks": STATE.landmarks,
+            "raise_diag": STATE.raise_diag or None,
         }
 
 
@@ -529,6 +537,11 @@ class FramePredictor:
     GLOSS_HOLD_GRACE_S = GLOSS_HOLD_GRACE_SECONDS  # legacy re-export
     PAUSE_S = 1.6              # legacy constant, kept for API compat: the
                                # shared recognizer uses SENTENCE_PAUSE (3.0)
+    # A raise that ended without a hold-satisfied commit still registers its
+    # best candidate (label with the most conf-gated runs / highest mean
+    # confidence) when the raise lasted at least this long. Shorter raises
+    # with no confident candidate register nothing (twitches).
+    RAISE_MIN_FALLBACK_SECONDS = 0.25
 
     def __init__(self, worker):
         self.worker = worker
@@ -561,6 +574,12 @@ class FramePredictor:
         self.last_top = None   # (sign, conf) of the last model output
         self.hold = GlossHoldTracker()   # compat surface (tests read it)
         self.raise_gate = RaiseHandsGate()
+        # BIM/ASL raise-episode diagnostics ("why is nothing registering"):
+        # reason code + per-frame facts, refreshed on every gated frame and
+        # published in /api/state + the WS response
+        self._diag = {}
+        self._diag_last_log = 0.0        # low-rate diagnostic logging
+        self._gate_raised_last = False   # previous frame's gate raised state
         self.committed = []    # words committed to the current sentence
         self.last_hands_at = None   # wall time of the last hand-present frame
         self.spell = SpellTracker()
@@ -739,25 +758,14 @@ class FramePredictor:
                     clip = None
                     sentence_done = None
                 else:
-                    self.raise_gate.update(res, now)
                     is_spell = False
                     spell_vec = None
                     t_feature = profiling.start("feature_build")
                     kp = extract(res)
                     profiling.stop(t_feature)
                     t_buffer = profiling.start("sequence_buffer")
-                    # THE SHARED RECOGNIZER (demo.py's exact segmentation),
-                    # with the raise gate as a LAYER ON TOP: the segmenter's
-                    # "hands raised" input is the gate's can_register (hands
-                    # in the signing zone and not yet registered), so one
-                    # clip = one signing-zone hand presence, and the clip
-                    # closes END_FRAMES after the hands leave the zone.
-                    # seq_now (client-clock based) makes the frame-count
-                    # thresholds time-based: 30-50% dropped frames no longer
-                    # distort the segmentation timing.
-                    raised = self.raise_gate.can_register
-                    clip, sentence_done = self._recognizer(mode).update(
-                        kp, raised, seq_now)
+                    clip, sentence_done = self._process_gated(res, kp, mode,
+                                                              now, seq_now)
                     self._buffer_frame(kp, now)
                     profiling.stop(t_buffer)
 
@@ -783,6 +791,50 @@ class FramePredictor:
             print(f"frame predictor: feed failed ({type(e).__name__}: {e})",
                   file=sys.stderr, flush=True)
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    def _process_gated(self, res, kp, mode, now, seq_now):
+        """The BIM/ASL sequence step (under self.lock): run the shared
+        recognizer on the RAW hands-raised state, keep the raise gate in
+        sync, and harvest the raise episode when the gate folds.
+
+        THE INVARIANT (the raise-gate fix): the recognizer is fed EVERY
+        frame regardless of the gate - the sliding window/pre-roll is
+        already full the moment the hands cross into the signing zone, and
+        a gate flicker never splits the clip. The gate is a commit filter
+        only (one word per raise), with hysteresis: leaving `raised` needs
+        LOWER_DEBOUNCE_SECONDS of continuously inactive hands AND no clip
+        still held open by this raise."""
+        # THE SHARED RECOGNIZER (demo.py's exact segmentation), fed the RAW
+        # hands-raised state from the landmarks.
+        raised = hands_raised(res)
+        rec = self._recognizer(mode)
+        # gated path: the episode survives the hands dropping until this
+        # predictor harvests it (fallback + rearm)
+        rec.episode_defer_close(True)
+        clip, sentence_done = rec.update(kp, raised, seq_now)
+        # the raise window stays open while the recognizer still holds this
+        # raise's clip (assembly or classification): the gate must not fold
+        # before the commit decision
+        hold_open = bool(rec._clip_pending or rec.seg.recording)
+        gate_before = self.raise_gate.state
+        self.raise_gate.update(res, now, hold_open=hold_open)
+        if self.raise_gate.state == "raised" and not self._gate_raised_last:
+            # a NEW raise begins: reset any lingering episode bookkeeping
+            # (an already-committed episode whose close was never harvested
+            # must not block this raise's one commit) and stamp its start
+            rec._episode_committed_reset()
+            rec.episode_start(seq_now)
+        self._gate_raised_last = self.raise_gate.state == "raised"
+        # the raise folded (raised/registered -> ready past the debounce):
+        # harvest the episode - if nothing committed, a confident candidate
+        # of a long-enough raise registers now (the lowering fallback);
+        # either way the episode closes so the NEXT raise can commit its
+        # own word
+        if gate_before in ("raised", "registered") \
+                and self.raise_gate.state == "ready":
+            self._episode_fallback_check(mode, now, seq_now)
+        self._update_raise_diag(mode, res, now, seq_now)
+        return clip, sentence_done
 
     def _buffer_frame(self, kp, now):
         """BIM / ASL legacy buffer bookkeeping (under self.lock): the shared
@@ -845,7 +897,13 @@ class FramePredictor:
         under self.lock across the torch funnel): run BIM/ASL classification
         on the main thread (ONE inference per finished clip - demo.py's
         per-clip classify), then apply the raise gate + conf_min and append
-        the word to the sentence, exactly as demo.py's main loop does."""
+        the word to the sentence, exactly as demo.py's main loop does.
+
+        The raise gate is a LAYER ON TOP of the shared recognizer: the
+        episode this clip belongs to (not the frame's instantaneous gate
+        state) decides whether this is the raise's one commit. The episode
+        stays open until this classification lands, so a clip that closed
+        0.33 s after the hands left still commits."""
         mode = self._mode()
         worker = self.worker
 
@@ -875,15 +933,17 @@ class FramePredictor:
             rec.conf_min = (worker.asl_conf_min if mode == "ASL"
                             and worker.asl_model is not None
                             else worker.bim_conf_min)
-            # the raise gate is a LAYER ON TOP of the shared recognizer:
-            # the clip's signing episode (not this frame's instantaneous
-            # gate state - the clip closes END_FRAMES after hands leave)
-            # decides whether this is the episode's one commit
+            # the raise gate is a commit filter: the episode decides the
+            # raise's one word, not this frame's hands-down pose
+            gate_allows = (not RAISE_GATE_ENABLED
+                           or self.raise_gate.state == "raised")
             committed = False
-            if rec.episode_can_commit() and rec.commit(top, now):
+            if gate_allows and rec.episode_can_commit() and rec.commit(top, now):
                 committed = True
-                self.raise_gate.register()
             rec.clip_classified(committed)
+            if committed:
+                self.raise_gate.register()
+                self._diag_note_registered(sign, conf)
             # self.committed mirrors the recognizer's live sentence (the
             # SentenceBuilder owns the words; conf_min was applied above)
             self.committed = rec.glosses
@@ -892,6 +952,128 @@ class FramePredictor:
             result = self._sequence_status(now, sentence_done)
             profiling.stop(t_gloss)
             return result
+
+    def _episode_fallback_check(self, mode, now, seq_now):
+        """The raise just folded (hands lowered past the debounce). Harvest
+        the episode: ALWAYS close it (so the next raise can commit its own
+        word); when nothing committed, a confident candidate of a
+        long-enough raise registers now (the register-on-lowering
+        fallback - at most one word per raise). Under self.lock."""
+        rec = self._recognizer(mode)
+        if not rec.episode_open:
+            return
+        if RAISE_GATE_ENABLED and not rec.episode_committed:
+            self._episode_fallback_commit(mode, rec, now, seq_now)
+        else:
+            # committed already (or gate disabled): close the episode
+            rec.episode_close_check(seq_now)
+
+    def _episode_fallback_commit(self, mode, rec, now, seq_now):
+        """The lowered-hands fallback commit itself. Under self.lock."""
+        candidate = rec.episode_close_check(seq_now)
+        if candidate is None:
+            return
+        word, mean_conf, runs, raise_seconds = candidate
+        if raise_seconds < self.RAISE_MIN_FALLBACK_SECONDS:
+            return
+        worker = self.worker
+        conf_min = (worker.asl_conf_min if mode == "ASL"
+                    and worker.asl_model is not None
+                    else worker.bim_conf_min)
+        if mean_conf < conf_min:
+            return
+        # commit through the same path a hold-satisfied registration uses
+        cands = [(word, float(mean_conf))]
+        rec.conf_min = conf_min
+        if rec.commit(cands, now) and not rec.episode_committed:
+            rec.episode_mark_committed()
+            self.committed = rec.glosses
+            self._diag_note_registered(word, mean_conf)
+            # register() only works from "raised"; the gate has already
+            # folded to ready, so drive the state directly for the hint UI
+            self.raise_gate.state = "registered"
+            self.raise_gate.lowered_since = now
+
+    def _diag_note_registered(self, word, conf):
+        """Record the successful registration in the diagnostics."""
+        self._diag = {
+            "reason": "registered",
+            "reason_detail": f"{word} ({conf:.2f}) registered",
+        }
+
+    def _update_raise_diag(self, mode, res, now, seq_now):
+        """Refresh the 'why is nothing registered' diagnostic (under
+        self.lock). Single reason code + the supporting per-frame facts."""
+        gate = self.raise_gate
+        rec = self._recognizer(mode)
+        zone = _zone_detail(res)
+        win = rec.window_status(seq_now)
+        conf_min = (self.worker.asl_conf_min if mode == "ASL"
+                    and self.worker.asl_model is not None
+                    else self.worker.bim_conf_min)
+        top1, top_conf = (self.last_top if self.last_top else (None, 0.0))
+        hold_elapsed = win.get("episode_raise_seconds", 0.0)
+        # hold bookkeeping the segmenter tracks (agreement runs are per
+        # clip: a closed clip IS the agreeing run; the count here is the
+        # candidate pool size the fallback would pick from)
+        agree = sum(runs for runs, _ in (rec._episode_candidates or {}).values())
+        hands_visible = any(
+            zone[s]["hand_detected"] for s in ("left", "right"))
+
+        if gate.state == "registered":
+            reason = "registered"
+        elif not RAISE_GATE_ENABLED:
+            reason = "gate_disabled"
+        elif gate.state != "raised":
+            reason = "gate_not_raised"
+        elif win["clip_pending"]:
+            reason = "classifying"
+        elif win["recording"]:
+            reason = "recording"
+        elif not win["recording"] and not win["episode_open"]:
+            reason = "window_not_full"
+        elif not hands_visible:
+            reason = "hands_not_visible"
+        elif top1 is not None and top_conf < conf_min:
+            reason = "low_conf"
+        elif agree == 0:
+            reason = "no_confident_candidate"
+        elif win["episode_committed"]:
+            reason = "locked"
+        elif hold_elapsed < GLOSS_HOLD_SECONDS:
+            reason = "hold_not_elapsed"
+        else:
+            reason = "waiting_for_clip_close"
+
+        self._diag = {
+            "reason": reason,
+            "mode": mode,
+            "gate_state": gate.state,
+            "gate_raised_now": gate.raised_now,
+            "gate_flips_per_second": gate.flips_per_second,
+            "zone": zone,
+            "hands_visible": hands_visible,
+            "window": {k: win[k] for k in (
+                "window_frames", "window_full", "recording", "episode_open",
+                "episode_committed", "clip_pending", "episode_raise_seconds")},
+            "top1": top1,
+            "top_conf": round(float(top_conf), 3),
+            "conf_min": conf_min,
+            "conf_gate_pass": bool(top1 is not None and top_conf >= conf_min),
+            "agree_runs": agree,
+            "hold_elapsed": round(float(hold_elapsed), 3),
+            "hold_required": GLOSS_HOLD_SECONDS,
+            "min_agree_required": GLOSS_MIN_AGREE,
+            "at": now,
+        }
+        # low-rate diagnostic logging (profiler on)
+        if profiling.ENABLED and now - self._diag_last_log >= 5.0:
+            self._diag_last_log = now
+            print(f"raise-diag: reason={reason} gate={gate.state} "
+                  f"zone={zone['left']['in_zone']}/{zone['right']['in_zone']} "
+                  f"win={win['window_frames']} raise={hold_elapsed:.2f}s "
+                  f"top1={top1}({top_conf:.2f}) agree={agree}",
+                  file=sys.stderr, flush=True)
 
     def _sequence_status(self, now, sentence_done=None):
         """Status dict for the sequence modes (under self.lock)."""
@@ -904,6 +1086,7 @@ class FramePredictor:
             "sentence_done": done,
             "hands_present": bool(self.buffer) and self._hands_present(self.buffer[-1]),
             "gating_state": self.raise_gate.state,
+            "raise_diag": self._diag or None,
         }
 
     def status(self):
@@ -2250,6 +2433,8 @@ async def predict_frame(file: UploadFile = File(...), seq: int = Form(0)):
     with STATE.lock:
         mode = STATE.mode
         STATE.gating_state = result.get("gating_state", STATE.gating_state)
+        if result.get("raise_diag"):
+            STATE.raise_diag = result["raise_diag"]
         if result.get("raw_top_sign"):
             STATE.current_sign = (result["raw_top_sign"],
                                   result.get("raw_confidence", 0.0))
@@ -2283,6 +2468,7 @@ async def predict_frame(file: UploadFile = File(...), seq: int = Form(0)):
         "sentence_id": snap.get("sentence_id", 0),
         "status": snap.get("status"),
         "hands_present": result.get("hands_present", False),
+        "raise_diag": result.get("raise_diag") or snap.get("raise_diag"),
         "landmarks": result.get("landmarks"),
     })
     return JSONResponse(snap)
@@ -2498,6 +2684,8 @@ def _stream_payload(result):
     with STATE.lock:
         mode = STATE.mode
         STATE.gating_state = result.get("gating_state", STATE.gating_state)
+        if result.get("raise_diag"):
+            STATE.raise_diag = result["raise_diag"]
         if result.get("raw_top_sign"):
             STATE.current_sign = (result["raw_top_sign"],
                                   result.get("raw_confidence", 0.0))
@@ -2531,6 +2719,7 @@ def _stream_payload(result):
         "status": snap.get("status"),
         "sentence_id": snap.get("sentence_id", 0),
         "gating_state": snap.get("gating_state", "ready"),
+        "raise_diag": result.get("raise_diag") or snap.get("raise_diag"),
         "hands_present": result.get("hands_present", False),
         "landmarks": result.get("landmarks"),
     }

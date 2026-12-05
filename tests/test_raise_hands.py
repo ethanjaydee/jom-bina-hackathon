@@ -51,16 +51,15 @@ def predictor(monkeypatch):
 
 
 def predict_frame(predictor, result, now):
-    with predictor.lock:
-        predictor.raise_gate.update(result, now)
-    # simulate the recognizer update step the feed loop performs, then the
-    # clip classification application (top-1 fixed at ("WORD", 0.99))
+    # the same gated step feed_frame performs (recognizer fed the RAW
+    # hands-raised state; the gate is a commit filter), then the clip
+    # classification application (top-1 fixed at ("WORD", 0.99))
     mode = "BIM"
     with STATE.lock:
         mode = STATE.mode
-    raised = predictor.raise_gate.can_register
-    clip, done = predictor._recognizer(mode).update(
-        np.zeros(258, dtype=np.float32), raised, now)
+    with predictor.lock:
+        clip, done = predictor._process_gated(
+            result, np.zeros(258, dtype=np.float32), mode, now, now)
     if clip is not None:
         return predictor._infer_and_apply(clip, now, done)
     if done is not None:
@@ -93,7 +92,10 @@ def test_torso_level_hands_register_once_then_rearm_after_hands_leave_zone(
         predictor.raise_gate.state == "ready"    # (gate rearms 0.15 s after
     # the hands leave; the exact state depends on the closing frame timing)
 
-    sign_episode(3.0)
+    # a second, temporally AFTER episode (the closure tail of episode 1
+    # runs to t0+2.55; the next raise must start after it, never overlap
+    # it - timestamps are a monotonic client clock)
+    sign_episode(4.0)
     assert predictor.committed == ["WORD", "WORD"]
 
 
@@ -120,6 +122,11 @@ def test_hands_leaving_zone_before_hold_cancels_registration(predictor):
     predict_frame(predictor, torso_level, 1.1)
     predict_frame(predictor, hands_away, 1.12)
     predict_frame(predictor, hands_away, 1.28)
+    # the raise (1.0 -> 1.12, 0.12 s) is far below the 0.25 s fallback
+    # minimum: nothing registers even though the clip still closes and
+    # classifies afterwards
+    for i in range(30):                       # let the clip close + classify
+        predict_frame(predictor, hands_away, 1.3 + i * 0.05)
     assert predictor.committed == []
     assert predictor.raise_gate.state == "ready"
 
@@ -141,15 +148,20 @@ def test_null_or_invalid_observations_cannot_arm_or_unlock():
     gate = server.RaiseHandsGate()
     assert gate.update(None, 1.0) == "ready"
     assert gate.update(signing_result(), 1.05) == "raised"
-    assert gate.update(None, 1.1) == "ready"
+    # a null observation is not-raised but cannot INSTANTLY end a raise:
+    # only LOWER_DEBOUNCE_SECONDS of continuous inactivity does (the
+    # one-frame flicker bug the hysteresis fixes). +eps guards the float
+    # boundary (1.25-1.1 == 0.1499... in binary).
+    assert gate.update(None, 1.1) == "raised"
+    assert gate.update(None, 1.1 + server.LOWER_DEBOUNCE_SECONDS + 0.001) == "ready"
     invalid_hand = FakeRes(
         pose=signing_result().pose_landmarks,
         left=[None] * 21,
         right=None,
     )
-    assert gate.update(invalid_hand, 1.1) == "ready"
+    assert gate.update(invalid_hand, 1.5) == "ready"
     assert gate.update(signing_result(left_hand=False, right_hand=False),
-                       1.2) == "ready"
+                       1.6) == "ready"
 
     assert gate.update(signing_result(), 2.0) == "raised"
     assert gate.register()
