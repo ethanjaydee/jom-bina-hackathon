@@ -54,7 +54,8 @@ from demo import (GLOSS_FAST_CONF, GLOSS_HOLD_FAST_SECONDS,  # noqa: F401
                   TASK_MODEL, GlossHoldTracker, RaiseHandsGate, SignSegmenter,
                   SentenceBuilder, _zone_detail, classify, draw_overlay,
                   extract, hands_raised, mp_draw, mp_hand_conn)
-from recognizer import GestureRecognizer, classify as shared_classify
+from recognizer import (GestureRecognizer, clean_gloss, clean_gloss_list,
+                        gloss_conf, classify as shared_classify)
 from train import SignNet, normalize as normalize_258, resample
 from train_asl import ASLDataset  # noqa: F401  (kept importable for tests)
 from train_spell import SpellMLP
@@ -426,6 +427,13 @@ def _run_translation(glosses, source_lang="bim", gloss_generation=None,
     translate (the endpoint layer already answers 400 "no glosses to
     translate"; this guard covers the recognizer-driven path too).
 
+    The translator interface is STRINGS ONLY: every entry is normalized
+    through clean_gloss at this boundary (variant labels like "beli_2" map
+    to the base word, underscores to spaces, candidate pairs map to their
+    top-1 label). An entry that is not a gloss label string or a (label,
+    conf) pair raises a clear TypeError - a candidate list or dict is never
+    str()-printed into the request.
+
     translation_id is assigned ONLY when the result arrives, atomically
     WITH the sentence, under st.lock: /api/state can never show a new id
     with an old/empty sentence. A client that sees a NEW id therefore has
@@ -433,7 +441,12 @@ def _run_translation(glosses, source_lang="bim", gloss_generation=None,
     translation of a session speaks immediately (and the second speaks the
     second sentence - never the previous one).
     """
-    glosses = list(glosses or [])
+    try:
+        glosses = clean_gloss_list(glosses)
+    except ValueError as e:
+        raise TypeError(
+            f"translator input must be plain gloss strings (or (label, conf) "
+            f"pairs); {e}") from e
     st = STATE if session is None else session.state
     if session is None:
         session = _global_session
@@ -483,6 +496,8 @@ def _run_translation(glosses, source_lang="bim", gloss_generation=None,
                 if predictor is not None \
                         and predictor.committed[:len(glosses)] == glosses:
                     del predictor.committed[:len(glosses)]
+                    if getattr(predictor, "sign_debug", None):
+                        del predictor.sign_debug[:len(glosses)]
             st.malay_sentence = sentence
             st.translation_source = source
             st.sentence_id += 1
@@ -628,10 +643,11 @@ async def _classify_spell_task(model, letters, vec63):
 
 def _dispatch_sentence(done, source_lang="bim"):
     """Translate a finished sign sequence off the camera thread. `done` is
-    SentenceBuilder.check()'s return (list of per-sign top-3 candidates)."""
+    SentenceBuilder.check()'s return (list of per-sign top-3 candidates);
+    only the CLEAN top-1 gloss strings are ever dispatched."""
     if not done:
         return
-    words = [s[0][0] for s in done]
+    words = clean_gloss_list(done)
     threading.Thread(target=_run_translation, args=(words,),
                      kwargs={"source_lang": source_lang}, daemon=True).start()
 
@@ -809,7 +825,13 @@ class FramePredictor:
         self._diag = {}
         self._diag_last_log = 0.0        # low-rate diagnostic logging
         self._gate_raised_last = False   # previous frame's gate raised state
-        self.committed = []    # words committed to the current sentence
+        self.committed = []    # CLEAN gloss strings of the current sentence
+                                # (top-1 labels, variant-normalized; mirrors
+                                # the recognizer's SentenceBuilder - the UI
+                                # chips and the translator share this list)
+        self.sign_debug = []   # per-registered-sign debug metadata (top-k
+                                # candidates + confidences), NEVER sent to
+                                # the translator or shown as the translation
         self.last_hands_at = None   # wall time of the last hand-present frame
         self.spell = SpellTracker()
         self._pending_done = None   # sentence finished by _buffer_frame
@@ -1109,10 +1131,10 @@ class FramePredictor:
                 with st.lock:
                     st.spelled_word = ""
                     if word:
-                        st.glosses = st.glosses + [word]
+                        st.glosses = st.glosses + [clean_gloss(word).upper()]
                 if word:
-                    self.committed.append(word)
-                    done = [word]
+                    self.committed.append(clean_gloss(word).upper())
+                    done = [clean_gloss(word).upper()]
             return {
                 "raw_top_sign": letter,
                 "raw_confidence": round(float(conf), 4),
@@ -1181,6 +1203,16 @@ class FramePredictor:
                 if RAISE_GATE_ENABLED:
                     self.raise_gate.register()
                 self._diag_note_registered(sign, conf)
+                # debug-only metadata: the raw top-k candidates behind this
+                # registration (never sent to the translator, never shown
+                # as the translation)
+                self.sign_debug.append({
+                    "gloss": clean_gloss(sign),
+                    "confidence": round(float(conf), 4),
+                    "top_k": [(clean_gloss(w), round(float(c), 4))
+                              for w, c in (top or [])],
+                    "at": now,
+                })
             # self.committed mirrors the recognizer's live sentence (the
             # SentenceBuilder owns the words)
             self.committed = rec.glosses
@@ -1193,9 +1225,9 @@ class FramePredictor:
     def _episode_fallback_check(self, mode, now, seq_now):
         """The raise just folded (hands lowered past the debounce). Harvest
         the episode: ALWAYS close it (so the next raise can commit its own
-        word); when nothing committed, the raise's best predicted word
-        registers now (the register-on-lowering fallback - at most one word
-        per raise, confidence-agnostic). Under self.lock."""
+        word); when nothing committed, the raise's best candidate that met
+        the confidence gate registers now (the register-on-lowering
+        fallback - at most one word per raise). Under self.lock."""
         rec = self._recognizer(mode)
         if not rec.episode_open:
             return
@@ -1207,8 +1239,9 @@ class FramePredictor:
 
     def _episode_fallback_commit(self, mode, rec, now, seq_now):
         """The lowered-hands fallback commit itself: the raise's best
-        predicted word (most runs, highest mean confidence) registers the
-        moment the hands come back down. Under self.lock."""
+        candidate that met the confidence gate (most runs, highest mean
+        confidence) registers the moment the hands come back down. Under
+        self.lock."""
         candidate = rec.episode_close_check(seq_now)
         if candidate is None:
             return
@@ -1219,6 +1252,14 @@ class FramePredictor:
             rec.episode_mark_committed()
             self.committed = rec.glosses
             self._diag_note_registered(word, mean_conf)
+            self.sign_debug.append({
+                "gloss": clean_gloss(word),
+                "confidence": round(float(mean_conf), 4),
+                "top_k": [],
+                "runs": runs,
+                "fallback": "lowering-hands",
+                "at": now,
+            })
             # register() only works from "raised"; the gate has already
             # folded to ready, so drive the state directly for the hint UI
             self.raise_gate.state = "registered"
@@ -2208,7 +2249,8 @@ class CameraWorker:
                         if word:
                             builder.add([(word, 1.0)], now)
                             with STATE.lock:
-                                STATE.glosses = [c[0][0] for c in builder.signs]
+                                STATE.glosses = clean_gloss_list(
+                                    [c[0] for c in builder.signs])
                             done = builder.check(now, False)
                             _dispatch_sentence(done)
 
@@ -2265,11 +2307,11 @@ class CameraWorker:
                     recognizer.conf_min = conf_min
                     recognizer.commit(top, now)
                     with STATE.lock:
-                        STATE.glosses = [c[0][0] for c in recognizer.builder.signs]
+                        STATE.glosses = recognizer.glosses
                     profiling.stop(t_gloss)
                 t_gloss2 = profiling.start("gloss_logic")
                 if done:
-                    words = [s[0][0] for s in done]
+                    words = clean_gloss_list(done)
                     lang = "asl" if (mode == "ASL" and asl_model is not None) else "bim"
                     threading.Thread(target=_run_translation, args=(words,),
                                      kwargs={"source_lang": lang}, daemon=True).start()
@@ -2457,8 +2499,10 @@ class ProfileRttBody(BaseModel):
 class InjectBody(BaseModel):
     """Debug/session helper: seed this session's gloss list directly (used
     by the isolation tests and by ?debug=1 diagnostics). Accepts only whole
-    gloss strings; never injects into another session."""
-    glosses: list[str] = []
+    gloss strings; never injects into another session. Entries may be bare
+    labels or (label, conf) pairs - both are normalized to the clean label
+    at the boundary; anything else is a 400."""
+    glosses: list = []
 
 
 def _session_id_from(request) -> "str | None":
@@ -2527,8 +2571,15 @@ def spell_commit(request: Request = None):
     if not word:
         return JSONResponse({"ok": False, "error": "nothing spelled yet"},
                             status_code=400)
+    try:
+        word = clean_gloss(word)
+    except ValueError:
+        word = ""
+    if not word:
+        return JSONResponse({"ok": False, "error": "nothing spelled yet"},
+                            status_code=400)
     with st.lock:
-        st.glosses = st.glosses + [word]
+        st.glosses = st.glosses + [word.upper()]
     _run_translation(st.glosses, session=session)
     return {"ok": True, "word": word, "glosses": _snapshot(st)["glosses"]}
 
@@ -2537,12 +2588,17 @@ def spell_commit(request: Request = None):
 def inject(body: InjectBody, request: Request = None):
     """Session-scoped debug surface: replace THIS session's gloss list.
     Only ever touches the caller's own session; used by the isolation tests
-    and by ?debug=1 to prove which glosses a translation will snapshot."""
+    and by ?debug=1 to prove which glosses a translation will snapshot.
+    Non-string, non-(label, conf) entries are rejected with a 400 - a
+    candidate list never enters session state."""
     session = SESSIONS.get(_session_id_from(request))
     st = session.state
-    glosses = [str(g).strip().upper() for g in body.glosses if str(g).strip()]
+    try:
+        glosses = [clean_gloss(g).upper() for g in body.glosses]
+    except ValueError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
     with st.lock:
-        st.glosses = list(glosses)
+        st.glosses = glosses
     return {"ok": True, "glosses": _snapshot(st)["glosses"]}
 
 
@@ -2754,18 +2810,25 @@ async def predict_frame(file: UploadFile = File(...), seq: int = Form(0),
             st.current_sign = (result["raw_top_sign"],
                                result.get("raw_confidence", 0.0))
         if mode != "SPELL" and result.get("glosses"):
-            st.glosses = list(result["glosses"])
+            st.glosses = clean_gloss_list(result["glosses"])
         gloss_generation = st.gloss_generation
 
     done = result.get("sentence_done")
     if done:
+        try:
+            words = clean_gloss_list(done)
+        except ValueError as e:
+            print(f"translation dispatch: rejecting non-string sentence "
+                  f"payload ({e})", file=sys.stderr, flush=True)
+            words = []
         lang = "asl" if (mode == "ASL" and WORKER is not None
                          and WORKER.asl_model is not None) else "bim"
-        threading.Thread(target=_run_translation, args=(done,),
-                         kwargs={"source_lang": lang,
-                                 "gloss_generation": gloss_generation,
-                                 "session": session},
-                         daemon=True).start()
+        if words:
+            threading.Thread(target=_run_translation, args=(words,),
+                             kwargs={"source_lang": lang,
+                                     "gloss_generation": gloss_generation,
+                                     "session": session},
+                             daemon=True).start()
 
     # full response contract: echoed seq + raw Top-1 + committed glosses +
     # spelled word + Malay sentence + lightweight 2D overlay landmarks
@@ -3069,17 +3132,24 @@ def _stream_payload(result, session=None):
             st.current_sign = (result["raw_top_sign"],
                                result.get("raw_confidence", 0.0))
         if mode != "SPELL" and result.get("glosses"):
-            st.glosses = list(result["glosses"])
+            st.glosses = clean_gloss_list(result["glosses"])
         gloss_generation = st.gloss_generation
     done = result.get("sentence_done")
     if done:
+        try:
+            words = clean_gloss_list(done)
+        except ValueError as e:
+            print(f"translation dispatch: rejecting non-string sentence "
+                  f"payload ({e})", file=sys.stderr, flush=True)
+            words = []
         lang = "asl" if (mode == "ASL" and WORKER is not None
                          and WORKER.asl_model is not None) else "bim"
-        threading.Thread(target=_run_translation, args=(done,),
-                         kwargs={"source_lang": lang,
-                                 "gloss_generation": gloss_generation,
-                                 "session": session},
-                         daemon=True).start()
+        if words:
+            threading.Thread(target=_run_translation, args=(words,),
+                             kwargs={"source_lang": lang,
+                                     "gloss_generation": gloss_generation,
+                                     "session": session},
+                             daemon=True).start()
 
     snap = _snapshot(st)
     raw_top = result.get("raw_top_sign")
@@ -3244,6 +3314,7 @@ def reset_sentence(session, clear_translation=True):
             # (a CLEAR mid-sign restarts clip assembly exactly like a mode
             # switch, which is the pre-existing behavior for /api/mode)
             predictor.committed = []
+            predictor.sign_debug = []
             predictor._pending_done = None
             for rec in (predictor.bim_recognizer, predictor.asl_recognizer):
                 if rec is not None:
@@ -3256,6 +3327,7 @@ def reset_sentence(session, clear_translation=True):
             with FRAME_PREDICTOR.lock:
                 FRAME_PREDICTOR.spell.reset()
                 FRAME_PREDICTOR.committed = []
+                FRAME_PREDICTOR.sign_debug = []
                 FRAME_PREDICTOR._pending_done = None
                 for rec in (FRAME_PREDICTOR.bim_recognizer,
                             FRAME_PREDICTOR.asl_recognizer):
@@ -3287,6 +3359,12 @@ def translate_now(request: Request = None):
     with st.lock:
         glosses = list(st.glosses)
         gloss_generation = st.gloss_generation
+    try:
+        # boundary validation: session glosses are plain strings by
+        # construction; anything else is a hard 400, never str()-printed
+        glosses = clean_gloss_list(glosses)
+    except ValueError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
     if not glosses:
         return JSONResponse({"ok": False, "error": "no glosses to translate"},
                             status_code=400)
