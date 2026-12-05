@@ -3,6 +3,56 @@
 ## Architecture
 
 - FastAPI backend: `server.py`; React/Vite frontend: `frontend/`.
+
+## Per-session state model (2026-12-05)
+
+**Before:** every piece of live state lived in ONE module-level `STATE` +
+ONE shared `FramePredictor`/`StreamPredictor`, so a second visitor (or a
+fresh page load) inherited the previous visitor's glosses, sentence and
+TTS, and two live streams corrupted each other's Holistic VIDEO-mode
+tracking state. **Now:** a `Session` object per visitor owns ALL state.
+
+- `Session` (server.py) = one `AppState` (glosses, spelled word, mode,
+  gate state, sentence/translation fields, raise_diag, landmarks) + its OWN
+  lazily-built `FramePredictor` (own Holistic landmarker, recognizers,
+  raise gate, spell tracker) + its OWN `StreamPredictor` worker thread.
+  Model weights stay shared (`CameraWorker`).
+- `SessionRegistry` maps session id -> Session with a 300 s idle TTL
+  (`ISYARATKU_SESSION_TTL`) swept every 30 s from the lifespan; a
+  websocket disconnect closes that session's stream worker + landmarker.
+- Session id: the /demo page generates a RANDOM 128-bit id per page load
+  (never persisted) and sends it as `X-Session-Id` on every REST call and
+  as `?session=` on the /ws/stream handshake (browsers cannot set custom
+  WS headers; the server accepts either). Headerless requests keep the
+  GLOBAL session (`STATE`, `FRAME_PREDICTOR`, `STREAM_PREDICTOR` module
+  globals) - the local-webcam/demo.py/stream_bench path, which is the same
+  code path through the same abstraction.
+- Cap: at most `ISYARATKU_MAX_SESSIONS` (default 3) concurrent live
+  per-session streams; a new session id beyond the cap gets
+  `{"ok": false, "busy": true, "error": "server busy..."}` and a close.
+  Per-session cost is one Holistic landmarker + one worker thread
+  (~250 MB RSS each on this build).
+- `reset_sentence(session)` is the ONE clear path: glosses, spelled-word
+  buffer + live letter, spell dwell/cooldown state, recognizer episode +
+  candidate pool, raise gate -> ready, pending-translation snapshot
+  (generation bump aborts the in-flight publish), displayed sentence/TTS
+  text. The landmarker and its tracking state survive an in-session Clear;
+  a brand-new session starts fully empty by construction.
+- Translation requests carry ONLY the snapshot's glosses (no history, no
+  other sessions); glosses registered during the request survive the
+  publish. Each request bumps a per-session `translation_id` BEFORE the
+  network call; the frontend auto-speaks ONLY when it sees a NEW id arrive
+  live (hydration/reconnect/route-change display a stored sentence but
+  never speak). The exact gloss list sent to the translator is logged when
+  `ISYARATKU_PROFILE` is on and shown in the `?debug=1` chip.
+- `/api/state` (and other dynamic GETs) send `Cache-Control: no-store`;
+  the frontend resets to INITIAL on mount and clears TTS/timers/chips on
+  unmount of /demo.
+- Regression tests: `tests/test_session_isolation.py` (8 tests over a real
+  uvicorn subprocess); manual two-client check:
+  `tools/session_isolation_demo.py`. The local-webcam CameraWorker path
+  still writes the global STATE directly (single-user by definition).
+
 - `/demo` captures the browser camera locally and streams 256×192 JPEG
   frames (aspect-preserved, 4-byte client timestamp header) to
   `/ws/stream`. The server runs MediaPipe Holistic, the SHARED recognizer
@@ -99,18 +149,22 @@ oscillation risk stays zero.
 
 ### 30 FPS regression check (local, camera-free 60 s benchmark)
 
-| Metric | 2026-12-04 baseline | After unification (2026-12-05) |
-|---|---|---|
-| Tracking FPS avg / p5 | 29.70–30.02 / 28.38–28.49 | 29.90 / 28.34 |
-| End-to-end latency avg / p95 | 15.31–16.11 / 16.66–17.36 ms | 19.82 / 21.06 ms |
-| Stalls >150 ms | 0 | 0 |
-| Holistic avg / p95 | 13.31 / 14.51 ms | 17.69 / 19.07 ms |
+| Metric | 2026-12-04 baseline | After unification (2026-12-05) | After per-session state (2026-12-05) |
+|---|---|---|---|
+| Tracking FPS avg / p5 | 29.70–30.02 / 28.38–28.49 | 29.90 / 28.34 | 30.00 / 26.4–28.0 |
+| End-to-end latency avg / p95 | 15.31–16.11 / 16.66–17.36 ms | 19.82 / 21.06 ms | 19.0 / 21.6–22.9 ms |
+| Stalls >150 ms | 0 | 0 | 0–1 (one 150.5 ms bgr2rgb outlier) |
+| Holistic avg / p95 | 13.31 / 14.51 ms | 17.69 / 19.07 ms | 15.8 / 17.9 ms |
 
 Latency rose ~4 ms and Holistic ~4 ms because frames now arrive at the
 clip's native aspect (256×256 passthrough for the square benchmark clip
 instead of the previous forced 256×192); the pipeline still sustains
 30 FPS with zero stalls. SignNet runs once per finished clip (not per
-frame), so its cost is now negligible on the stream path.
+frame), so its cost is now negligible on the stream path. The per-session
+rework (headerless benchmark socket = the global session's predictor) is
+within noise of the unified baseline; the single 150.5 ms stall in one run
+was a bgr2rgb outlier, not a queue buildup (queue depth 0, latest-frame-wins
+drops 0 in every run).
 
 ### Testing recognition parity locally
 
@@ -166,6 +220,15 @@ Railway image.
   setup can crash when torch inference runs on a worker thread.
 - `ISYARATKU_FRAME_SOURCE=browser` selects browser-supplied frames for cloud
   deployment. Unset or `local` retains the server's local-webcam behavior.
+- Recognition/sentence/translation state is PER SESSION (see "Per-session
+  state model"). Never reintroduce module-level mutable state on request
+  paths: endpoints resolve their state through `SESSIONS.get(...)`, and the
+  headerless/global session is the local-webcam + demo.py path only. The
+  Holistic landmarker in VIDEO mode keeps tracking state between frames, so
+  one landmarker instance must never serve two live streams.
+- `/api/state` and other dynamic GETs must keep `Cache-Control: no-store`;
+  a fresh page load (new random session id) must always observe empty state
+  and must never auto-speak a stored sentence.
 - Railway production uses `PORT=8080` and a matching domain target port. The
   container binds to `$PORT` and defaults to 8000 locally; keep those Railway
   settings aligned.
