@@ -14,6 +14,8 @@ const INITIAL = {
   translation_source: "",
   sentence_id: 0,
   translation_id: 0,
+  requested_glosses: null,
+  translation_reply: "",
   mode: "BIM",
   gating_state: "ready",
   raise_diag: null,

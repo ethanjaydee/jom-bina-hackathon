@@ -4,6 +4,7 @@ import WordHud from "../components/WordHud";
 import HandIllustration from "../components/HandIllustration";
 import useLiveState from "../hooks/useLiveState";
 import useBrowserCamera from "../hooks/useBrowserCamera";
+import { shouldAutoSpeak } from "../lib/autoSpeak";
 
 const STATUS_TEXT = {
   idle: "Kamera sedia — tekan Launch Kamera",
@@ -44,7 +45,16 @@ async function post(path, body, sessionId) {
 // reads Malay with an English accent. The server's Edge Neural TTS
 // (ms-MY-YasminNeural) is the primary voice; speechSynthesis is only the
 // offline last resort.
+//
+// Timing guards (the "previous translation's audio" bug): each speak() call
+// keys the request by the EXACT text it was given, aborts any older
+// in-flight TTS fetch, stops the previous audio element BEFORE starting the
+// new one, and ignores its own fetch result if a newer speak() superseded
+// it in the meantime - a stale reply can never play over the current
+// sentence.
 let currentAudio = null;
+let currentSpeakToken = 0;
+let currentSpeakAbort = null;
 
 function stopAudio() {
   if (currentAudio) {
@@ -54,19 +64,31 @@ function stopAudio() {
     }
     currentAudio = null;
   }
+  if (currentSpeakAbort) {
+    try { currentSpeakAbort.abort(); } catch { /* already aborted */ }
+    currentSpeakAbort = null;
+  }
 }
 
 async function speak(text) {
   if (!text) return;
+  // stop the previous audio AND abort its in-flight fetch first: the new
+  // sentence's audio must never queue behind or overlap the old one
+  const token = ++currentSpeakToken;
   stopAudio();
+  const abort = new AbortController();
+  currentSpeakAbort = abort;
   try {
     const r = await fetch("/api/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text }),
+      signal: abort.signal,
     });
     if (r.ok) {
       const blob = await r.blob();
+      // stale guard: a newer speak() superseded this one - drop this audio
+      if (token !== currentSpeakToken) return;
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
       currentAudio = audio;
@@ -74,7 +96,9 @@ async function speak(text) {
       await audio.play();
       return;
     }
-  } catch { /* server unreachable - fall through to speechSynthesis */ }
+  } catch { /* aborted (superseded) or server unreachable - fall through */ }
+  // stale guard for the fallback path too: a superseded request stays silent
+  if (token !== currentSpeakToken) return;
   // offline-only last resort
   if ("speechSynthesis" in window) {
     window.speechSynthesis.cancel();
@@ -203,21 +227,21 @@ export default function Demo() {
 
   // ---- auto-speak new sentences + chat bubble ----------------------------
   // Auto-speak fires ONLY for a translation produced by a request made in
-  // THIS page's session, identified by the server's increasing per-session
-  // translation_id. Hydration (/api/state returning a stored sentence),
-  // reconnects and route changes all carry an id this page never saw
-  // LIVE-ARRIVE, so they display the sentence but never speak it. Replay
-  // stays user-initiated (handleReplay).
+  // THIS page's session: the server assigns the per-session translation_id
+  // ATOMICALLY WITH the sentence at publish time, so a payload carrying a
+  // NEW id carries that id's OWN sentence. The decision is the pure
+  // shouldAutoSpeak() (tested in frontend tests): first translation speaks,
+  // the second speaks the SECOND text, a re-polled stored sentence (id
+  // already seen, e.g. after hydration or reconnect) stays silent, and an
+  // id without a sentence is not consumed so its real sentence still
+  // speaks when it lands. Replay stays user-initiated (handleReplay).
   useEffect(() => {
-    const tid = live.translation_id || 0;
-    if (tid > lastSpokenTranslationId.current && live.malay_sentence) {
-      lastSpokenTranslationId.current = tid;
+    if (shouldAutoSpeak(live.translation_id, live.malay_sentence,
+                        lastSpokenTranslationId.current)) {
+      lastSpokenTranslationId.current = live.translation_id;
       lastSentence.current = live.malay_sentence;
       speak(live.malay_sentence);
       setChat((c) => [...c, { kind: "incoming", label: "Maya (via BIM Camera)", text: live.malay_sentence }]);
-    } else if (tid > 0 && tid > lastSpokenTranslationId.current) {
-      // a request id without a sentence (failed/aborted): mark seen, stay silent
-      lastSpokenTranslationId.current = tid;
     }
   }, [live.translation_id, live.malay_sentence]);
 
@@ -720,6 +744,9 @@ export default function Demo() {
                     <div>{`win:${raiseDiag.window?.window_frames ?? 0}f rec:${raiseDiag.window?.recording ? 1 : 0} ep_open:${raiseDiag.window?.episode_open ? 1 : 0}`}</div>
                     {live.requested_glosses ? (
                       <div style={{ color: "rgba(42,211,191,0.9)" }}>{`sent to translator: [${live.requested_glosses.join(" ")}]`}</div>
+                    ) : null}
+                    {live.translation_reply ? (
+                      <div style={{ color: "rgba(52,211,153,0.9)" }}>{`reply: ${live.translation_reply}`}</div>
                     ) : null}
                     <div>{`top1:${raiseDiag.top1 ?? "–"} ${((raiseDiag.top_conf ?? 0)).toFixed(2)}/${raiseDiag.conf_min?.toFixed?.(2) ?? "–"} agree:${raiseDiag.agree_runs ?? 0}`}</div>
                     <div>{`hold:${(raiseDiag.hold_elapsed ?? 0).toFixed?.(2) ?? 0}/${raiseDiag.hold_required ?? "–"}s flips/s:${raiseDiag.gate_flips_per_second ?? 0}`}</div>
